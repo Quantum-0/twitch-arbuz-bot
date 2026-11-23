@@ -1,0 +1,113 @@
+{% extends "base.html" %}
+
+{% block title %}Трусы канала {{ channel_login }} — Quantum0's Bot{% endblock %}
+{% block description %}Рейтинг трусов канала {{ channel_login }}: кто больше всех таскает, кто чаще всех теряет.{% endblock %}
+{% block canonical_url %}{{ site_url }}/pants/{{ channel_login }}{% endblock %}
+
+{% block styles %}
+.pants-page { max-width: 1000px; margin: 0 auto; }
+.pants-back-link { display: inline-block; margin-bottom: 10px; color: var(--color-text-muted); }
+.pants-totals { display: flex; gap: 14px; flex-wrap: wrap; margin: 16px 0 24px; }
+.pants-total-card {
+    flex: 1 1 180px; background: var(--color-bg-secondary); border-radius: 10px; padding: 14px 18px; text-align: center;
+}
+.pants-total-card__value { font-size: 1.6em; font-weight: 700; }
+.pants-total-card__label { color: var(--color-text-muted); font-size: 0.85em; margin-top: 4px; }
+.pants-section { margin-bottom: 28px; }
+.pants-section h2 { font-size: 1.1em; margin-bottom: 10px; }
+.pants-tops-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+@media (max-width: 720px) { .pants-tops-grid { grid-template-columns: 1fr; } }
+.pants-table { width: 100%; border-collapse: collapse; background: var(--color-bg-secondary); border-radius: 10px; overflow: hidden; }
+.pants-table th, .pants-table td {
+    padding: 8px 12px; text-align: left; border-bottom: 1px solid var(--color-border); font-size: 0.9em;
+}
+.pants-table th { color: var(--color-text-muted); font-weight: 600; }
+.pants-table tr:last-child td { border-bottom: none; }
+.pants-table td.pants-count { font-weight: 700; text-align: right; }
+.pants-table a { color: inherit; }
+.pants-empty { padding: 20px; text-align: center; color: var(--color-text-muted); background: var(--color-bg-secondary); border-radius: 10px; }
+.pants-style { color: var(--color-text-muted); }
+.pants-me-note { color: var(--color-text-muted); margin: 6px 0 0; }
+{% endblock %}
+
+{% block content %}
+<div class="pants-page" data-channel="{{ channel_login }}">
+    <a class="pants-back-link" href="/pants">← Глобальный рейтинг трусов</a>
+    <h1>Трусы канала {{ channel_login }}</h1>
+
+    <div class="pants-totals">
+        <div class="pants-total-card">
+            <div class="pants-total-card__value" id="pantsChannelTotal">…</div>
+            <div class="pants-total-card__label">передано на канале за всё время</div>
+        </div>
+        <div class="pants-total-card">
+            <div class="pants-total-card__value" id="pantsChannelMonth">…</div>
+            <div class="pants-total-card__label">передано за последние 30 дней</div>
+        </div>
+        <div class="pants-total-card">
+            <div class="pants-total-card__value" id="pantsGlobalTotal">…</div>
+            <div class="pants-total-card__label">передано во всём боте</div>
+        </div>
+    </div>
+
+    <div class="pants-section">
+        <h2>Последние розыгрыши</h2>
+        <table class="pants-table" id="pantsRecentTable" hidden>
+            <thead>
+            <tr>
+                <th>Дата</th>
+                <th>Чьи трусы</th>
+                <th>Кто забрал</th>
+                <th>Какие</th>
+            </tr>
+            </thead>
+            <tbody id="pantsRecentBody"></tbody>
+        </table>
+        <div class="pants-empty" id="pantsRecentEmpty" hidden>Розыгрышей пока не было</div>
+        <div class="pants-empty" id="pantsRecentLoading">Загрузка…</div>
+    </div>
+
+    <div class="pants-section">
+        <h2>Топ трусов</h2>
+        <div class="pants-tops-grid">
+            <div>
+                <h3>Забрали больше всех · 30 дней</h3>
+                <div id="pantsTopStolenMonth"></div>
+            </div>
+            <div>
+                <h3>Забрали больше всех · всё время</h3>
+                <div id="pantsTopStolenAll"></div>
+            </div>
+            <div>
+                <h3>Чьи трусы воровали · 30 дней</h3>
+                <div id="pantsTopLostMonth"></div>
+            </div>
+            <div>
+                <h3>Чьи трусы воровали · всё время</h3>
+                <div id="pantsTopLostAll"></div>
+            </div>
+        </div>
+    </div>
+
+    {% if user %}
+    <div class="pants-section" id="pantsMeSection">
+        <h2>Мои трусы на этом канале</h2>
+        <p class="pants-me-note">Собственных трусов выиграно: <strong id="pantsMeSelfWins">…</strong></p>
+        <div class="pants-tops-grid">
+            <div>
+                <h3>Мои последние кражи</h3>
+                <div id="pantsMeWon"></div>
+            </div>
+            <div>
+                <h3>Где у меня украли</h3>
+                <div id="pantsMeLost"></div>
+            </div>
+        </div>
+    </div>
+    {% endif %}
+</div>
+{% endblock %}
+
+{% block body_scripts %}
+<script src="/static/js/pants.js"></script>
+{% endblock %}

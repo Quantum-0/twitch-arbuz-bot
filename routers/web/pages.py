@@ -593,6 +593,42 @@ async def balance_history_page(
     )
 
 
+@router.get("/pants", response_class=HTMLResponse)
+async def pants_global_page(
+    request: Request,
+    user: Annotated[User | None, Security(user_auth_optional)],
+):
+    """Глобальный рейтинг трусов по всем каналам (публичная)."""
+    return templates.TemplateResponse(
+        "pants_global.html",
+        {
+            "request": request,
+            "user": user,
+        },
+    )
+
+
+@router.get("/pants/{channel_login}", response_class=HTMLResponse)
+async def pants_channel_page(
+    request: Request,
+    channel_login: str,
+    user: Annotated[User | None, Security(user_auth_optional)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    """Рейтинг трусов конкретного канала (публичная; данные грузит JS из /api/pants)."""
+    channel = (await db.execute(sa.select(User).where(User.login_name == channel_login.lower()))).scalar_one_or_none()
+    if channel is None:
+        raise HTTPException(status_code=404, detail="Канал не найден")
+    return templates.TemplateResponse(
+        "pants.html",
+        {
+            "request": request,
+            "user": user,
+            "channel_login": channel.login_name,
+        },
+    )
+
+
 @router.get("/server", response_class=HTMLResponse)
 async def server_page(
     request: Request,
@@ -836,11 +872,11 @@ async def roadmap_page(
                 {
                     "date": "Ноябрь 2026",
                     "text": "Панель настроек разделена на разделы, команды чат-бота сгруппированы по категориям со справкой. "
-                    "В разделе Memealerts добавлена история пополнений мемкоинов через награду. Добавлена система ачивок",
+                    "В разделе Memealerts добавлена история пополнений мемкоинов через награду. Добавлена система ачивок. "
+                    "Крупная доработка логики чат-бот (трусы)",
                 },
             ],
             "todos": [
-                "Для команды !трусы - можно попробовать хранить кто чьи забрал, между каналами, куда-нибудь выводить статистику",
                 " самые активные стримеры (табличка activity_streamer, "
                 "user + count, count++ при каждой команде или награде), "
                 "самые активные юзеры. Так же проверять текущий статус онлайна",

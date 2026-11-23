@@ -43,7 +43,7 @@ class TestEncodeDecode:
 
     async def test_encode_unsupported_raises(self):
         with pytest.raises(TypeError):
-            await RedisStateManager._encode_value([1, 2])  # type: ignore[arg-type]
+            await RedisStateManager._encode_value((1, 2))  # type: ignore[arg-type]
 
     async def test_decode_types(self):
         assert await RedisStateManager._decode_value("sabc") == "abc"
@@ -88,6 +88,15 @@ class TestSetGetState:
         sm2 = RedisStateManager(fake, default_ttl=60)
         await sm2.set_state("v", channel="chan", user=5, command="cmd")
         assert fake.ttls["sm:chan:cmd:5:default"] == 60
+
+    async def test_per_call_ttl_overrides_default(self, fake, sm):
+        """Явный ttl бьёт дефолтный: нужно для КД длиннее default_ttl
+        (6-часовой КД смены трусов против 4-часового дефолта)."""
+        await sm.set_state("v", channel="chan", user=5, command="cmd", ttl=6 * 60 * 60)
+        assert fake.ttls["sm:chan:cmd:5:default"] == 6 * 60 * 60
+        # Без ttl — по-прежнему дефолт менеджера
+        await sm.set_state("v2", channel="chan", user=5, command="cmd", param=SMParam.COOLDOWN)
+        assert fake.ttls["sm:chan:cmd:5:cooldown"] == 4 * 60 * 60
 
     @pytest.mark.parametrize(
         ("value", "expected"),

@@ -323,6 +323,10 @@ def _profile(base_url: str) -> dict[str, Any]:
     }
 
 
+def _pants_channel(base_url: str) -> dict[str, Any]:
+    return {"request": MockRequest(base_url), "user": make_user(), "channel_login": "mock_streamer"}
+
+
 @dataclass(frozen=True)
 class PageSpec:
     url_path: str
@@ -353,6 +357,8 @@ PAGES: tuple[PageSpec, ...] = (
     PageSpec("/kinda_roadmap", "roadmap.html", _roadmap),
     PageSpec("/cmdlist", "streamer-commands.html", _cmdlist),
     PageSpec("/profile/mock_streamer", "profile.html", _profile),
+    PageSpec("/pants", "pants_global.html", _user_only),
+    PageSpec("/pants/mock_streamer", "pants.html", _pants_channel),
 )
 
 PAGES_BY_PATH: dict[str, PageSpec] = {spec.url_path: spec for spec in PAGES}
@@ -387,6 +393,8 @@ PAGE_MARKERS: dict[str, tuple[str, ...]] = {
     "/faq": ("Кто такой бот",),
     "/kinda_roadmap": ("Рефакторинг панели",),
     "/cmdlist": ("!кусь",),
+    "/pants": ("pants-big-number", "pants.js", "Каналы", "Забрали больше всех"),
+    "/pants/mock_streamer": ("pants-totals", "pants.js", "Последние розыгрыши", "Трусы канала mock_streamer"),
     "/profile/mock_streamer": (
         "profile-achievements",
         "Ловец точек",

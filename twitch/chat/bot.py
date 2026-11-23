@@ -39,15 +39,16 @@ from twitch.chat.handlers.handlers import (
 from twitch.chat.handlers.tts import TTSHandler
 from twitch.client.twitch import Twitch
 from twitch.state_manager import StateManager
-from twitch.user_list_manager import UserListManager
+from twitch.user_list_manager import ActiveChatter, UserListManager
 from twitch.utils import delay_to_seconds
-from utils.chat_roles import classify_chatter
+from utils.chat_roles import THIS_BOT_NAME, classify_chatter
 from utils.enums import SSEChannel
 from utils.logging_conf import LOGGING_CONFIG
 
 logging.config.dictConfig(LOGGING_CONFIG)
 logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
+
 
 # Moment (monotonic) когда началась обработка текущего сообщения в этом ContextVar-контексте.
 # None — нет активного сообщения (или уже сброшено после первого send_message).
@@ -126,6 +127,10 @@ class ChatBot:
         self._command_manager.register(LurkCommand)  # noqa: F405
         self._command_manager.register(PantsCommand)  # noqa: F405
         self._command_manager.register(PantsDenyCommand)  # noqa: F405
+        self._command_manager.register(PantsChangeCommand)  # noqa: F405
+        self._command_manager.register(MyPantsCommand)  # noqa: F405
+        self._command_manager.register(PantsChannelTopCommand)  # noqa: F405
+        self._command_manager.register(PantsRatingCommand)  # noqa: F405
         self._command_manager.register(WhoAmICommand)  # noqa: F405
         self._command_manager.register(LinkDisCommand)  # noqa: F405
         self._command_manager.register(LinkTgCommand)  # noqa: F405
@@ -476,11 +481,22 @@ class ChatBot:
         """Активные чаттеры канала: (display_name, twitch_id). Для ключей стейта по id
         (коллизии/смены display name, см. TARGET_COOLDOWN PantsCommand)."""
         return [
-            (name, twitch_id)
-            for name, twitch_id, _ in self._user_list_manager.get_active_entries(
-                user.login_name if isinstance(user, User) else user
-            )
+            (entry.name, entry.twitch_id)
+            for entry in self._user_list_manager.get_active_entries(user.login_name if isinstance(user, User) else user)
         ]
+
+    async def get_active_chatter(self, channel: User | str, name: str) -> ActiveChatter | None:
+        """Активный чаттер по display name (case-insensitive) — тройка id/login/name."""
+        return next(
+            (
+                entry
+                for entry in self._user_list_manager.get_active_entries(
+                    channel.login_name if isinstance(channel, User) else channel
+                )
+                if entry.name.lower() == name.lower()
+            ),
+            None,
+        )
 
     async def get_user_last_active(self, channel: str, user: str) -> float | None:
         return self._user_list_manager.get_last_active(channel, user)
@@ -491,3 +507,33 @@ class ChatBot:
             timeout=max_period_sec,
         )
         return random.choice(users)[0]
+
+    async def get_random_active_bot(self, channel: User | str, include_self: bool = True) -> str | None:
+        """Случайный активный бот канала (роль BOT по бейджам/KNOWN_BOTS).
+
+        ``include_self=True`` — пул всегда дополнен нашим ботом (для таргет-команд
+        вроде «!кусь бота»: он не попадает в собственный список активных, потому
+        что его исходящие сообщения не приходят вебхуком). ``None`` — ботов нет.
+        """
+        bots = self._user_list_manager.get_active_by_roles(
+            channel.login_name if isinstance(channel, User) else channel,
+            roles=(ChatterRole.BOT,),
+            timeout=30 * 60,
+        )
+        if include_self:
+            bots.append(THIS_BOT_NAME)
+        if not bots:
+            return None
+        return random.choice(bots)
+
+    async def get_random_active_mod(self, channel: User | str) -> str | None:
+        """Случайный активный модератор канала (moderator/lead_moderator);
+        ``None`` — модераторов в чате нет."""
+        mods = self._user_list_manager.get_active_by_roles(
+            channel.login_name if isinstance(channel, User) else channel,
+            roles=(ChatterRole.MODERATOR,),
+            timeout=30 * 60,
+        )
+        if not mods:
+            return None
+        return random.choice(mods)

@@ -39,30 +39,24 @@ class PantsRaffleHandler(CommonMessagesHandler):
         if target is None:
             logger.info("Raffle was not ran on the channel")
             return HandlerResult.SKIPED
-        participants: set[str] = await self._state_manager.get_state(
+        # Участники-тройки [twitch_id, login, display_name] — twitch_id нужен для
+        # записи передачи в журнал при финале розыгрыша
+        participants: list[list] | None = await self._state_manager.get_state(
             channel=streamer.login_name, command=PantsCommand.command_name, param=SMParam.PARTICIPANTS
         )
         if participants is None:
             logger.info("Raffle was not ran on the channel")
             return HandlerResult.SKIPED
-        participants = set(participants)
-
-        if message.message.text.strip() == "-":
-            if message.chatter_user_login == target.lower():
-                await self.send_response(
-                    chat=streamer,
-                    message=f"@{message.chatter_user_name} не хочет отдавать свои трусы, поэтому розыгрыш отменяется. Простите, ребят :<",
-                )
-                await self._state_manager.del_state(
-                    channel=streamer.login_name, command=PantsCommand.command_name, param=SMParam.USER
-                )
-                await self._state_manager.del_state(
-                    channel=streamer.login_name, command=PantsCommand.command_name, param=SMParam.PARTICIPANTS
-                )
-                return HandlerResult.HANDLED
+        # Легаси-формат (set имён от деплоя посреди розыгрыша): таймер финала
+        # того процесса мёртв, розыгрыш не завершится — не мусорим в стейте
+        if any(not isinstance(entry, list) for entry in participants):
+            logger.warning("Legacy pants participants state found, ignoring raffle")
             return HandlerResult.SKIPED
 
-        if message.chatter_user_name in participants:
+        if message.message.text.strip() == "-":
+            return await self._handle_minus(streamer, message, target)
+
+        if any(entry[1] == message.chatter_user_login for entry in participants):
             logger.info("Already in participants. Skip.")
             return HandlerResult.SKIPED
 
@@ -70,7 +64,7 @@ class PantsRaffleHandler(CommonMessagesHandler):
             logger.info("Skip because in DenyPants list")
             return HandlerResult.HANDLED
 
-        participants.add(message.chatter_user_name)
+        participants.append([message.chatter_user_id, message.chatter_user_login, message.chatter_user_name])
         await self._state_manager.set_state(
             value=participants,
             channel=streamer.login_name,
@@ -83,5 +77,20 @@ class PantsRaffleHandler(CommonMessagesHandler):
             await self.send_response(
                 chat=streamer,
                 message=f"Уже целых 5 человек хотят заполучить трусы @{target}! Ничего себе! А ты пользуешься популярностью ;)",
+            )
+        return HandlerResult.HANDLED
+
+    async def _handle_minus(self, streamer: User, message: ChatMessageWebhookEventSchema, target: str) -> HandlerResult:
+        """«-» от жертвы отменяет розыгрыш; от остальных — игнор."""
+        target_lower = target.lower()
+        if message.chatter_user_login != target_lower and message.chatter_user_name.lower() != target_lower:
+            return HandlerResult.SKIPED
+        await self.send_response(
+            chat=streamer,
+            message=f"@{message.chatter_user_name} не хочет отдавать свои трусы, поэтому розыгрыш отменяется. Простите, ребят :<",
+        )
+        for param in (SMParam.USER, SMParam.PARTICIPANTS, SMParam.RAFFLE_INFO):
+            await self._state_manager.del_state(
+                channel=streamer.login_name, command=PantsCommand.command_name, param=param
             )
         return HandlerResult.HANDLED

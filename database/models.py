@@ -403,6 +403,81 @@ class PantsDeny(Base):
     name: Mapped[str] = mapped_column(String, primary_key=True)  # in lower case
 
 
+class Chatter(Base):
+    """Справочник чаттеров Twitch: twitch-id → login/display_name.
+
+    Чаттер — любой писавший в чат, не обязательно пользователь сайта (FK на
+    ``twitch_bot_users`` не нужен). Заполняется лениво — только теми, кто попал
+    в события фич (розыгрыш трусов: target при старте, winner при финале), чтобы
+    рейтинги отдавали имена без запросов к Twitch API. ``login``/``display_name``
+    обновляются upsert'ом — Twitch-ники меняются.
+    """
+
+    __tablename__ = "chatters"
+
+    # autoincrement=False: twitch_id — внешний идентификатор, не суррогатный
+    twitch_id: Mapped[int] = mapped_column(BigInteger, autoincrement=False, primary_key=True)
+    login: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    display_name: Mapped[str] = mapped_column(String(64), nullable=False)
+
+
+class PantsCurrent(Base):
+    """Какую пару трусов чаттер носит сейчас (вид = коды ``utils/pants.py``).
+
+    ``updated_at`` — момент последней смены вида (команда ``!сменитьтрусы``,
+    первая генерация или недельный авто-ресет): пара старше
+    ``PANTS_STYLE_RESET_AFTER_DAYS`` дней тихо перегенерируется при следующем
+    розыгрыше её владельца.
+    """
+
+    __tablename__ = "pants_current"
+
+    chatter_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("chatters.twitch_id", ondelete="CASCADE"), primary_key=True
+    )
+    color: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    adj: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    noun: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=text("(now() at time zone 'utc')"), nullable=False
+    )
+
+
+class PantsTransfer(Base):
+    """Иммутабельный журнал передач трусов: одна строка = один выигранный розыгрыш.
+
+    Транзакции финальны — колонки обновления нет. ``color/adj/noun`` — **снапшот**
+    вида пары на момент передачи (коды ``utils/pants.py``): если владелец потом
+    сменил трусы, у украденной пары останется старый вид. ``channel_id`` — int
+    twitch-ID канала (join с ``users`` делается в приложении через str-конверсию).
+    ``winner == target`` — выиграл собственные трусы.
+    """
+
+    __tablename__ = "pants_transfers"
+    __table_args__ = (
+        Index("ix_pants_transfers_channel_created", "channel_id", "created_at"),
+        Index("ix_pants_transfers_winner_created", "winner_chatter_id", "created_at"),
+        Index("ix_pants_transfers_target_created", "target_chatter_id", "created_at"),
+        Index("ix_pants_transfers_created", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    channel_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    target_chatter_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("chatters.twitch_id", ondelete="CASCADE"), nullable=False
+    )
+    winner_chatter_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("chatters.twitch_id", ondelete="CASCADE"), nullable=False
+    )
+    color: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    adj: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    noun: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    participants_count: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=text("(now() at time zone 'utc')"), nullable=False
+    )
+
+
 class GeneratedImage(Base):
     __tablename__ = "generated_image"
 

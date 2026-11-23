@@ -16,7 +16,9 @@ from .links import LinksCommand
 from .lurk import LurkCommand
 from .memealerts import MemealertsLinkCommand
 from .pants import PantsCommand
+from .pants_change import PantsChangeCommand
 from .pants_deny import PantsDenyCommand
+from .pants_stats import MyPantsCommand, PantsChannelTopCommand, PantsRatingCommand
 from .pasta import PastaCommand
 from .pat import PatCommand
 from .scratch import ScratchCommand
@@ -48,7 +50,11 @@ __all__ = [
     "LurkCommand",
     "MemealertsLinkCommand",
     "PantsCommand",
+    "PantsChangeCommand",
     "PantsDenyCommand",
+    "MyPantsCommand",
+    "PantsChannelTopCommand",
+    "PantsRatingCommand",
     "PastaCommand",
     "PatCommand",
     "ScratchCommand",

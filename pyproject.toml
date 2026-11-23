@@ -136,6 +136,8 @@ select = [
 "routers/api/extension.py" = ["S311"]
 "services/heat_upstream.py" = ["S311"]
 "utils/streamers_sort.py" = ["S311"]
+# Реестр трусов: игровой рандом видов
+"utils/pants.py" = ["S311"]
 # Методы протокола SQLAlchemy TypeDecorator: аргументы продиктованы интерфейсом
 "database/encrypted_string.py" = ["ARG002"]
 # CLI-скрипты: print уместен

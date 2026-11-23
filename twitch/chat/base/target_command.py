@@ -11,7 +11,7 @@ from schemas.twitch import ChatMessageWebhookEventSchema
 from twitch.chat.base.base_command import Command
 from twitch.state_manager import SMParam
 from twitch.utils import extract_targets
-from utils.chat_roles import KNOWN_BOTS
+from utils.chat_roles import KNOWN_BOTS, THIS_BOT_NAME
 
 logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
@@ -47,6 +47,8 @@ class SimpleTargetCommand(Command, ABC):
                     message.chatter_user_name,
                     partial(self.chat_bot.get_random_active_user, streamer),
                     partial(self.chat_bot._user_list_manager.get_active_users, streamer.login_name),
+                    partial(self.chat_bot.get_random_active_bot, streamer),
+                    partial(self.chat_bot.get_random_active_mod, streamer),
                 )
             )
             if len(targets) == 0:
@@ -109,7 +111,7 @@ class SimpleTargetCommand(Command, ABC):
             if response:
                 await self.send_response(chat=streamer, message=response)
                 return
-        if len(targets) == 1 and targets[0].lower() == "@quantum075bot":
+        if len(targets) == 1 and targets[0].lower() == "@" + THIS_BOT_NAME.lower():
             response = await self._this_bot_call_reply(user)
             if response:
                 await self.send_response(chat=streamer, message=response)
@@ -154,7 +156,7 @@ class SimpleTargetCommand(Command, ABC):
         raise NotImplementedError
 
     async def _this_bot_call_reply(self, user: str) -> str | None:
-        return await self._bot_call_reply(user, "@Quantum075Bot")
+        return await self._bot_call_reply(user, "@" + THIS_BOT_NAME)
 
     @abstractmethod
     async def _handle(

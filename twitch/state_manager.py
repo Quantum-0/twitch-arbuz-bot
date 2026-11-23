@@ -22,6 +22,7 @@ class SMParam(StrEnum):
     # Pants
     TARGET_COOLDOWN = auto()
     PARTICIPANTS = auto()
+    RAFFLE_INFO = auto()
 
 
 COMMAND_TYPE = str
@@ -29,7 +30,7 @@ CHANNEL_TYPE = str
 # Юзер — twitch-ID (int) или логин (str): часть команд кладёт стейт по ID,
 # часть (лурк, пирамидки) — по логину; оба варианта поддерживаются рантаймом.
 USER_TYPE = str | int
-VALUE_TYPE = str | int | float | set[str] | bool | None
+VALUE_TYPE = str | int | float | set[str] | list | dict | bool | None
 PARAM_TYPE = SMParam
 
 COMMON_CHANNEL: CHANNEL_TYPE = "COMMON"
@@ -58,7 +59,14 @@ class StateManager(ABC):
         user: USER_TYPE = COMMON_USER,
         command: str = COMMON_COMMAND,
         param: PARAM_TYPE = PARAM_TYPE.DEFAULT,
+        ttl: int | None = None,
     ):
+        """Записать стейт.
+
+        ``ttl`` — срок жизни ключа в секундах (Redis); None — дефолтный TTL
+        менеджера. Нужен для значений дольше дефолта (например, 6-часовой КД
+        смены трусов при default_ttl=4ч).
+        """
         raise NotImplementedError
 
     @abstractmethod
@@ -154,6 +162,7 @@ class InMemoryStateManager(StateManager):
         user: USER_TYPE = COMMON_USER,
         command: str = COMMON_COMMAND,
         param: PARAM_TYPE = PARAM_TYPE.DEFAULT,
+        ttl: int | None = None,  # noqa: ARG002 — in-memory хранилище без TTL
     ):
         channel = channel.lower()
         command = command.lower()

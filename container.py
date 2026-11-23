@@ -16,6 +16,7 @@ from services.memes import MemealertsService
 from services.memes_v2 import MemealertsOAuthService, MemealertsV2Service
 from services.moderation import ModerationService
 from services.mqtt import MQTTClient
+from services.pants import PantsService
 from services.redis_state_manager import RedisStateManager, init_redis
 from services.s3 import FileStorage
 from services.server_metrics import ServerMetricsService
@@ -40,6 +41,7 @@ class Container(containers.DeclarativeContainer):
             "routers.api.bans",
             "routers.api.extension",
             "routers.api.galleries",
+            "routers.api.pants",
             "routers.api.twitch_eventsub",
             "routers.api.user_api",
             "routers.api.user.achievements",
@@ -101,6 +103,10 @@ class Container(containers.DeclarativeContainer):
     )
     achievements = providers.Singleton(
         AchievementsService,
+        db_session_factory=db_session_factory,
+    )
+    pants = providers.Singleton(
+        PantsService,
         db_session_factory=db_session_factory,
     )
     server_metrics = providers.Singleton(

@@ -1,0 +1,469 @@
+"""Сервис трусов: виды пар, журнал передач и рейтинги.
+
+Хранение — три таблицы (``database.models``): ``chatters`` (ленивый справочник
+id→имя), ``pants_current`` (какую пару носит чаттер сейчас), ``pants_transfers``
+(иммутабельный журнал; снапшот вида на момент передачи). Коды видов — стабильные
+int из реестра ``utils/pants.py``.
+
+Методы чат-пути (``get_or_create_current``, ``record_win``, ``change_style``,
+``my_summary``, ``channel_month_top``) глушат исключения с ``logger.warning``:
+сбой статистики не должен ронять розыгрыш. Методы для API исключения пробрасывают.
+"""
+
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from database.models import Chatter, PantsCurrent, PantsTransfer
+from utils.pants import (
+    PANTS_STYLE_RESET_AFTER_DAYS,
+    PantsStyle,
+    random_style,
+)
+
+logger = logging.getLogger(__name__)
+
+_NAIVE_UTC_NOW = sa.text("(now() at time zone 'utc')")
+
+
+@dataclass(frozen=True)
+class MySummary:
+    """Ответ ``!моитрусы``: сколько собрал + последняя выигранная пара."""
+
+    total: int
+    last_style: PantsStyle | None
+    last_target_display_name: str | None
+    # Последняя транзакция — выигрыш собственных трусов («оставил у себя»).
+    last_is_self: bool
+
+
+@dataclass(frozen=True)
+class TopEntry:
+    """Строка топа: чаттер и число трусов."""
+
+    twitch_id: int
+    login: str
+    display_name: str
+    count: int
+
+
+@dataclass(frozen=True)
+class TransferView:
+    """Строка ленты/личной истории для веб-страниц."""
+
+    target_login: str
+    target_display_name: str
+    winner_login: str
+    winner_display_name: str
+    style: PantsStyle
+    participants_count: int
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class ChannelStats:
+    """Агрегат по каналу для глобальной страницы."""
+
+    channel_id: int
+    total: int
+    last_30d: int
+
+
+class PantsService:
+    """Виды пар, запись передач и агрегаты рейтингов."""
+
+    def __init__(self, db_session_factory: Callable[[], AsyncSession]) -> None:
+        self._db = db_session_factory
+
+    # ------------------------------------------------------------------
+    # Чат-путь (исключения глушатся)
+    # ------------------------------------------------------------------
+
+    async def get_or_create_current(self, twitch_id: int, login: str, display_name: str) -> PantsStyle | None:
+        """Текущий вид пары чаттера; при первом обращении — генерация.
+
+        Недельный авто-ресет: если вид не менялся дольше
+        ``PANTS_STYLE_RESET_AFTER_DAYS`` — тихо перегенерируется (триггер —
+        следующий розыгрыш этой пары). ``None`` — ошибка БД (вызывающий
+        показывает сообщение без вида).
+        """
+        try:
+            async with self._db() as session:
+                await self._ensure_chatter(session, twitch_id, login, display_name)
+                current = await self._current_style(session, twitch_id)
+                if current is None:
+                    style = random_style()
+                    await session.execute(
+                        pg_insert(PantsCurrent)
+                        .values(chatter_id=twitch_id, color=style.color, adj=style.adj, noun=style.noun)
+                        .on_conflict_do_nothing(index_elements=[PantsCurrent.chatter_id])
+                    )
+                elif datetime.utcnow() - current.updated_at > timedelta(days=PANTS_STYLE_RESET_AFTER_DAYS):
+                    style = random_style(current.style)
+                    await session.execute(
+                        sa.update(PantsCurrent)
+                        .where(PantsCurrent.chatter_id == twitch_id)
+                        .values(color=style.color, adj=style.adj, noun=style.noun, updated_at=_NAIVE_UTC_NOW)
+                    )
+                else:
+                    style = current.style
+                await session.commit()
+                return style
+        except Exception:
+            logger.warning("Pants: get_or_create_current failed user=%s", twitch_id, exc_info=True)
+            return None
+
+    async def change_style(self, twitch_id: int, login: str, display_name: str) -> tuple[PantsStyle | None, PantsStyle]:
+        """Смена вида по ``!сменитьтрусы``: (старый, новый).
+
+        Старый ``None`` — пары ещё не было (создаём первую). Новый вид
+        гарантированно отличается от старого. Исключение пробрасывается:
+        команда не должна объявлять смену, если она не записалась.
+        """
+        try:
+            async with self._db() as session:
+                await self._ensure_chatter(session, twitch_id, login, display_name)
+                current = await self._current_style(session, twitch_id)
+                old = current.style if current is not None else None
+                fresh = random_style(old)
+                if current is None:
+                    await session.execute(
+                        pg_insert(PantsCurrent).values(
+                            chatter_id=twitch_id, color=fresh.color, adj=fresh.adj, noun=fresh.noun
+                        )
+                    )
+                else:
+                    await session.execute(
+                        sa.update(PantsCurrent)
+                        .where(PantsCurrent.chatter_id == twitch_id)
+                        .values(color=fresh.color, adj=fresh.adj, noun=fresh.noun, updated_at=_NAIVE_UTC_NOW)
+                    )
+                await session.commit()
+                return old, fresh
+        except Exception:
+            logger.warning("Pants: change_style failed user=%s", twitch_id, exc_info=True)
+            raise
+
+    async def record_win(
+        self,
+        channel_id: int,
+        target: tuple[int, str, str],
+        winner: tuple[int, str, str],
+        style: PantsStyle,
+        participants_count: int,
+    ) -> None:
+        """Записать передачу: winner забрал пару target (снапшот вида).
+
+        Upsert делаем для обоих: target мог не записаться при старте розыгрыша
+        (БД была недоступна) — без записи упал бы FK и передача потерялась.
+        """
+        try:
+            async with self._db() as session:
+                await self._ensure_chatter(session, *target)
+                await self._ensure_chatter(session, *winner)
+                await session.execute(
+                    pg_insert(PantsTransfer).values(
+                        channel_id=channel_id,
+                        target_chatter_id=target[0],
+                        winner_chatter_id=winner[0],
+                        color=style.color,
+                        adj=style.adj,
+                        noun=style.noun,
+                        participants_count=participants_count,
+                    )
+                )
+                await session.commit()
+        except Exception:
+            logger.warning(
+                "Pants: record_win failed channel=%s target=%s winner=%s",
+                channel_id,
+                target[0],
+                winner[0],
+                exc_info=True,
+            )
+
+    async def my_summary(self, channel_id: int, chatter_twitch_id: int) -> MySummary | None:
+        """Данные ``!моитрусы``: всего выиграно на канале + последняя пара."""
+        try:
+            async with self._db() as session:
+                total = (
+                    await session.execute(
+                        sa.select(sa.func.count())
+                        .select_from(PantsTransfer)
+                        .where(
+                            PantsTransfer.channel_id == channel_id,
+                            PantsTransfer.winner_chatter_id == chatter_twitch_id,
+                        )
+                    )
+                ).scalar_one()
+                last = (
+                    await session.execute(
+                        sa.select(PantsTransfer, Chatter.display_name)
+                        .join(Chatter, Chatter.twitch_id == PantsTransfer.target_chatter_id)
+                        .where(
+                            PantsTransfer.channel_id == channel_id,
+                            PantsTransfer.winner_chatter_id == chatter_twitch_id,
+                        )
+                        .order_by(PantsTransfer.created_at.desc(), PantsTransfer.id.desc())
+                        .limit(1)
+                    )
+                ).first()
+                if last is None:
+                    return MySummary(total=0, last_style=None, last_target_display_name=None, last_is_self=False)
+                transfer, target_name = last
+                return MySummary(
+                    total=total,
+                    last_style=PantsStyle(color=transfer.color, adj=transfer.adj, noun=transfer.noun),
+                    last_target_display_name=target_name,
+                    last_is_self=transfer.target_chatter_id == chatter_twitch_id,
+                )
+        except Exception:
+            logger.warning("Pants: my_summary failed user=%s", chatter_twitch_id, exc_info=True)
+            return None
+
+    async def channel_month_top(self, channel_id: int, limit: int = 3) -> tuple[list[TopEntry], list[TopEntry]]:
+        """Данные ``!трусыканала``: (топ забравших, топ терявших) за 30 дней."""
+        try:
+            async with self._db() as session:
+                since = datetime.utcnow() - timedelta(days=30)
+                stolen = await self._top(session, kind="stolen", channel_id=channel_id, since=since, limit=limit)
+                lost = await self._top(session, kind="lost", channel_id=channel_id, since=since, limit=limit)
+                return stolen, lost
+        except Exception:
+            logger.warning("Pants: channel_month_top failed channel=%s", channel_id, exc_info=True)
+            return [], []
+
+    # ------------------------------------------------------------------
+    # API веб-страниц (исключения пробрасываются)
+    # ------------------------------------------------------------------
+
+    async def top(
+        self,
+        *,
+        kind: str,
+        channel_id: int | None = None,
+        since: datetime | None = None,
+        limit: int = 10,
+    ) -> list[TopEntry]:
+        """Топ чаттеров: ``stolen`` — забрали больше всех (winner, без self-win),
+        ``lost`` — чьи трусы чаще всего забирали (target, без self-win)."""
+        async with self._db() as session:
+            return await self._top(session, kind=kind, channel_id=channel_id, since=since, limit=limit)
+
+    async def recent(self, *, channel_id: int | None = None, limit: int = 20) -> list[TransferView]:
+        """Последние передачи (новые первыми)."""
+        async with self._db() as session:
+            return await self._recent(session, channel_id=channel_id, limit=limit)
+
+    async def total(self, *, channel_id: int | None = None, since: datetime | None = None) -> int:
+        """Число передач (канал/окно опциональны; всё вместе — по всему боту)."""
+        async with self._db() as session:
+            q = sa.select(sa.func.count()).select_from(PantsTransfer)
+            if channel_id is not None:
+                q = q.where(PantsTransfer.channel_id == channel_id)
+            if since is not None:
+                q = q.where(PantsTransfer.created_at >= since)
+            return (await session.execute(q)).scalar_one()
+
+    async def me_recent(
+        self, *, chatter_twitch_id: int, side: str, channel_id: int | None = None, limit: int = 10
+    ) -> list[TransferView]:
+        """Личная история: ``won`` — где забрал, ``lost`` — где украли мои."""
+        async with self._db() as session:
+            return await self._history(
+                session, chatter_twitch_id=chatter_twitch_id, side=side, channel_id=channel_id, limit=limit
+            )
+
+    async def me_self_wins(self, *, chatter_twitch_id: int, channel_id: int | None = None) -> int:
+        """Сколько раз чаттер выиграл собственные трусы (winner == target)."""
+        async with self._db() as session:
+            q = (
+                sa.select(sa.func.count())
+                .select_from(PantsTransfer)
+                .where(
+                    PantsTransfer.winner_chatter_id == chatter_twitch_id,
+                    PantsTransfer.target_chatter_id == chatter_twitch_id,
+                )
+            )
+            if channel_id is not None:
+                q = q.where(PantsTransfer.channel_id == channel_id)
+            return (await session.execute(q)).scalar_one()
+
+    async def channels_stats(self, *, limit: int = 30) -> list[ChannelStats]:
+        """Каналы по числу передач: сортировка по окну 30 дней, топ-N."""
+        async with self._db() as session:
+            total_rows = (
+                await session.execute(
+                    sa.select(PantsTransfer.channel_id, sa.func.count().label("cnt")).group_by(PantsTransfer.channel_id)
+                )
+            ).all()
+            since = datetime.utcnow() - timedelta(days=30)
+            recent_rows = (
+                await session.execute(
+                    sa.select(PantsTransfer.channel_id, sa.func.count().label("cnt"))
+                    .where(PantsTransfer.created_at >= since)
+                    .group_by(PantsTransfer.channel_id)
+                )
+            ).all()
+            recent = {row.channel_id: row.cnt for row in recent_rows}
+            stats = [
+                ChannelStats(channel_id=row.channel_id, total=row.cnt, last_30d=recent.get(row.channel_id, 0))
+                for row in total_rows
+            ]
+            stats.sort(key=lambda s: (s.last_30d, s.total), reverse=True)
+            return stats[:limit]
+
+    async def me_top_channels(self, *, chatter_twitch_id: int, side: str, limit: int = 10) -> list[tuple[int, int]]:
+        """Каналы, где чаттер чаще всего забирал (``won``) / терял (``lost``)."""
+        async with self._db() as session:
+            column = PantsTransfer.winner_chatter_id if side == "won" else PantsTransfer.target_chatter_id
+            q = (
+                sa.select(PantsTransfer.channel_id, sa.func.count().label("cnt"))
+                .where(column == chatter_twitch_id)
+                .group_by(PantsTransfer.channel_id)
+                .order_by(sa.desc("cnt"))
+                .limit(limit)
+            )
+            if side == "lost":
+                q = q.where(PantsTransfer.winner_chatter_id != chatter_twitch_id)
+            rows = (await session.execute(q)).all()
+            return [(row.channel_id, row.cnt) for row in rows]
+
+    # ------------------------------------------------------------------
+    # Внутренние хелперы
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    async def _ensure_chatter(session: AsyncSession, twitch_id: int, login: str, display_name: str) -> None:
+        """Upsert справочника чаттеров (id — ключ, login/name обновляются)."""
+        await session.execute(
+            pg_insert(Chatter)
+            .values(twitch_id=twitch_id, login=login, display_name=display_name)
+            .on_conflict_do_update(
+                index_elements=[Chatter.twitch_id],
+                set_={"login": login, "display_name": display_name},
+            )
+        )
+
+    @staticmethod
+    async def _current_style(session: AsyncSession, twitch_id: int) -> "_StyledCurrent | None":
+        row = (
+            await session.execute(sa.select(PantsCurrent).where(PantsCurrent.chatter_id == twitch_id))
+        ).scalar_one_or_none()
+        if row is None:
+            return None
+        return _StyledCurrent(PantsStyle(color=row.color, adj=row.adj, noun=row.noun), row.updated_at)
+
+    @staticmethod
+    async def _top(
+        session: AsyncSession,
+        *,
+        kind: str,
+        channel_id: int | None,
+        since: datetime | None,
+        limit: int,
+    ) -> list[TopEntry]:
+        join_column = PantsTransfer.winner_chatter_id if kind == "stolen" else PantsTransfer.target_chatter_id
+        q = (
+            sa.select(
+                Chatter.twitch_id,
+                Chatter.login,
+                Chatter.display_name,
+                sa.func.count().label("cnt"),
+            )
+            .join(PantsTransfer, join_column == Chatter.twitch_id)
+            # Self-win («оставил у себя») не считается ни кражей, ни потерей
+            .where(PantsTransfer.winner_chatter_id != PantsTransfer.target_chatter_id)
+            .group_by(Chatter.twitch_id, Chatter.login, Chatter.display_name)
+            .order_by(sa.desc("cnt"), Chatter.display_name)
+            .limit(limit)
+        )
+        if channel_id is not None:
+            q = q.where(PantsTransfer.channel_id == channel_id)
+        if since is not None:
+            q = q.where(PantsTransfer.created_at >= since)
+        rows = (await session.execute(q)).all()
+        return [TopEntry(twitch_id=r.twitch_id, login=r.login, display_name=r.display_name, count=r.cnt) for r in rows]
+
+    @staticmethod
+    async def _recent(session: AsyncSession, *, channel_id: int | None, limit: int) -> list[TransferView]:
+        q = _history_query().order_by(PantsTransfer.created_at.desc(), PantsTransfer.id.desc()).limit(limit)
+        if channel_id is not None:
+            q = q.where(PantsTransfer.channel_id == channel_id)
+        rows = (await session.execute(q)).all()
+        return [_transfer_view(row) for row in rows]
+
+    @staticmethod
+    async def _history(
+        session: AsyncSession,
+        *,
+        chatter_twitch_id: int,
+        side: str,
+        channel_id: int | None,
+        limit: int,
+    ) -> list[TransferView]:
+        column = PantsTransfer.winner_chatter_id if side == "won" else PantsTransfer.target_chatter_id
+        q = (
+            _history_query()
+            .where(column == chatter_twitch_id)
+            .order_by(PantsTransfer.created_at.desc(), PantsTransfer.id.desc())
+            .limit(limit)
+        )
+        if channel_id is not None:
+            q = q.where(PantsTransfer.channel_id == channel_id)
+        rows = (await session.execute(q)).all()
+        return [_transfer_view(row) for row in rows]
+
+
+def _history_query() -> sa.Select:
+    """select передачи + оба чаттера (target/winner) для ленты и личных историй."""
+    target = _chatters_alias("target")
+    winner = _chatters_alias("winner")
+    return (
+        sa.select(
+            PantsTransfer,
+            target.c.login.label("target_login"),
+            target.c.display_name.label("target_name"),
+            winner.c.login.label("winner_login"),
+            winner.c.display_name.label("winner_name"),
+        )
+        .join(target, target.c.twitch_id == PantsTransfer.target_chatter_id)
+        .join(winner, winner.c.twitch_id == PantsTransfer.winner_chatter_id)
+    )
+
+
+def _chatters_alias(name: str):
+    """Легковесный алиас таблицы chatters для join'ов в запросах ленты."""
+    return sa.table(
+        "chatters",
+        sa.column("twitch_id"),
+        sa.column("login"),
+        sa.column("display_name"),
+    ).alias(name)
+
+
+@dataclass(frozen=True)
+class _StyledCurrent:
+    """Текущая пара + метка её последней смены (для авто-ресета)."""
+
+    style: PantsStyle
+    updated_at: datetime
+
+
+def _transfer_view(row) -> TransferView:
+    transfer = row[0]
+    mapping = row._mapping
+    return TransferView(
+        target_login=mapping["target_login"],
+        target_display_name=mapping["target_name"],
+        winner_login=mapping["winner_login"],
+        winner_display_name=mapping["winner_name"],
+        style=PantsStyle(color=transfer.color, adj=transfer.adj, noun=transfer.noun),
+        participants_count=transfer.participants_count,
+        created_at=transfer.created_at,
+    )

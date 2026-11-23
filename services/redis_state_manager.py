@@ -134,6 +134,8 @@ class RedisStateManager(StateManager):
             return f"j{json.dumps(list(value), separators=(',', ':'))}"
         if isinstance(value, bool):
             return f"b{int(value)}"
+        if isinstance(value, (list, dict)):
+            return f"j{json.dumps(value, separators=(',', ':'))}"
         if value is None:
             return ""
         raise TypeError("Invalid type")
@@ -164,6 +166,7 @@ class RedisStateManager(StateManager):
         user: USER_TYPE = COMMON_USER,
         command: str = COMMON_COMMAND,
         param: PARAM_TYPE = PARAM_TYPE.DEFAULT,
+        ttl: int | None = None,
     ) -> None:
         main_key = f"sm:{channel}:{command}:{user}:{param}"
         redis_value: str | None = await self._encode_value(value)
@@ -172,7 +175,7 @@ class RedisStateManager(StateManager):
                 await self.del_state(channel=channel, user=user, command=command, param=param)
             else:
                 assert redis_value is not None  # noqa: S101 -- encode не-None значения всегда возвращает str
-                await self._r.set(main_key, redis_value, ex=self._default_ttl)
+                await self._r.set(main_key, redis_value, ex=ttl if ttl is not None else self._default_ttl)
                 await self._r.sadd(f"idx:channel:{channel}", main_key)
                 await self._r.sadd(f"idx:command:{command}", main_key)
                 await self._r.sadd(f"idx:user:{user}", main_key)

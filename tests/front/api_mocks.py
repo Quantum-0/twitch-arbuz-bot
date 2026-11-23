@@ -90,10 +90,54 @@ FLOWVIZ_RESPONSE: dict[str, Any] = {
 }
 
 
+# Рейтинги трусов (/pants, /pants/<канал>): правдоподобные данные страниц.
+PANTS_TOP = {
+    "items": [
+        {"login": "thief1", "display_name": "ThiefOne", "count": 12},
+        {"login": "thief2", "display_name": "ThiefTwo", "count": 7},
+    ]
+}
+PANTS_TRANSFER = {
+    "target_login": "vasya",
+    "target_display_name": "Vasya",
+    "winner_login": "thief1",
+    "winner_display_name": "ThiefOne",
+    "style": "красные кружевные трусы",
+    "participants_count": 4,
+    "created_at": "2026-11-20T12:00:00",
+}
+PANTS_RESPONSES: dict[str, Any] = {
+    "/api/pants/global/totals": {"total": 1234, "month": 56},
+    "/api/pants/channels": {"items": [{"login": "mock_streamer", "avatar_url": None, "total": 30, "month": 12}]},
+    "/api/pants/me": {"won": [PANTS_TRANSFER], "lost": [PANTS_TRANSFER], "self_wins": 2},
+    "/api/pants/me/channels": {
+        "won": [{"login": "mock_streamer", "avatar_url": None, "count": 8}],
+        "lost": [{"login": "mock_streamer", "avatar_url": None, "count": 3}],
+    },
+}
+
+
+def _pants_response(path: str) -> tuple[int, Any] | None:
+    """Мок ручек рейтингов трусов: top/recent/totals с параметрами запроса."""
+    if path in PANTS_RESPONSES:
+        return 200, PANTS_RESPONSES[path]
+    if path.startswith("/api/pants/"):
+        if path.endswith("/top"):
+            return 200, PANTS_TOP
+        if path.endswith("/recent"):
+            return 200, {"items": [PANTS_TRANSFER]}
+        if path.endswith("/totals"):
+            return 200, {"channel_total": 30, "channel_month": 12, "global_total": 1234}
+    return None
+
+
 def default_for(method: str, path: str) -> tuple[int, dict[str, Any] | list[Any]]:
     """Дефолтный мок-ответ для запроса. Неизвестные ручки — тоже мок, чтобы
     дев-сервер не падал и фронт не ходил дальше нас."""
     if method == "GET":
+        pants = _pants_response(path)
+        if pants is not None:
+            return pants
         if path in CHECK_RESPONSES:
             return 200, CHECK_RESPONSES[path]
         if path == "/api/user/telegram/settings":

@@ -18,12 +18,14 @@ import twitch.chat.bot as bot_module
 from database.models import User
 from exceptions import ToManyChatUnsubscribesStartupException, UserNotFoundInDatabase
 from schemas.api import StatsType
+from schemas.enums import ChatterRole
 from schemas.twitch import ChatMessageWebhookEventSchema
 from tests.unit.fixtures.fake_redis import SessionCtx
 from twitch.chat.base.base_command import Command
 from twitch.chat.bot import ChatBot
 from twitch.chat.command_manager import CommandsManager
 from twitch.state_manager import InMemoryStateManager
+from twitch.user_list_manager import ActiveChatter
 
 
 def make_event(
@@ -117,8 +119,11 @@ class FakeUserListManager:
     async def handle(self, channel: str, message: Any) -> None:
         self.handled.append(channel)
 
-    def get_active_entries(self, channel: str, timeout: float | None = None) -> list[tuple[str, int, float]]:  # noqa: ARG002
-        return [("Alice", 11, time() - 30), ("Bob", 22, time() - 90)]
+    def get_active_entries(self, channel: str, timeout: float | None = None) -> list[Any]:  # noqa: ARG002
+        return [
+            ActiveChatter(name="Alice", twitch_id=11, login="alice", ts=time() - 30, role=ChatterRole.CHATTER),
+            ActiveChatter(name="Bob", twitch_id=22, login="bob", ts=time() - 90, role=ChatterRole.CHATTER),
+        ]
 
     def get_active_users(self, channel: str, timeout: float | None = None) -> list[tuple[str, float]]:  # noqa: ARG002
         return [("Alice", time() - 30), ("Bob", time() - 90)]
@@ -358,9 +363,10 @@ class TestStartup:
         assert bot._chat is fake_chat
         assert bot._twitch is fake_twitch
         assert len(bot._handler_manager.handlers) == 8
-        assert len(bot._command_manager.commands) == 29
+        assert len(bot._command_manager.commands) == 33
         names = {c.command_name for c in bot._command_manager.commands}
         assert {"pants", "dice", "ban", "unban", "links", "steam", "whoami"} <= names
+        assert {"pants_change", "my_pants", "pants_channel_top", "pants_rating"} <= names
 
 
 class TestOnMessageIntegration:
@@ -625,9 +631,9 @@ class TestUserListManager:
         await ulm.handle("chan", make_event(chatter_id=1, chatter_login="old"))
         await ulm.handle("chan", make_event(chatter_id=2, chatter_login="new"))
 
-        names = [name for name, _, _ in ulm.get_active_entries("chan")]
+        names = [entry.name for entry in ulm.get_active_entries("chan")]
         assert names == ["New", "Old"]  # свежие первыми
-        assert [name for name, _, _ in ulm.get_active_entries("chan", timeout=-1)] == []
+        assert [entry.name for entry in ulm.get_active_entries("chan", timeout=-1)] == []
 
 
 class TestUpdateBotChannels:

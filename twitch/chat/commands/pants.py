@@ -2,29 +2,30 @@ import asyncio
 import logging
 import random
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from functools import partial
 from operator import itemgetter
 from time import time
+from typing import Any
 
 import sqlalchemy as sa
 from opentelemetry import trace
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.models import PantsDeny, TwitchUserSettings, User
+from schemas.enums import ChatterRole
 from twitch.chat.base.cooldown_command import SimpleCDCommand
 from twitch.state_manager import SMParam, StateManager
-from twitch.utils import extract_targets
+from twitch.user_list_manager import ActiveChatter
+from twitch.utils import BOT_ALIAS, MOD_ALIAS, extract_targets
 from utils.misc import call_with_delay, run_in_clean_otel_context
+from utils.pants import PantsStyle
 
 logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
 
 # Ачивка «Вернул своё»: минимум участников, претендующих на трусы стримера.
 PANTS_ACHIEVEMENT_MIN_PARTICIPANTS = 5
-
-# Заготовки «типов трусов» для будущих вариантов анонса победителя (TODO)
-_PANTS_TYPES_PLAIN = {"красные", "чёрные", "белые", "чистые", "ношенные"}
-_PANTS_TYPES_FANCY = {"с сердечками", "кружевные", "семейные", "эротичные"}
 
 
 def pants_achievement_earned(channel_login: str, target: str, winner: str, participants_count: int) -> bool:
@@ -38,12 +39,257 @@ def pants_achievement_earned(channel_login: str, target: str, winner: str, parti
 
 def _target_key(target_ids: dict[str, int], name: str) -> str | int:
     """Ключ TARGET_COOLDOWN: twitch-id цели (резолв по имени из снапшота активных,
-    см. _handle), фолбэк — имя. По имени ключ коллизится (одинаковые display name)
+    см. _handle), фолбэк — имя. По имени ключ коллизит (одинаковые display name)
     и обходится сменой ника."""
     return target_ids.get(name.lower(), name)
 
 
-class PantsCommand(SimpleCDCommand):
+@dataclass(frozen=True)
+class RaffleContext:
+    """Контекст идущего розыгрыша (Redis, SMParam.RAFFLE_INFO).
+
+    ``target`` — тройка (twitch_id, login, display_name) цели; ``style`` —
+    снапшот вида разыгрываемой пары; ``mode``: ``raffle`` — обычный розыгрыш,
+    ``change`` — розыгрыш сменённой пары (``!сменитьтрусы``).
+    """
+
+    target_id: int | None
+    target_login: str | None
+    target_name: str
+    style: PantsStyle | None
+    mode: str = "raffle"
+
+    def to_state(self) -> dict[str, Any]:
+        return {
+            "target": [self.target_id, self.target_login, self.target_name],
+            "style": [self.style.color, self.style.adj, self.style.noun] if self.style else None,
+            "mode": self.mode,
+        }
+
+    @classmethod
+    def from_state(cls, raw: dict[str, Any] | None) -> "RaffleContext | None":
+        """None — контекста нет или стейт повреждён (тогда розыгрыш завершится
+        анонимно и без записи в журнал, но стейт будет вычищен)."""
+        if not raw:
+            return None
+        try:
+            target = raw.get("target") or []
+            style_raw = raw.get("style")
+            return cls(
+                target_id=target[0] if len(target) > 0 else None,
+                target_login=target[1] if len(target) > 1 else None,
+                target_name=target[2] if len(target) > 2 else "",
+                style=PantsStyle(*style_raw) if style_raw else None,
+                mode=raw.get("mode", "raffle"),
+            )
+        except Exception:
+            logger.warning("Pants: malformed raffle context state: %r", raw, exc_info=True)
+            return None
+
+
+def _participants_phrase(count: int) -> str:
+    """«принял участие аж целый N человек/человека» — склонение количества."""
+    if count == 1:
+        return f"принял участие аж целый {count} человек!"
+    if count <= 4:
+        return f"приняло участие аж целых {count} человека!"
+    return f"приняло участие аж целых {count} человек!"
+
+
+def _winner_message(style: PantsStyle | None, winner: str, target: str) -> str:
+    """Сообщение победителю; вид пары — родительный падеж («обладателем ...»)."""
+    if winner.lower() == target.lower():
+        own = f" собственных {style.title(genitive=True)}!" if style else " собственных трусов!"
+        return (
+            f"@{winner}! Поздравляем, сегодня ты становишься счастливым обладателем{own}"
+            f" Надевай их скорее обратно! И больше не снимай!"
+        )
+    pants_phrase = f" {style.title(genitive=True)} @{target}!" if style else f" трусов @{target}!"
+    return f"@{winner}! Поздравляем, сегодня ты становишься счастливым обладателем{pants_phrase}"
+
+
+class PantsRaffleMixin:
+    """Общий движок розыгрыша трусов: стейт, таймер финала, запись в журнал.
+
+    Используется ``PantsCommand`` (обычный розыгрыш) и ``PantsChangeCommand``
+    (розыгрыш сменённой пары). Работает поверх атрибутов ``Command``
+    (аннотированы ниже): ``_state_manager`` / ``send_response``; стейт-ключи —
+    общие, под ``PantsCommand.command_name`` (розыгрыш на канале всегда один).
+    """
+
+    _state_manager: StateManager
+    send_response: Callable[..., Awaitable[None]]
+
+    @property
+    def _raffle_command_name(self) -> str:
+        return PantsCommand.command_name
+
+    async def _clear_raffle_state(self, channel_login: str) -> None:
+        for param in (SMParam.USER, SMParam.PARTICIPANTS, SMParam.RAFFLE_INFO):
+            await self._state_manager.del_state(channel=channel_login, command=self._raffle_command_name, param=param)
+
+    async def start_raffle(self, channel: User, target: ActiveChatter, style: PantsStyle | None, mode: str) -> None:
+        """Поставить стейт розыгрыша и запустить 60-секундный таймер финала.
+
+        Сообщение-анонс возвращает вызывающая команда (единый поток ответа
+        SimpleCDCommand), здесь — только механика.
+        """
+        ctx = RaffleContext(
+            target_id=target.twitch_id,
+            target_login=target.login,
+            target_name=target.name,
+            style=style,
+            mode=mode,
+        )
+        await self._state_manager.set_state(
+            channel=channel.login_name, command=self._raffle_command_name, param=SMParam.USER, value=target.name
+        )
+        await self._state_manager.set_state(
+            channel=channel.login_name, command=self._raffle_command_name, param=SMParam.PARTICIPANTS, value=[]
+        )
+        await self._state_manager.set_state(
+            channel=channel.login_name,
+            command=self._raffle_command_name,
+            param=SMParam.RAFFLE_INFO,
+            value=ctx.to_state(),
+        )
+        asyncio.create_task(call_with_delay(60, run_in_clean_otel_context(self.finish_raffle(channel, target.name))))
+
+    async def finish_raffle(self, channel: User, target: str) -> None:
+        """Финал: выбор победителя, анонс, запись передачи в журнал, ачивка."""
+        logger.info(f"Finishing raffle for channel {channel.login_name}")
+        with tracer.start_as_current_span("Pants Raffle: Processing Result"):
+            target_from_sm = await self._state_manager.get_state(
+                channel=channel.login_name, command=self._raffle_command_name, param=SMParam.USER
+            )
+            participants: list[list[Any]] | None = await self._state_manager.get_state(
+                channel=channel.login_name, command=self._raffle_command_name, param=SMParam.PARTICIPANTS
+            )
+            ctx_raw = await self._state_manager.get_state(
+                channel=channel.login_name, command=self._raffle_command_name, param=SMParam.RAFFLE_INFO
+            )
+            ctx = RaffleContext.from_state(ctx_raw)
+            logger.info(f"Participants: {participants}")
+            if participants is None or not target_from_sm or target_from_sm.lower() != target.lower():
+                logger.info("Raffle was canceled")
+                return
+            # Защита от кривого/легаси стейта (деплой посреди розыгрыша: раньше
+            # участники были set'ом имён) — такой розыгрыш не финишируем по данным.
+            # Валидный пустой список («никто не ставил +») — не легаси.
+            if any(not isinstance(p, list) or len(p) != 3 for p in participants):
+                logger.warning("Raffle has malformed participants state, dropping raffle")
+                await self._clear_raffle_state(channel.login_name)
+                return
+
+            if len(participants) == 0:
+                logger.info("Nobody entered")
+                if ctx is not None and ctx.mode == "change":
+                    message = (
+                        f"Розыгрыш окончен! Но старые трусы @{target} никто не захотел забирать,"
+                        f" поэтому они улетают в стирку навсегда :c"
+                    )
+                else:
+                    message = (
+                        f"Розыгрыш окончен! Но, к сожалению, никто не принял участие в розыгрыше"
+                        f" твоих трусов, @{target}, поэтому они остаются при тебе :с"
+                    )
+                await self.send_response(chat=channel, message=message)
+                await self._clear_raffle_state(channel.login_name)
+                return
+
+            winner_entry: list[Any] = random.choice(list(participants))
+            winner_name: str = winner_entry[2]
+            logger.info(f"winner = {winner_name}")
+
+            # Информируем об окончании розыгрыша
+            participants_count = len(participants)
+            msg = (
+                f"Розыгрыш трусов окончен! В нашей лотерее {_participants_phrase(participants_count)}"
+                f" Время объявлять победителя! Итак.. Трусы @{target} сегодня получааааает... *барабанная дробь*"
+            )
+            await self.send_response(chat=channel, message=msg)
+
+        await asyncio.sleep(3)
+
+        with tracer.start_as_current_span("Pants Raffle: Announce Winner"):
+            # Жертва могла отменить розыгрыш «-» во время драматической паузы:
+            # хендлер уже почистил стейт и ответил «розыгрыш отменяется» —
+            # победителя не объявляем и передачу не пишем. Сверяем и имя цели,
+            # и что победитель всё ещё в списке участников: иначе при отмене
+            # и мгновенном новом розыгрыше той же цели финал старого украл бы
+            # результат нового
+            user_after_pause = await self._state_manager.get_state(
+                channel=channel.login_name, command=self._raffle_command_name, param=SMParam.USER
+            )
+            participants_after_pause = await self._state_manager.get_state(
+                channel=channel.login_name, command=self._raffle_command_name, param=SMParam.PARTICIPANTS
+            )
+            if (
+                not user_after_pause
+                or user_after_pause.lower() != target.lower()
+                or not isinstance(participants_after_pause, list)
+                or winner_entry not in participants_after_pause
+            ):
+                logger.info("Raffle was canceled/replaced during the final pause")
+                return
+
+            # Объявляем победителя (склонение — внутри хелпера)
+            style = ctx.style if ctx is not None else None
+            if winner_name.lower() == target.lower():
+                logger.info("Winner = self")
+            await self.send_response(chat=channel, message=_winner_message(style, winner_name, target))
+
+            await self._clear_raffle_state(channel.login_name)
+            logger.info("State for pants raffle is erased")
+
+            await self._record_transfer(channel, ctx, winner_entry, participants_count)
+
+            # Ачивка «Вернул своё»: свой канал, свои трусы, победа при 5+ участниках.
+            # Только обычный розыгрыш: выигрыш своей сменённой пары — не «зрители
+            # пытались украсть». После очистки стейтов и под try: сбой ачивки
+            # не должен ломать розыгрыш.
+            if (
+                ctx is not None
+                and ctx.mode == "raffle"
+                and pants_achievement_earned(channel.login_name, target, winner_name, participants_count)
+            ):
+                try:
+                    from container_runtime import get_container
+
+                    await get_container().achievements().unlock(channel.twitch_id, "pants_kept")
+                except Exception:
+                    logger.warning("Pants achievement unlock failed", exc_info=True)
+
+    async def _record_transfer(
+        self, channel: User, ctx: RaffleContext | None, winner_entry: list[Any], participants_count: int
+    ) -> None:
+        """Записать передачу в журнал (сервис глушит свои ошибки сам).
+
+        Без снапшота вида (БД лежала при старте) запись пропускаем: фейковый
+        вид в журнале хуже отсутствия записи.
+        """
+        if ctx is None or not ctx.target_id or not winner_entry[0] or ctx.style is None:
+            logger.warning("Pants: skip transfer record, no raffle context, target id or style")
+            return
+        try:
+            from container_runtime import get_container
+
+            await (
+                get_container()
+                .pants()
+                .record_win(
+                    channel_id=int(channel.twitch_id),
+                    target=(ctx.target_id, ctx.target_login or "", ctx.target_name),
+                    winner=(winner_entry[0], winner_entry[1], winner_entry[2]),
+                    style=ctx.style,
+                    participants_count=participants_count,
+                )
+            )
+        except Exception:
+            logger.warning("Pants: transfer record failed", exc_info=True)
+
+
+class PantsCommand(PantsRaffleMixin, SimpleCDCommand):
     command_name = "pants"
     command_aliases = ["трусы", "pants"]
     command_description = "Запустить розыгрыш трусов"
@@ -68,31 +314,89 @@ class PantsCommand(SimpleCDCommand):
     def is_enabled(self, streamer_settings: TwitchUserSettings) -> bool:
         return streamer_settings.enable_pants
 
-    async def _explicit_target(self, streamer: User, user: str, message: str) -> tuple[str | None, str | None]:
-        """Явная цель «!трусы @имя»: (target, None) при успехе, (None, ответ-отказ) при ошибке,
-        (None, None) — цель не указана (сообщение без «@...»)."""
-        if not message.lower().startswith("!трусы @"):
-            return None, None
+    async def _explicit_target(
+        self, streamer: User, user: str, message: str, active_users: list[str]
+    ) -> tuple[str | None, str | None]:
+        """Явная цель «!трусы @имя/стримера/бота/модера/...»: (target, None) при
+        успехе, (None, ответ-отказ) при ошибке, (None, None) — цель не указана.
+        Здесь же — валидация цели (активность, deny-лист)."""
         targets = await extract_targets(
             message,
             streamer.login_name,
             user,
             partial(self.chat_bot.get_random_active_user, streamer),
             partial(self.chat_bot._user_list_manager.get_active_users, streamer.login_name),
-        )  # TODO replace with display name
+            # Наш бот не участвует в розыгрыше трусов: его исходящие не приходят
+            # вебхуком, в списке активных он не бывает
+            partial(self.chat_bot.get_random_active_bot, streamer, include_self=False),
+            partial(self.chat_bot.get_random_active_mod, streamer),
+        )
         logger.info(f"Target = {targets}")
         if not targets:
-            # «!трусы @» без ника: extract_targets отбрасывает «@» — раньше падал IndexError
-            return (
-                None,
-                'Не вижу такого пользователя :< Разыгрывать трусы можно только тех людей, кто писал в чатик ^^"',
-            )
+            words = {word.lower() for word in message.split()}
+            if words & BOT_ALIAS:
+                return None, "Не нашлось активных ботов, чьи трусы можно стащить :с"
+            if words & MOD_ALIAS:
+                return None, "Не нашлось модераторов, чьи трусы можно стащить :с"
+            # «!трусы @» без ника: юзер явно хотел цель — не подсовываем рандом
+            if any(word.startswith("@") for word in message.split()[1:]):
+                return (
+                    None,
+                    'Не вижу такого пользователя :< Разыгрывать трусы можно только тех людей, кто писал в чатик ^^"',
+                )
+            return None, None
         if len(targets) > 1:
             return (
                 None,
                 "Для розыгрыша трусов нужно выбрать только одну цель! Нельзя утаскивать трусы у людей массово, это неприлично!",
             )
-        return targets[0][1:], None
+        target = targets[0][1:]
+        if target.lower() not in {usr.lower() for usr in active_users}:
+            return (
+                None,
+                'Не вижу такого пользователя :< Разыгрывать трусы можно только тех людей, кто писал в чатик ^^"',
+            )
+        if await self.check_denied(target):
+            return None, "К сожалению, данный пользователь запретил разыгрывать свои трусы :с Выбери другую жертву!"
+        return target, None
+
+    async def _random_target(
+        self, streamer: User, active_users: list[str], target_ids: dict[str, int]
+    ) -> tuple[str | None, str | None]:
+        """Случайная цель без КД и deny: (target, None) или (None, ответ-отказ)."""
+        users_last_ts: dict[str, float | None] = {
+            usr: await self._state_manager.get_state(
+                channel=streamer.login_name,
+                command=self.command_name,
+                user=_target_key(target_ids, usr),
+                param=SMParam.TARGET_COOLDOWN,
+            )
+            for usr in active_users
+        }
+        # Фильтруем по КД и запрещённым
+        targets = [
+            usr
+            for usr in active_users
+            if (users_last_ts[usr] is None) or (time() - (users_last_ts[usr] or 0.0) > self.cooldown_timer_per_target)
+        ]
+        targets = [usr for usr in targets if not (await self.check_denied(usr))]
+        if len(targets) > 0:
+            target = random.choice(targets)
+            logger.info(f"Chosen random target: {target}")
+            return target, None
+
+        logger.info("No targets")
+        users_with_cd = [(k, v) for k, v in users_last_ts.items() if v is not None]
+        if not users_with_cd:
+            return None, "К сожалению, в чате нет пользователей, чьи трусы можно было бы разыграть"
+        min_item: tuple[str, float] = min(users_with_cd, key=itemgetter(1))
+        min_delta = time() - min_item[1]
+        return None, (
+            f"К сожалению, все трусы текущих чатерсов были разыграны"
+            f" за последние {int(self.cooldown_timer_per_target / 60)} минут,"
+            f" поэтому пока нет трусов для розыгрыша :<"
+            f" Трусы @{min_item[0]} разыграть можно будет через {self.cooldown_timer_per_target - int(min_delta)} секунд!"
+        )
 
     async def _handle(self, streamer: User, user: str, message: str) -> str | None:
         logger.info("Handle pants raffle")
@@ -111,57 +415,18 @@ class PantsCommand(SimpleCDCommand):
         active_users: list[str] = [name for name, _ in active_entries]
         target_ids: dict[str, int] = {name.lower(): twitch_id for name, twitch_id in active_entries}
 
-        # Выбор цели
-        target, reject = await self._explicit_target(streamer, user, message)
+        # Выбор цели (валидация явной цели — внутри хелпера)
+        target, reject = await self._explicit_target(streamer, user, message, active_users)
         if reject:
             return reject
-
-        if target and target.lower() not in {usr.lower() for usr in active_users}:
-            return 'Не вижу такого пользователя :< Разыгрывать трусы можно только тех людей, кто писал в чатик ^^"'
-
-        if target and await self.check_denied(target):
-            return "К сожалению, данный пользователь запретил разыгрывать свои трусы :с Выбери другую жертву!"
 
         logger.info(f"Parsed target: {target}")
 
         # Выбор рандомной цели
         if not target:
-            # Проверяем для каждого КД
-            users_last_ts: dict[str, float | None] = {
-                usr: await self._state_manager.get_state(
-                    channel=streamer.login_name,
-                    command=self.command_name,
-                    user=_target_key(target_ids, usr),
-                    param=SMParam.TARGET_COOLDOWN,
-                )
-                for usr in active_users
-            }
-            # Фильтруем
-            targets = [
-                usr
-                for usr in active_users
-                if (users_last_ts[usr] is None)
-                or (time() - (users_last_ts[usr] or 0.0) > self.cooldown_timer_per_target)
-            ]
-            # Фильтруем запрещённые
-            targets = [usr for usr in targets if not (await self.check_denied(usr))]
-            # Проверяем что есть такие
-            if len(targets) == 0:
-                logger.info("No targets")
-                users_with_cd = [(k, v) for k, v in users_last_ts.items() if v is not None]
-                if not users_with_cd:
-                    return "К сожалению, в чате нет пользователей, чьи трусы можно было бы разыграть"
-                min_item: tuple[str, float] = min(users_with_cd, key=itemgetter(1))
-                min_delta = time() - min_item[1]
-                return (
-                    f"К сожалению, все трусы текущих чатерсов были разыграны"
-                    f" за последние {int(self.cooldown_timer_per_target / 60)} минут,"
-                    f" поэтому пока нет трусов для розыгрыша :<"
-                    f" Трусы @{min_item[0]} разыграть можно будет через {self.cooldown_timer_per_target - int(min_delta)} секунд!"
-                )
-            # Берём рандомного
-            target = random.choice(targets)
-            logger.info(f"Chosen random target: {target}")
+            target, reject = await self._random_target(streamer, active_users, target_ids)
+            if reject:
+                return reject
 
         # К этому моменту цель гарантированно выбрана: явная назначена хелпером
         # (иначе вернули отказ), случайная — выше (иначе вернули ответ).
@@ -181,16 +446,23 @@ class PantsCommand(SimpleCDCommand):
         if last_ts and time() - last_ts < self.cooldown_timer_per_target:
             return f"Трусы @{target} уже были недавно разыграны. Давайте позволим @{target} сперва найти и надеть новые трусы, а потом уже разыграем их"
 
-        # Запускаем розыгрыш
-        await self._state_manager.set_state(
-            channel=streamer.login_name, command=self.command_name, param=SMParam.USER, value=target
-        )
-        await self._state_manager.set_state(
-            channel=streamer.login_name, command=self.command_name, param=SMParam.PARTICIPANTS, value=set()
-        )
+        # Полная запись цели (id, login, name) — для стейта и справочника чаттеров
+        target_entry = await self.chat_bot.get_active_chatter(streamer.login_name, target)
+        if target_entry is None:
+            target_entry = ActiveChatter(
+                name=target,
+                twitch_id=target_ids.get(target.lower(), 0),
+                login=target.lower(),
+                ts=time(),
+                role=ChatterRole.CHATTER,
+            )
 
-        # Запускаем асинхронный таймер
-        asyncio.create_task(call_with_delay(60, run_in_clean_otel_context(self.finish_raffle(streamer, target))))
+        # Вид пары цели (генерация при первом розыгрыше + недельный авто-ресет);
+        # None — БД недоступна, играем анонимными «трусами»
+        style = await self._target_style(target_entry)
+
+        # Запускаем розыгрыш
+        await self.start_raffle(streamer, target_entry, style, mode="raffle")
 
         # Ставим кулдаун
         await self._state_manager.set_state(
@@ -200,85 +472,23 @@ class PantsCommand(SimpleCDCommand):
             user=_target_key(target_ids, target),
             param=SMParam.TARGET_COOLDOWN,
         )
+        if style is not None:
+            return (
+                f"Внимание, объявляется розыгрыш {style.title(genitive=True)} @{target}!"
+                f" Ставьте '+' в чат, чтобы принять участие в розыгрыше!"
+            )
         return f"Внимание, объявляется розыгрыш трусов @{target}! Ставьте '+' в чат, чтобы принять участие в розыгрыше!"
+
+    async def _target_style(self, target: ActiveChatter) -> PantsStyle | None:
+        if not target.twitch_id:
+            return None
+        try:
+            from container_runtime import get_container
+
+            return await get_container().pants().get_or_create_current(target.twitch_id, target.login, target.name)
+        except Exception:
+            logger.warning("Pants: target style lookup failed", exc_info=True)
+            return None
 
     async def _cooldown_reply(self, user: str, delay: int) -> str | None:
         return ""
-
-    async def finish_raffle(self, channel: User, target: str):
-        logger.info(f"Finishing raffle for channel {channel.login_name}")
-        with tracer.start_as_current_span("Pants Raffle: Processing Result"):
-            target_from_sm = await self._state_manager.get_state(
-                channel=channel.login_name, command=self.command_name, param=SMParam.USER
-            )
-            participants: set[str] = await self._state_manager.get_state(
-                channel=channel.login_name, command=self.command_name, param=SMParam.PARTICIPANTS
-            )
-            logger.info(f"Participants: {participants}")
-            if participants is None or not target_from_sm or target_from_sm.lower() != target.lower():
-                logger.info("Raffle was canceled")
-                return
-
-            participants = set(participants)
-            if len(participants) == 0:
-                logger.info("Nobody entered")
-                await self.send_response(
-                    chat=channel,
-                    message=f"Розыгрыш окончен! Но, к сожалению, никто не принял участие в розыгрыше твоих трусов, @{target}, поэтому они остаются при тебе :с",
-                )
-                await self._state_manager.del_state(
-                    channel=channel.login_name, command=self.command_name, param=SMParam.USER
-                )
-                await self._state_manager.del_state(
-                    channel=channel.login_name, command=self.command_name, param=SMParam.PARTICIPANTS
-                )
-                return
-
-            winner: str = random.choice(list(participants))
-            logger.info(f"winner = {winner}")
-
-            # Информируем об окончании розыгрыша
-            participants_count = len(participants)
-            msg = "Розыгрыш трусов окончен! В нашей лотерее "
-            if participants_count == 1:
-                msg += f"принял участие аж целый {participants_count} человек!"
-            elif 1 < participants_count <= 4:
-                msg += f"приняло участие аж целых {participants_count} человека!"
-            elif participants_count >= 5:
-                msg += f"приняло участие аж целых {participants_count} человек!"
-            msg += f" Время объявлять победителя! Итак.. Трусы @{target} сегодня получааааает... *барабанная дробь*"
-            await self.send_response(chat=channel, message=msg)
-
-        await asyncio.sleep(3)
-
-        with tracer.start_as_current_span("Pants Raffle: Announce Winner"):
-            # Объявляем победителя
-            if winner.lower() == target.lower():
-                logger.info("Winner = self")
-                await self.send_response(
-                    chat=channel,
-                    message=f"@{winner}! Поздравляем, сегодня ты становишься счастливым обладателем собственных трусов! Надевай их скорее обратно! И больше не снимай!",
-                )
-            else:
-                await self.send_response(
-                    chat=channel,
-                    message=f"@{winner}! Поздравляем, сегодня ты становишься счастливым обладателем трусов @{target}!",
-                )
-
-            await self._state_manager.del_state(
-                channel=channel.login_name, command=self.command_name, param=SMParam.USER
-            )
-            await self._state_manager.del_state(
-                channel=channel.login_name, command=self.command_name, param=SMParam.PARTICIPANTS
-            )
-            logger.info("State for pants raffle is erased")
-
-            # Ачивка «Вернул своё»: свой канал, свои трусы, победа при 5+ участниках.
-            # После очистки стейтов и под try: сбой ачивки не должен ломать розыгрыш.
-            if pants_achievement_earned(channel.login_name, target, winner, participants_count):
-                try:
-                    from container_runtime import get_container
-
-                    await get_container().achievements().unlock(channel.twitch_id, "pants_kept")
-                except Exception:
-                    logger.warning("Pants achievement unlock failed", exc_info=True)

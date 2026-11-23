@@ -11,21 +11,68 @@ from typing import Any
 import pytest
 
 from database.models import PantsDeny, TwitchUserSettings
+from schemas.enums import ChatterRole
 from schemas.twitch import ChatMessageWebhookEventSchema
 from tests.unit.fixtures.fake_redis import SessionCtx
-from twitch.chat.commands.pants import PantsCommand
+from twitch.chat.commands.pants import PantsCommand, RaffleContext
 from twitch.chat.handlers.handlers import HandlerResult
 from twitch.chat.handlers.pants_raffle import PantsRaffleHandler
 from twitch.state_manager import InMemoryStateManager, SMParam
+from twitch.user_list_manager import ActiveChatter
+from utils.pants import PantsStyle
 
 CHANNEL = "streamer"
 
 
-class FakeChatBot:
-    """Активные чаттеры: (display_name, twitch_id)."""
+def part(name: str, twitch_id: int) -> list:
+    """Участник розыгрыша в формате стейта: [twitch_id, login, display_name]."""
+    return [twitch_id, name.lower(), name]
 
-    def __init__(self, active: list[tuple[str, int]]) -> None:
+
+class FakePantsService:
+    """Фейк PantsService: записывает вызовы, ответы настраиваются атрибутами."""
+
+    def __init__(self) -> None:
+        self.current_calls: list[tuple[int, str, str]] = []
+        self.win_calls: list[dict[str, Any]] = []
+        self.change_calls: list[int] = []
+        self.current_style: PantsStyle | None = None
+        self.change_result: tuple[PantsStyle | None, PantsStyle] | Exception | None = None
+
+    async def get_or_create_current(self, twitch_id: int, login: str, display_name: str) -> PantsStyle | None:
+        self.current_calls.append((twitch_id, login, display_name))
+        return self.current_style
+
+    async def change_style(self, twitch_id: int, login: str, display_name: str):
+        self.change_calls.append(twitch_id)
+        if isinstance(self.change_result, Exception):
+            raise self.change_result
+        return self.change_result
+
+    async def record_win(self, channel_id, target, winner, style, participants_count) -> None:
+        self.win_calls.append(
+            {
+                "channel_id": channel_id,
+                "target": target,
+                "winner": winner,
+                "style": style,
+                "participants_count": participants_count,
+            }
+        )
+
+
+class FakeChatBot:
+    """Активные чаттеры: (display_name, twitch_id) + опциональные бот/модер."""
+
+    def __init__(
+        self,
+        active: list[tuple[str, int]],
+        bot: str | None = None,
+        mod: str | None = None,
+    ) -> None:
         self._active = list(active)
+        self._bot = bot
+        self._mod = mod
         self._user_list_manager = SimpleNamespace(get_active_users=self._get_active_users)
 
     async def _get_active_users(self, channel: str, timeout: float | None = None) -> list[tuple[str, float]]:  # noqa: ARG002
@@ -39,6 +86,22 @@ class FakeChatBot:
 
     async def get_random_active_user(self, channel: Any, max_period_sec: float = 1800) -> str:  # noqa: ARG002
         return self._active[0][0]
+
+    async def get_random_active_bot(self, channel: Any, include_self: bool = True) -> str | None:  # noqa: ARG002
+        return self._bot
+
+    async def get_random_active_mod(self, channel: Any) -> str | None:  # noqa: ARG002
+        return self._mod
+
+    async def get_active_chatter(self, channel: Any, name: str) -> ActiveChatter | None:  # noqa: ARG002
+        return next(
+            (
+                ActiveChatter(name=display, twitch_id=tid, login=display.lower(), ts=time(), role=ChatterRole.CHATTER)
+                for display, tid in self._active
+                if display.lower() == name.lower()
+            ),
+            None,
+        )
 
 
 @pytest.fixture
@@ -88,19 +151,26 @@ def fast_sleep(monkeypatch):
 
 @pytest.fixture
 def make_command(sm, send_message_mock, db_session, monkeypatch):
-    def _make(active: list[tuple[str, int]] | None = None) -> tuple[PantsCommand, FakeChatBot]:
-        bot = FakeChatBot(active if active is not None else [("User1", 101), ("User2", 102), ("User3", 103)])
-        holder = SimpleNamespace(chat_bot=lambda: bot)
+    def _make(
+        active: list[tuple[str, int]] | None = None,
+        bot: str | None = None,
+        mod: str | None = None,
+    ) -> tuple[PantsCommand, FakeChatBot, FakePantsService]:
+        bot_cls = FakeChatBot(
+            active if active is not None else [("User1", 101), ("User2", 102), ("User3", 103)], bot, mod
+        )
+        pants = FakePantsService()
+        holder = SimpleNamespace(chat_bot=lambda: bot_cls, pants=lambda: pants, achievements=lambda: None)
         monkeypatch.setattr("container_runtime.get_container", lambda: holder)
         cmd = PantsCommand(sm, send_message_mock, lambda: SessionCtx(db_session))
-        return cmd, bot
+        return cmd, bot_cls, pants
 
     return _make
 
 
 @pytest.fixture
 def streamer() -> SimpleNamespace:
-    return SimpleNamespace(login_name="Streamer")
+    return SimpleNamespace(login_name="Streamer", twitch_id="1001")
 
 
 def make_event(text: str, chatter_name: str = "Chatter", chatter_login: str = "chatter", chatter_id: int = 77):
@@ -125,9 +195,17 @@ async def get_target_cd(sm, target: str) -> float | None:
     return await sm.get_state(channel=CHANNEL, command="pants", user=target, param=SMParam.TARGET_COOLDOWN)
 
 
+async def set_raffle(sm, target: str, participants: list[list], ctx: RaffleContext | None = None) -> None:
+    """Поставить стейт идущего розыгрыша (как это делает start_raffle)."""
+    await sm.set_state(target, channel=CHANNEL, command="pants", param=SMParam.USER)
+    await sm.set_state(participants, channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS)
+    if ctx is not None:
+        await sm.set_state(ctx.to_state(), channel=CHANNEL, command="pants", param=SMParam.RAFFLE_INFO)
+
+
 class TestHandleStart:
     async def test_active_raffle_blocks_new_one(self, make_command, sm, send_message_mock, streamer):
-        cmd, _ = make_command()
+        cmd, _, _ = make_command()
         await sm.set_state("Lucky", channel=CHANNEL, command="pants", param=SMParam.USER)
 
         response = await cmd._handle(streamer, "Chatter", "!трусы")
@@ -136,44 +214,106 @@ class TestHandleStart:
         assert send_message_mock.calls == []
 
     async def test_explicit_target_success(self, make_command, sm, send_message_mock, streamer, no_background_tasks):
-        cmd, _ = make_command()
+        cmd, _, pants = make_command()
 
         response = await cmd._handle(streamer, "Chatter", "!трусы @User2")
 
         assert "розыгрыш трусов @User2" in response
         assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.USER) == "User2"
-        assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS) == set()
+        assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS) == []
+        info = await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.RAFFLE_INFO)
+        assert info["target"] == [102, "user2", "User2"]
+        # Справочник чаттеров: target записан при старте
+        assert pants.current_calls == [(102, "user2", "User2")]
         # Кулдаун цели — по twitch-id (102), не по display name
         assert await get_target_cd(sm, 102) is not None
         assert await get_target_cd(sm, "User2") is None
         await asyncio.sleep(0)  # даём созданной задаче fake_delay выполниться
         assert no_background_tasks == [60]
 
+    async def test_start_with_style_genitive(self, make_command, sm, streamer):
+        """Вид пары подставляется в сообщение в родительном падеже."""
+        cmd, _, pants = make_command()
+        pants.current_style = PantsStyle(color=1, adj=1, noun=1)  # красные кружевные трусы
+
+        response = await cmd._handle(streamer, "Chatter", "!трусы @User2")
+
+        assert "розыгрыш красных кружевных трусов @User2" in response
+
     async def test_explicit_target_case_insensitive(self, make_command, sm, streamer, no_background_tasks):
-        cmd, _ = make_command()
+        cmd, _, _ = make_command()
         response = await cmd._handle(streamer, "Chatter", "!трусы @user2")
         # Регистр цели сохраняется как в сообщении, проверка active — регистронезависимая
         assert "розыгрыш трусов @user2" in response
 
+    async def test_streamer_alias_target(self, make_command, sm, streamer):
+        """«!трусы стримера» — цель резолвится в логин стримера (должен быть активен)."""
+        cmd, _, _ = make_command(active=[("Streamer", 100), ("User1", 101)])
+
+        response = await cmd._handle(streamer, "Chatter", "!трусы стримера")
+
+        assert "розыгрыш трусов @Streamer" in response
+        assert await get_target_cd(sm, 100) is not None
+
+    async def test_streamer_alias_inactive_rejected(self, make_command, sm, streamer):
+        """Стример давно не писал в чат — его трусы разыграть нельзя."""
+        cmd, _, _ = make_command(active=[("User1", 101)])
+
+        response = await cmd._handle(streamer, "Chatter", "!трусы стримера")
+
+        assert "Не вижу такого пользователя" in response
+
+    async def test_bot_alias_resolves_active_bot(self, make_command, sm, streamer):
+        cmd, _, _ = make_command(active=[("NightBot", 500), ("User1", 101)], bot="NightBot")
+
+        response = await cmd._handle(streamer, "Chatter", "!трусы бота")
+
+        assert "розыгрыш трусов @NightBot" in response
+
+    async def test_bot_alias_capitalized(self, make_command, sm, streamer):
+        """Алиасы-слова матчятся без регистра: «!трусы Бота»."""
+        cmd, _, _ = make_command(active=[("NightBot", 500), ("User1", 101)], bot="NightBot")
+
+        response = await cmd._handle(streamer, "Chatter", "!трусы Бота")
+
+        assert "розыгрыш трусов @NightBot" in response
+
+    async def test_bot_alias_no_bots(self, make_command, sm, streamer):
+        cmd, _, _ = make_command(active=[("User1", 101)], bot=None)
+
+        response = await cmd._handle(streamer, "Chatter", "!трусы бота")
+
+        assert "Не нашлось активных ботов" in response
+        assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.USER) is None
+
+    async def test_mod_alias_no_mods(self, make_command, sm, streamer):
+        cmd, _, _ = make_command(active=[("User1", 101)], mod=None)
+
+        response = await cmd._handle(streamer, "Chatter", "!трусы модера")
+
+        assert "Не нашлось модераторов" in response
+        assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.USER) is None
+
     async def test_multiple_targets_rejected(self, make_command, sm, streamer):
-        cmd, _ = make_command()
+        cmd, _, _ = make_command()
         response = await cmd._handle(streamer, "Chatter", "!трусы @User2 @User3")
         assert "только одну цель" in response
         assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.USER) is None
 
     async def test_unknown_target_rejected(self, make_command, sm, streamer):
-        cmd, _ = make_command()
+        cmd, _, _ = make_command()
         response = await cmd._handle(streamer, "Chatter", "!трусы @Ghost")
         assert "Не вижу такого пользователя" in response
 
     async def test_at_without_name_rejected(self, make_command, sm, streamer):
-        """«!трусы @» без ника: extract_targets даёт [] — раньше IndexError вместо ответа."""
-        cmd, _ = make_command()
+        """«!трусы @» без ника: юзер явно хотел цель — отказ, а не рандом."""
+        cmd, _, _ = make_command()
         response = await cmd._handle(streamer, "Chatter", "!трусы @")
         assert "Не вижу такого пользователя" in response
+        assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.USER) is None
 
     async def test_denied_target_rejected(self, make_command, sm, db_session, streamer):
-        cmd, _ = make_command()
+        cmd, _, _ = make_command()
         db_session.add(PantsDeny(name="user2"))
         await db_session.flush()
 
@@ -182,7 +322,7 @@ class TestHandleStart:
         assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.USER) is None
 
     async def test_target_on_cooldown_rejected(self, make_command, sm, streamer):
-        cmd, _ = make_command()
+        cmd, _, _ = make_command()
         await sm.set_state(time() - 10, channel=CHANNEL, command="pants", user=102, param=SMParam.TARGET_COOLDOWN)
 
         response = await cmd._handle(streamer, "Chatter", "!трусы @User2")
@@ -191,13 +331,14 @@ class TestHandleStart:
     async def test_cooldown_survives_display_rename(self, make_command, sm, streamer):
         """КД цели переживает смену display name: ключ стейта — twitch-id.
         По старым именным ключам смена ника обходила 20-минутный КД."""
-        cmd, bot = make_command(active=[("Vasya", 102)])
+        cmd, bot, _ = make_command(active=[("Vasya", 102)])
 
         assert "розыгрыш трусов @Vasya" in await cmd._handle(streamer, "Chatter", "!трусы @Vasya")
 
         # Чистим стейт раффла (finish_raffle перехвачен фикстурой), КД цели остаётся
         await sm.set_state(None, channel=CHANNEL, command="pants", param=SMParam.USER)
         await sm.set_state(None, channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS)
+        await sm.set_state(None, channel=CHANNEL, command="pants", param=SMParam.RAFFLE_INFO)
 
         # Тот же юзер (id=102) в чате под новым display name
         bot._active = [("Вася", 102)]
@@ -207,12 +348,12 @@ class TestHandleStart:
 
 class TestRandomTarget:
     async def test_no_active_users(self, make_command, sm, streamer):
-        cmd, _ = make_command(active=[])
+        cmd, _, _ = make_command(active=[])
         response = await cmd._handle(streamer, "Chatter", "!трусы")
         assert "нет пользователей, чьи трусы можно было бы разыграть" in response
 
     async def test_all_on_cooldown_reports_min_wait(self, make_command, sm, streamer):
-        cmd, _ = make_command()
+        cmd, _, _ = make_command()
         now = time()
         await sm.set_state(now - 10, channel=CHANNEL, command="pants", user=101, param=SMParam.TARGET_COOLDOWN)
         await sm.set_state(now - 100, channel=CHANNEL, command="pants", user=102, param=SMParam.TARGET_COOLDOWN)
@@ -225,7 +366,7 @@ class TestRandomTarget:
         assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.USER) is None
 
     async def test_denied_user_excluded_from_random(self, make_command, sm, db_session, monkeypatch, streamer):
-        cmd, _ = make_command()
+        cmd, _, _ = make_command()
         db_session.add(PantsDeny(name="user1"))
         await db_session.flush()
         monkeypatch.setattr("twitch.chat.commands.pants.random.choice", lambda seq: seq[0])
@@ -236,7 +377,7 @@ class TestRandomTarget:
         assert "розыгрыш трусов @User2" in response
 
     async def test_random_success(self, make_command, sm, monkeypatch, streamer, no_background_tasks):
-        cmd, _ = make_command()
+        cmd, _, _ = make_command()
         monkeypatch.setattr("twitch.chat.commands.pants.random.choice", lambda seq: seq[0])
 
         response = await cmd._handle(streamer, "Chatter", "!трусы")
@@ -248,7 +389,7 @@ class TestRandomTarget:
 
     async def test_raffle_with_tiny_active_list(self, make_command, sm, streamer, no_background_tasks):
         """Розыгрыш проходит и при крошечном списке активных (один юзер)."""
-        cmd, _ = make_command(active=[("Solo", 777)])
+        cmd, _, _ = make_command(active=[("Solo", 777)])
 
         response = await cmd._handle(streamer, "Chatter", "!трусы")
 
@@ -258,7 +399,7 @@ class TestRandomTarget:
 
 class TestCooldowns:
     async def test_per_user_cooldown_silent(self, make_command, sm, send_message_mock, streamer):
-        cmd, _ = make_command()
+        cmd, _, _ = make_command()
         await sm.set_state("Lucky", channel=CHANNEL, command="pants", param=SMParam.USER)
 
         await cmd.handle(streamer, make_event("!трусы", chatter_id=1, chatter_login="a", chatter_name="A"))
@@ -269,7 +410,7 @@ class TestCooldowns:
         assert len(send_message_mock.calls) == 2
 
     async def test_per_chat_cooldown_silent(self, make_command, sm, send_message_mock, streamer):
-        cmd, _ = make_command()
+        cmd, _, _ = make_command()
         await sm.set_state("Lucky", channel=CHANNEL, command="pants", param=SMParam.USER)
 
         await cmd.handle(streamer, make_event("!трусы", chatter_id=1, chatter_login="a", chatter_name="A"))
@@ -279,20 +420,20 @@ class TestCooldowns:
 
     @pytest.mark.parametrize(("flag", "expected"), [(True, True), (False, False)])
     def test_is_enabled(self, make_command, flag, expected):
-        cmd, _ = make_command()
+        cmd, _, _ = make_command()
         assert cmd.is_enabled(TwitchUserSettings(enable_pants=flag)) is expected
 
 
 class TestFinishRaffle:
     async def test_no_state_no_messages(self, make_command, send_message_mock, streamer):
-        cmd, _ = make_command()
+        cmd, _, _ = make_command()
         await cmd.finish_raffle(streamer, "User2")
         assert send_message_mock.calls == []
 
     async def test_finish_after_target_evicted_from_active_list(self, make_command, sm, send_message_mock, streamer):
         """Сверхактивный чат вытеснил цель из UserListManager за время розыгрыша —
-        finish_raffle живёт на именах из стейта и список не читает."""
-        cmd, bot = make_command(active=[("User2", 102)])
+        finish_raffle живёт на стейте и список не читает."""
+        cmd, bot, _ = make_command(active=[("User2", 102)])
         await cmd._handle(streamer, "Chatter", "!трусы @User2")
         bot._active = []  # цель вытеснена
 
@@ -302,9 +443,8 @@ class TestFinishRaffle:
         assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.USER) is None
 
     async def test_target_mismatch_cancels(self, make_command, sm, send_message_mock, streamer):
-        cmd, _ = make_command()
-        await sm.set_state("User2", channel=CHANNEL, command="pants", param=SMParam.USER)
-        await sm.set_state({"A", "B"}, channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS)
+        cmd, _, _ = make_command()
+        await set_raffle(sm, "User2", [part("A", 201), part("B", 202)])
 
         await cmd.finish_raffle(streamer, "SomeoneElse")
 
@@ -313,9 +453,8 @@ class TestFinishRaffle:
         assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.USER) == "User2"
 
     async def test_no_participants(self, make_command, sm, send_message_mock, streamer):
-        cmd, _ = make_command()
-        await sm.set_state("User2", channel=CHANNEL, command="pants", param=SMParam.USER)
-        await sm.set_state(set(), channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS)
+        cmd, _, _ = make_command()
+        await set_raffle(sm, "User2", [])
 
         await cmd.finish_raffle(streamer, "User2")
 
@@ -323,10 +462,23 @@ class TestFinishRaffle:
         assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.USER) is None
         assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS) is None
 
+    async def test_no_participants_change_mode_laundry(self, make_command, sm, send_message_mock, streamer):
+        """0 участников на розыгрыше сменённой пары — «улетают в стирку навсегда»."""
+        cmd, _, _ = make_command()
+        await set_raffle(
+            sm,
+            "User2",
+            [],
+            RaffleContext(target_id=102, target_login="user2", target_name="User2", style=None, mode="change"),
+        )
+
+        await cmd.finish_raffle(streamer, "User2")
+
+        assert "стирку навсегда" in send_message_mock.last()
+
     async def test_winner_is_target(self, make_command, sm, send_message_mock, streamer, fast_sleep):
-        cmd, _ = make_command()
-        await sm.set_state("User2", channel=CHANNEL, command="pants", param=SMParam.USER)
-        await sm.set_state({"User2"}, channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS)
+        cmd, _, _ = make_command()
+        await set_raffle(sm, "User2", [part("User2", 102)])
 
         await cmd.finish_raffle(streamer, "User2")
 
@@ -336,9 +488,8 @@ class TestFinishRaffle:
         assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.USER) is None
 
     async def test_winner_gets_pants(self, make_command, sm, send_message_mock, streamer, fast_sleep, monkeypatch):
-        cmd, _ = make_command()
-        await sm.set_state("User2", channel=CHANNEL, command="pants", param=SMParam.USER)
-        await sm.set_state({"Alice", "Bob"}, channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS)
+        cmd, _, _ = make_command()
+        await set_raffle(sm, "User2", [part("Alice", 201), part("Bob", 202)])
         monkeypatch.setattr("twitch.chat.commands.pants.random.choice", lambda seq: seq[0])
 
         await cmd.finish_raffle(streamer, "User2")
@@ -349,17 +500,158 @@ class TestFinishRaffle:
         assert winner in {"Alice", "Bob"}
         assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS) is None
 
+    async def test_winner_message_with_style(
+        self, make_command, sm, send_message_mock, streamer, fast_sleep, monkeypatch
+    ):
+        """Вид пары — родительным падежом: «обладателем красных кружевных трусов @X»."""
+        cmd, _, _ = make_command()
+        await set_raffle(
+            sm,
+            "User2",
+            [part("Alice", 201)],
+            RaffleContext(
+                target_id=102,
+                target_login="user2",
+                target_name="User2",
+                style=PantsStyle(color=1, adj=1, noun=1),
+            ),
+        )
+        monkeypatch.setattr("twitch.chat.commands.pants.random.choice", lambda seq: seq[0])
+
+        await cmd.finish_raffle(streamer, "User2")
+
+        assert any("обладателем красных кружевных трусов @User2" in m for m in send_message_mock.messages())
+
+    async def test_transfer_recorded(self, make_command, sm, send_message_mock, streamer, fast_sleep, monkeypatch):
+        """Победа пишется в журнал: канал, цель, победитель, снапшот вида."""
+        cmd, _, pants = make_command()
+        await set_raffle(
+            sm,
+            "User2",
+            [part("Alice", 201)],
+            RaffleContext(
+                target_id=102,
+                target_login="user2",
+                target_name="User2",
+                style=PantsStyle(color=2, adj=3, noun=4),
+            ),
+        )
+        monkeypatch.setattr("twitch.chat.commands.pants.random.choice", lambda seq: seq[0])
+
+        await cmd.finish_raffle(streamer, "User2")
+
+        assert len(pants.win_calls) == 1
+        call = pants.win_calls[0]
+        assert call["channel_id"] == 1001
+        assert call["target"] == (102, "user2", "User2")
+        assert call["winner"] == (201, "alice", "Alice")
+        assert call["style"] == PantsStyle(color=2, adj=3, noun=4)
+        assert call["participants_count"] == 1
+
     async def test_five_participants_plural(
         self, make_command, sm, send_message_mock, streamer, fast_sleep, monkeypatch
     ):
-        cmd, _ = make_command()
-        await sm.set_state("User2", channel=CHANNEL, command="pants", param=SMParam.USER)
-        await sm.set_state({"A", "B", "C", "D", "E"}, channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS)
+        cmd, _, _ = make_command()
+        await set_raffle(sm, "User2", [part(n, 200 + i) for i, n in enumerate(["A", "B", "C", "D", "E"])])
         monkeypatch.setattr("twitch.chat.commands.pants.random.choice", lambda seq: seq[0])
 
         await cmd.finish_raffle(streamer, "User2")
 
         assert any("целых 5 человек" in m for m in send_message_mock.messages())
+
+    async def test_minus_during_final_pause_skips_winner(
+        self, make_command, sm, send_message_mock, streamer, monkeypatch, db_session
+    ):
+        """Жертва нажала «-» во время 3-сек драматической паузы: победитель не
+        объявляется, передача не пишется (хендлер уже ответил «отменяется»)."""
+        cmd, _, pants = make_command()
+
+        async def cancel_during_pause(delay: float) -> None:  # noqa: ARG001
+            await sm.set_state(None, channel=CHANNEL, command="pants", param=SMParam.USER)
+
+        monkeypatch.setattr(asyncio, "sleep", cancel_during_pause)
+        await set_raffle(
+            sm,
+            "User2",
+            [part("Alice", 201)],
+            RaffleContext(target_id=102, target_login="user2", target_name="User2", style=PantsStyle(1, 1, 1)),
+        )
+
+        await cmd.finish_raffle(streamer, "User2")
+
+        messages = send_message_mock.messages()
+        assert any("Розыгрыш трусов окончен" in m for m in messages)  # анонс до паузы успел
+        assert not any("обладателем" in m for m in messages)  # победителя не объявили
+        assert pants.win_calls == []  # и передачу не записали
+
+    async def test_raffle_replaced_during_final_pause_skips_winner(
+        self, make_command, sm, send_message_mock, streamer, monkeypatch, db_session
+    ):
+        """Отмена «-» + мгновенный новый розыгрыш ТОЙ ЖЕ цели: старый финал не
+        должен красть результат нового (сверяем участников, а не только имя)."""
+        cmd, _, pants = make_command()
+
+        async def replace_during_pause(delay: float) -> None:  # noqa: ARG001
+            await set_raffle(sm, "User2", [], None)  # новый пустой розыгрыш
+
+        monkeypatch.setattr(asyncio, "sleep", replace_during_pause)
+        await set_raffle(
+            sm,
+            "User2",
+            [part("Alice", 201)],
+            RaffleContext(target_id=102, target_login="user2", target_name="User2", style=PantsStyle(1, 1, 1)),
+        )
+
+        await cmd.finish_raffle(streamer, "User2")
+
+        assert not any("обладателем" in m for m in send_message_mock.messages())
+        assert pants.win_calls == []
+        # Стейт нового розыгрыша не тронут старым финалом
+        assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.USER) == "User2"
+
+    async def test_legacy_participants_state_dropped(self, make_command, sm, send_message_mock, streamer):
+        """Легаси-стейт участников (set имён от деплоя): розыгрыш тихо сбрасывается."""
+        cmd, _, _ = make_command()
+        await sm.set_state("User2", channel=CHANNEL, command="pants", param=SMParam.USER)
+        await sm.set_state({"Alice", "Bob"}, channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS)
+
+        await cmd.finish_raffle(streamer, "User2")
+
+        assert send_message_mock.calls == []
+        assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.USER) is None
+
+    async def test_achievement_only_in_raffle_mode(self, make_command, sm, send_message_mock, streamer, monkeypatch):
+        """Ачивка «Вернул своё» не выдаётся за выигрыш своей сменённой пары."""
+        cmd, _, _ = make_command(active=[("User2", 102), ("Streamer", 100)])
+        unlocks: list[tuple[str, str]] = []
+        holder = SimpleNamespace(
+            chat_bot=lambda: None,
+            pants=lambda: None,
+            achievements=lambda: SimpleNamespace(unlock=lambda twitch_id, code: unlocks.append((twitch_id, code))),
+        )
+        monkeypatch.setattr("container_runtime.get_container", lambda: holder)
+        monkeypatch.setattr("twitch.chat.commands.pants.random.choice", lambda seq: seq[0])
+
+        # change-режим: стример выиграл свою старую пару при 5+ участниках
+        # (random.choice -> seq[0], поэтому победитель первый в списке)
+        await set_raffle(
+            sm,
+            "Streamer",
+            [part(n, 200 + i) for i, n in enumerate(["Streamer", "A", "B", "C", "D"])],
+            RaffleContext(target_id=100, target_login="streamer", target_name="Streamer", style=None, mode="change"),
+        )
+        await cmd.finish_raffle(streamer, "Streamer")
+        assert unlocks == []
+
+        # обычный розыгрыш — ачивка выдаётся
+        await set_raffle(
+            sm,
+            "Streamer",
+            [part(n, 200 + i) for i, n in enumerate(["Streamer", "A", "B", "C", "D"])],
+            RaffleContext(target_id=100, target_login="streamer", target_name="Streamer", style=None, mode="raffle"),
+        )
+        await cmd.finish_raffle(streamer, "Streamer")
+        assert unlocks == [("1001", "pants_kept")]
 
 
 class TestRaffleHandler:
@@ -373,28 +665,29 @@ class TestRaffleHandler:
 
     async def test_plus_adds_participant(self, sm, send_message_mock, db_session, streamer):
         handler = self.make_handler(sm, send_message_mock, db_session)
-        await sm.set_state("User2", channel=CHANNEL, command="pants", param=SMParam.USER)
-        await sm.set_state(set(), channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS)
+        await set_raffle(sm, "User2", [])
 
-        result = await handler.handle(streamer, make_event("+", chatter_name="Alice", chatter_login="alice"))
+        result = await handler.handle(
+            streamer, make_event("+", chatter_name="Alice", chatter_login="alice", chatter_id=201)
+        )
 
         assert result is HandlerResult.HANDLED
-        assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS) == {"Alice"}
+        assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS) == [
+            [201, "alice", "Alice"]
+        ]
 
     async def test_duplicate_plus_skipped(self, sm, send_message_mock, db_session, streamer):
         handler = self.make_handler(sm, send_message_mock, db_session)
-        await sm.set_state("User2", channel=CHANNEL, command="pants", param=SMParam.USER)
-        await sm.set_state({"Alice"}, channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS)
+        await set_raffle(sm, "User2", [part("Alice", 201)])
 
         result = await handler.handle(streamer, make_event("+", chatter_name="Alice", chatter_login="alice"))
 
         assert result is HandlerResult.SKIPED
-        assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS) == {"Alice"}
+        assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS) == [part("Alice", 201)]
 
     async def test_fifth_participant_special_message(self, sm, send_message_mock, db_session, streamer):
         handler = self.make_handler(sm, send_message_mock, db_session)
-        await sm.set_state("User2", channel=CHANNEL, command="pants", param=SMParam.USER)
-        await sm.set_state({"A", "B", "C", "D"}, channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS)
+        await set_raffle(sm, "User2", [part(n, 200 + i) for i, n in enumerate(["A", "B", "C", "D"])])
 
         await handler.handle(streamer, make_event("+", chatter_name="E", chatter_login="e"))
 
@@ -402,8 +695,7 @@ class TestRaffleHandler:
 
     async def test_minus_from_target_cancels_raffle(self, sm, send_message_mock, db_session, streamer):
         handler = self.make_handler(sm, send_message_mock, db_session)
-        await sm.set_state("User2", channel=CHANNEL, command="pants", param=SMParam.USER)
-        await sm.set_state({"A"}, channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS)
+        await set_raffle(sm, "User2", [part("A", 201)])
 
         result = await handler.handle(streamer, make_event("-", chatter_name="User2", chatter_login="user2"))
 
@@ -411,11 +703,11 @@ class TestRaffleHandler:
         assert "розыгрыш отменяется" in send_message_mock.last()
         assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.USER) is None
         assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS) is None
+        assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.RAFFLE_INFO) is None
 
     async def test_minus_from_other_skipped(self, sm, send_message_mock, db_session, streamer):
         handler = self.make_handler(sm, send_message_mock, db_session)
-        await sm.set_state("User2", channel=CHANNEL, command="pants", param=SMParam.USER)
-        await sm.set_state({"A"}, channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS)
+        await set_raffle(sm, "User2", [part("A", 201)])
 
         result = await handler.handle(streamer, make_event("-", chatter_name="Alice", chatter_login="alice"))
 
@@ -426,13 +718,12 @@ class TestRaffleHandler:
         handler = self.make_handler(sm, send_message_mock, db_session)
         db_session.add(PantsDeny(name="alice"))
         await db_session.flush()
-        await sm.set_state("User2", channel=CHANNEL, command="pants", param=SMParam.USER)
-        await sm.set_state(set(), channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS)
+        await set_raffle(sm, "User2", [])
 
         result = await handler.handle(streamer, make_event("+", chatter_name="Alice", chatter_login="alice"))
 
         assert result is HandlerResult.HANDLED
-        assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS) == set()
+        assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS) == []
 
     async def test_plus_without_participants_state_skipped(self, sm, send_message_mock, db_session, streamer):
         handler = self.make_handler(sm, send_message_mock, db_session)
@@ -445,7 +736,7 @@ class TestRaffleHandler:
 
 class TestPantsDenyDb:
     async def test_check_denied_lowercases(self, make_command, db_session):
-        cmd, _ = make_command()
+        cmd, _, _ = make_command()
         db_session.add(PantsDeny(name="user2"))
         await db_session.flush()
 
@@ -453,5 +744,5 @@ class TestPantsDenyDb:
         assert [d.name for d in denied] == ["user2"]
 
     async def test_check_denied_empty(self, make_command):
-        cmd, _ = make_command()
+        cmd, _, _ = make_command()
         assert await cmd.check_denied("Nobody") == []

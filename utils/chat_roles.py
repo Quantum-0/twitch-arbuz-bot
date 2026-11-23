@@ -5,6 +5,10 @@ from __future__ import annotations
 from schemas.enums import ChatterRole
 from schemas.twitch import ChatMessageBadge
 
+# Display name нашего бота: его исходящие сообщения не приходят вебхуком, поэтому
+# в списки активных он не попадает — для «!кусь бота» добавляем себя явно.
+THIS_BOT_NAME = "Quantum075Bot"
+
 # Известные боты Twitch (по @login в нижнем регистре, без «@»).
 # Источник: twitch/chat/base/target_command.py + собственный бот.
 # TODO: расширять список при обнаружении новых ботов.
