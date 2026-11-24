@@ -101,11 +101,11 @@ def _winner_message(style: PantsStyle | None, winner: str, target: str) -> str:
     if winner.lower() == target.lower():
         own = f" собственных {style.title(genitive=True)}!" if style else " собственных трусов!"
         return (
-            f"@{winner}! Поздравляем, сегодня ты становишься счастливым обладателем{own}"
+            f"@{winner} ! Поздравляем, сегодня ты становишься счастливым обладателем{own}"
             f" Надевай их скорее обратно! И больше не снимай!"
         )
-    pants_phrase = f" {style.title(genitive=True)} @{target}!" if style else f" трусов @{target}!"
-    return f"@{winner}! Поздравляем, сегодня ты становишься счастливым обладателем{pants_phrase}"
+    pants_phrase = f" {style.title(genitive=True)} @{target} !" if style else f" трусов @{target} !"
+    return f"@{winner} ! Поздравляем, сегодня ты становишься счастливым обладателем{pants_phrase}"
 
 
 class PantsRaffleMixin:
@@ -474,10 +474,12 @@ class PantsCommand(PantsRaffleMixin, SimpleCDCommand):
         )
         if style is not None:
             return (
-                f"Внимание, объявляется розыгрыш {style.title(genitive=True)} @{target}!"
+                f"Внимание, объявляется розыгрыш {style.title(genitive=True)} @{target} !"
                 f" Ставьте '+' в чат, чтобы принять участие в розыгрыше!"
             )
-        return f"Внимание, объявляется розыгрыш трусов @{target}! Ставьте '+' в чат, чтобы принять участие в розыгрыше!"
+        return (
+            f"Внимание, объявляется розыгрыш трусов @{target} ! Ставьте '+' в чат, чтобы принять участие в розыгрыше!"
+        )
 
     async def _target_style(self, target: ActiveChatter) -> PantsStyle | None:
         if not target.twitch_id:

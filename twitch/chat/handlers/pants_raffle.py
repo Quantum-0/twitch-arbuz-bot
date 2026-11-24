@@ -76,7 +76,7 @@ class PantsRaffleHandler(CommonMessagesHandler):
         if len(participants) == 5:
             await self.send_response(
                 chat=streamer,
-                message=f"Уже целых 5 человек хотят заполучить трусы @{target}! Ничего себе! А ты пользуешься популярностью ;)",
+                message=f"Уже целых 5 человек хотят заполучить трусы @{target} ! Ничего себе! А ты пользуешься популярностью ;)",
             )
         return HandlerResult.HANDLED
 
