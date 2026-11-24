@@ -226,8 +226,11 @@ class PantsService:
             logger.warning("Pants: my_summary failed user=%s", chatter_twitch_id, exc_info=True)
             return None
 
-    async def channel_month_top(self, channel_id: int, limit: int = 3) -> tuple[list[TopEntry], list[TopEntry]]:
-        """Данные ``!трусыканала``: (топ забравших, топ терявших) за 30 дней."""
+    async def channel_month_top(self, channel_id: int, limit: int = 3) -> tuple[list[TopEntry], list[TopEntry]] | None:
+        """Данные ``!трусыканала``: (топ забравших, топ терявших) за 30 дней.
+
+        ``None`` — ошибка БД: вызывающий отличает сбой от пустого топа.
+        """
         try:
             async with self._db() as session:
                 since = datetime.utcnow() - timedelta(days=30)
@@ -236,7 +239,7 @@ class PantsService:
                 return stolen, lost
         except Exception:
             logger.warning("Pants: channel_month_top failed channel=%s", channel_id, exc_info=True)
-            return [], []
+            return None
 
     # ------------------------------------------------------------------
     # API веб-страниц (исключения пробрасываются)

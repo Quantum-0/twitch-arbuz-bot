@@ -89,11 +89,10 @@ class RaffleContext:
 
 def _participants_phrase(count: int) -> str:
     """«принял участие аж целый N человек/человека» — склонение количества."""
-    if count == 1:
+    if count % 10 == 1 and count % 100 != 11:
         return f"принял участие аж целый {count} человек!"
-    if count <= 4:
-        return f"приняло участие аж целых {count} человека!"
-    return f"приняло участие аж целых {count} человек!"
+    few = 2 <= count % 10 <= 4 and not 12 <= count % 100 <= 14
+    return f"приняло участие аж целых {count} {'человека' if few else 'человек'}!"
 
 
 def _winner_message(style: PantsStyle | None, winner: str, target: str) -> str:

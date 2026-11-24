@@ -10,7 +10,7 @@ import sqlalchemy as sa
 from database.models import Chatter, PantsCurrent, PantsTransfer
 from services.pants import PantsService
 from tests.unit.fixtures.fake_redis import SessionCtx
-from utils.pants import PANTS_ADJ, PANTS_COLORS, PANTS_NOUNS, PantsStyle, random_style
+from utils.pants import PANTS_ADJ, PANTS_COLORS, PANTS_NOUNS, PantsStyle, pants_count, random_style
 
 
 class TestRegistry:
@@ -49,6 +49,24 @@ class TestRegistry:
             assert style.color in PANTS_COLORS
             assert style.adj in PANTS_ADJ
             assert style.noun in PANTS_NOUNS
+
+    @pytest.mark.parametrize(
+        ("count", "expected"),
+        [
+            (1, "1 трусы"),
+            (21, "21 трусы"),
+            (101, "101 трусы"),
+            (2, "2 трусов"),
+            (5, "5 трусов"),
+            (11, "11 трусов"),
+            (14, "14 трусов"),
+            (22, "22 трусов"),
+            (100, "100 трусов"),
+        ],
+    )
+    def test_pants_count(self, count, expected):
+        """«Трусы» — только для 1 (и 21, 31…), иначе «трусов»."""
+        assert pants_count(count) == expected
 
 
 @pytest.fixture

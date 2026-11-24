@@ -3,18 +3,19 @@ import logging
 from database.models import TwitchUserSettings, User
 from services.pants import TopEntry
 from twitch.chat.base.cooldown_command import SimpleCDCommand
+from utils.pants import pants_count
 
 logger = logging.getLogger(__name__)
 
 
-def _join_names(entries: list[TopEntry]) -> str:
-    """«A, B и C» — перечисление имён для сообщений топа."""
-    names = [entry.display_name for entry in entries]
-    if not names:
+def _join_top(entries: list[TopEntry]) -> str:
+    """«@A — 7, @B — 4 и @C — 3» — строки топа: тег чаттера и число трусов."""
+    items = [f"@{entry.display_name} — {entry.count}" for entry in entries]
+    if not items:
         return ""
-    if len(names) == 1:
-        return names[0]
-    return ", ".join(names[:-1]) + " и " + names[-1]
+    if len(items) == 1:
+        return items[0]
+    return ", ".join(items[:-1]) + " и " + items[-1]
 
 
 class MyPantsCommand(SimpleCDCommand):
@@ -38,19 +39,16 @@ class MyPantsCommand(SimpleCDCommand):
         from container_runtime import get_container
 
         summary = await get_container().pants().my_summary(int(streamer.twitch_id), chatter.twitch_id)
-        if summary is None or summary.total == 0:
-            return f"@{user}, ты пока не собрал ни одних трусов на этом канале :с"
+        if summary is None:
+            return f"@{user}, что-то сломалось в стиралке, и твои трусы не посчитались :с Попробуй ещё раз чуть позже!"
+        if summary.total == 0:
+            return f"@{user}, у тебя пока нет трусов на этом канале :с"
+        collected = f"@{user}, ты собрал на этом канале {pants_count(summary.total)}"
         if summary.last_style is None:
-            return f"@{user}, ты собрал на этом канале {summary.total} трусов"
+            return collected
         if summary.last_is_self:
-            return (
-                f"@{user}, ты собрал на этом канале {summary.total} трусов,"
-                f" последние {summary.last_style.title()} ты оставил у себя"
-            )
-        return (
-            f"@{user}, ты собрал на этом канале {summary.total} трусов,"
-            f" последние {summary.last_style.title()} ты украл у @{summary.last_target_display_name}"
-        )
+            return f"{collected}, последние {summary.last_style.title()} ты оставил у себя"
+        return f"{collected}, последние {summary.last_style.title()} ты украл у @{summary.last_target_display_name}"
 
     async def _cooldown_reply(self, user: str, delay: int) -> str | None:
         return None
@@ -72,15 +70,19 @@ class PantsChannelTopCommand(SimpleCDCommand):
     async def _handle(self, streamer: User, user: str, message: str) -> str | None:
         from container_runtime import get_container
 
-        stolen, lost = await get_container().pants().channel_month_top(int(streamer.twitch_id), limit=3)
+        tops = await get_container().pants().channel_month_top(int(streamer.twitch_id), limit=3)
+        if tops is None:
+            return "Что-то сломалось в стиралке, и рейтинг трусов не посчитался :с Попробуй ещё раз чуть позже!"
+        stolen, lost = tops
         if not stolen and not lost:
-            return f"За последний месяц на канале {streamer.login_name} ещё никто ничего не таскал :с"
-        parts = [f"За последний месяц на канале {streamer.login_name}"]
+            return "За последний месяц на этом канале трусы ни разу не разыгрывались"
+        parts = []
         if stolen:
-            parts.append(f"{_join_names(stolen)} забрали больше всех трусов")
+            parts.append(f"больше всего трусов забрали: {_join_top(stolen)}")
         if lost:
-            parts.append(f"{_join_names(lost)} чаще всего теряли свои трусы")
-        return ", ".join(parts)
+            lead = "Чаще" if parts else "чаще"
+            parts.append(f"{lead} всего теряли свои трусы: {_join_top(lost)}")
+        return "За последний месяц на этом канале " + ". ".join(parts)
 
     async def _cooldown_reply(self, user: str, delay: int) -> str | None:
         return None

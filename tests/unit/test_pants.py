@@ -14,7 +14,7 @@ from database.models import PantsDeny, TwitchUserSettings
 from schemas.enums import ChatterRole
 from schemas.twitch import ChatMessageWebhookEventSchema
 from tests.unit.fixtures.fake_redis import SessionCtx
-from twitch.chat.commands.pants import PantsCommand, RaffleContext
+from twitch.chat.commands.pants import PantsCommand, RaffleContext, _participants_phrase
 from twitch.chat.handlers.handlers import HandlerResult
 from twitch.chat.handlers.pants_raffle import PantsRaffleHandler
 from twitch.state_manager import InMemoryStateManager, SMParam
@@ -27,6 +27,29 @@ CHANNEL = "streamer"
 def part(name: str, twitch_id: int) -> list:
     """Участник розыгрыша в формате стейта: [twitch_id, login, display_name]."""
     return [twitch_id, name.lower(), name]
+
+
+class TestParticipantsPhrase:
+    """Склонение числа участников в анонсе финала розыгрыша."""
+
+    @pytest.mark.parametrize(
+        ("count", "expected"),
+        [
+            (1, "принял участие аж целый 1 человек!"),
+            (2, "приняло участие аж целых 2 человека!"),
+            (4, "приняло участие аж целых 4 человека!"),
+            (5, "приняло участие аж целых 5 человек!"),
+            (11, "приняло участие аж целых 11 человек!"),
+            (12, "приняло участие аж целых 12 человек!"),
+            (14, "приняло участие аж целых 14 человек!"),
+            (21, "принял участие аж целый 21 человек!"),
+            (22, "приняло участие аж целых 22 человека!"),
+            (25, "приняло участие аж целых 25 человек!"),
+            (111, "приняло участие аж целых 111 человек!"),
+        ],
+    )
+    def test_forms(self, count, expected):
+        assert _participants_phrase(count) == expected
 
 
 class FakePantsService:

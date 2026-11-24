@@ -38,7 +38,7 @@ class ChangeFakePants:
 class StatsFakePants:
     def __init__(self):
         self.summary: MySummary | None = None
-        self.top: tuple[list[TopEntry], list[TopEntry]] = ([], [])
+        self.top: tuple[list[TopEntry], list[TopEntry]] | None = ([], [])
 
     async def my_summary(self, channel_id: int, chatter_twitch_id: int) -> MySummary | None:  # noqa: ARG002
         return self.summary
@@ -231,7 +231,19 @@ class TestPantsStatsCommands:
 
         response = await cmd._handle(streamer, "Chatter", "!моитрусы")
 
-        assert "не собрал ни одних трусов" in response
+        assert response == "@Chatter, у тебя пока нет трусов на этом канале :с"
+
+    async def test_my_pants_db_failure(self, sm, send_message_mock, db_session, monkeypatch, streamer):
+        """Сбой БД — не «у тебя нет трусов»: сервис вернул None."""
+        pants = StatsFakePants()
+        make = self.make_stats_command(sm, send_message_mock, db_session, monkeypatch, [("Chatter", 77)], pants)
+        cmd = make(MyPantsCommand)
+
+        response = await cmd._handle(streamer, "Chatter", "!моитрусы")
+
+        assert response == (
+            "@Chatter, что-то сломалось в стиралке, и твои трусы не посчитались :с Попробуй ещё раз чуть позже!"
+        )
 
     async def test_my_pants_stolen(self, sm, send_message_mock, db_session, monkeypatch, streamer):
         pants = StatsFakePants()
@@ -241,18 +253,42 @@ class TestPantsStatsCommands:
 
         response = await cmd._handle(streamer, "Chatter", "!моитрусы")
 
-        assert "ты собрал на этом канале 5 трусов" in response
-        assert f"последние {OLD_STYLE.title()} ты украл у @User2" in response
+        assert response == (
+            "@Chatter, ты собрал на этом канале 5 трусов, последние красные кружевные трусы ты украл у @User2"
+        )
 
-    async def test_my_pants_self_kept(self, sm, send_message_mock, db_session, monkeypatch, streamer):
+    @pytest.mark.parametrize(
+        ("total", "count_phrase"),
+        [(1, "1 трусы"), (21, "21 трусы"), (2, "2 трусов"), (11, "11 трусов")],
+    )
+    async def test_my_pants_count_form(
+        self, sm, send_message_mock, db_session, monkeypatch, streamer, total, count_phrase
+    ):
+        """«1 трусы», но «2 трусов»: форма слова после числа."""
         pants = StatsFakePants()
-        pants.summary = MySummary(total=3, last_style=NEW_STYLE, last_target_display_name="Chatter", last_is_self=True)
+        pants.summary = MySummary(
+            total=total, last_style=OLD_STYLE, last_target_display_name="User2", last_is_self=False
+        )
         make = self.make_stats_command(sm, send_message_mock, db_session, monkeypatch, [("Chatter", 77)], pants)
         cmd = make(MyPantsCommand)
 
         response = await cmd._handle(streamer, "Chatter", "!моитрусы")
 
-        assert f"последние {NEW_STYLE.title()} ты оставил у себя" in response
+        assert response == (
+            f"@Chatter, ты собрал на этом канале {count_phrase}, последние красные кружевные трусы ты украл у @User2"
+        )
+
+    async def test_my_pants_self_kept(self, sm, send_message_mock, db_session, monkeypatch, streamer):
+        pants = StatsFakePants()
+        pants.summary = MySummary(total=21, last_style=NEW_STYLE, last_target_display_name="Chatter", last_is_self=True)
+        make = self.make_stats_command(sm, send_message_mock, db_session, monkeypatch, [("Chatter", 77)], pants)
+        cmd = make(MyPantsCommand)
+
+        response = await cmd._handle(streamer, "Chatter", "!моитрусы")
+
+        assert response == (
+            "@Chatter, ты собрал на этом канале 21 трусы, последние золотые в горошек шортики ты оставил у себя"
+        )
 
     async def test_channel_top(self, sm, send_message_mock, db_session, monkeypatch, streamer):
         pants = StatsFakePants()
@@ -260,18 +296,35 @@ class TestPantsStatsCommands:
             [
                 TopEntry(twitch_id=1, login="a", display_name="Alice", count=7),
                 TopEntry(twitch_id=2, login="b", display_name="Bob", count=4),
+                TopEntry(twitch_id=3, login="c", display_name="Carol", count=2),
             ],
-            [TopEntry(twitch_id=3, login="c", display_name="Carol", count=9)],
+            [
+                TopEntry(twitch_id=4, login="d", display_name="Dave", count=9),
+                TopEntry(twitch_id=5, login="e", display_name="Eve", count=3),
+            ],
         )
         make = self.make_stats_command(sm, send_message_mock, db_session, monkeypatch, [("Chatter", 77)], pants)
         cmd = make(PantsChannelTopCommand)
 
         response = await cmd._handle(streamer, "Chatter", "!трусыканала")
 
-        assert "За последний месяц на канале Streamer" in response
-        assert "Alice" in response  # перечисление «A, B и C»
-        assert "Bob" in response
-        assert "Carol чаще всего теряли свои трусы" in response
+        assert response == (
+            "За последний месяц на этом канале больше всего трусов забрали: @Alice — 7, @Bob — 4 и @Carol — 2."
+            " Чаще всего теряли свои трусы: @Dave — 9 и @Eve — 3"
+        )
+        # Логин канала не должен читаться первым элементом списка
+        assert "Streamer" not in response
+
+    async def test_channel_top_single_name(self, sm, send_message_mock, db_session, monkeypatch, streamer):
+        """Одно имя в топе: глагол стоит до списка и не требует согласования по роду."""
+        pants = StatsFakePants()
+        pants.top = ([TopEntry(twitch_id=1, login="a", display_name="Alice", count=1)], [])
+        make = self.make_stats_command(sm, send_message_mock, db_session, monkeypatch, [("Chatter", 77)], pants)
+        cmd = make(PantsChannelTopCommand)
+
+        response = await cmd._handle(streamer, "Chatter", "!трусыканала")
+
+        assert response == "За последний месяц на этом канале больше всего трусов забрали: @Alice — 1"
 
     async def test_channel_top_empty(self, sm, send_message_mock, db_session, monkeypatch, streamer):
         pants = StatsFakePants()
@@ -280,7 +333,18 @@ class TestPantsStatsCommands:
 
         response = await cmd._handle(streamer, "Chatter", "!трусыканала")
 
-        assert "никто ничего не таскал" in response
+        assert response == "За последний месяц на этом канале трусы ни разу не разыгрывались"
+
+    async def test_channel_top_db_failure(self, sm, send_message_mock, db_session, monkeypatch, streamer):
+        """Сбой БД — не «трусы не разыгрывались»: сервис вернул None."""
+        pants = StatsFakePants()
+        pants.top = None
+        make = self.make_stats_command(sm, send_message_mock, db_session, monkeypatch, [("Chatter", 77)], pants)
+        cmd = make(PantsChannelTopCommand)
+
+        response = await cmd._handle(streamer, "Chatter", "!трусыканала")
+
+        assert response == "Что-то сломалось в стиралке, и рейтинг трусов не посчитался :с Попробуй ещё раз чуть позже!"
 
     async def test_rating_link(self, sm, send_message_mock, db_session, monkeypatch, streamer):
         pants = StatsFakePants()
