@@ -496,7 +496,7 @@ class TestFinishRaffle:
 
         messages = send_message_mock.messages()
         assert any("целых 2 человека" in m for m in messages)
-        winner = next(m.split("!")[0].lstrip("@") for m in messages if "счастливым обладателем трусов" in m)
+        winner = next(m.split("!")[0].lstrip("@").strip() for m in messages if "счастливым обладателем трусов" in m)
         assert winner in {"Alice", "Bob"}
         assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS) is None
 

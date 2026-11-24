@@ -393,8 +393,16 @@ PAGE_MARKERS: dict[str, tuple[str, ...]] = {
     "/faq": ("Кто такой бот",),
     "/kinda_roadmap": ("Рефакторинг панели",),
     "/cmdlist": ("!кусь",),
-    "/pants": ("pants-big-number", "pants.js", "Каналы", "Забрали больше всех"),
-    "/pants/mock_streamer": ("pants-totals", "pants.js", "Последние розыгрыши", "Трусы канала mock_streamer"),
+    "/pants": ("pants-big-number", "pants.js", "Каналы", "Забрали больше всех", "pants-period-switch", "За 90 дней"),
+    "/pants/mock_streamer": (
+        "pants-totals",
+        "pants.js",
+        "Последние розыгрыши",
+        "Трусы канала mock_streamer",
+        "pants-period-switch",
+        "Перейти в профиль",
+        "Перейти на канал",
+    ),
     "/profile/mock_streamer": (
         "profile-achievements",
         "Ловец точек",

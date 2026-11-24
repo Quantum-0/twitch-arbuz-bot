@@ -5,7 +5,7 @@
 {% block canonical_url %}{{ site_url }}/pants{% endblock %}
 
 {% block styles %}
-.pants-page { max-width: 1100px; margin: 0 auto; }
+.pants-page { max-width: 1100px; margin: 0 auto; padding-top: 72px; }
 .pants-big-number {
     font-size: 4em; font-weight: 800; text-align: center; margin: 10px 0 2px;
     color: #f7c873; text-shadow: 0 0 18px rgba(247, 200, 115, 0.55), 0 0 42px rgba(247, 200, 115, 0.25);
@@ -19,8 +19,17 @@
 .pants-month-label { text-align: center; color: var(--color-text-muted); margin-bottom: 26px; }
 .pants-section { margin-bottom: 28px; }
 .pants-section h2 { font-size: 1.1em; margin-bottom: 10px; }
+.pants-section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+.pants-section-head h2 { margin-bottom: 0; }
 .pants-tops-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
 @media (max-width: 720px) { .pants-tops-grid { grid-template-columns: 1fr; } }
+.pants-period-switch { display: inline-flex; border: 1px solid var(--color-border); border-radius: 8px; overflow: hidden; }
+.pants-period-switch button {
+    background: transparent; color: var(--color-text-muted); border: none; padding: 6px 14px;
+    font-size: 0.85em; cursor: pointer; transition: background 0.15s ease, color 0.15s ease;
+}
+.pants-period-switch button + button { border-left: 1px solid var(--color-border); }
+.pants-period-switch button.active { background: var(--color-header); color: var(--color-text); font-weight: 600; }
 .pants-table { width: 100%; border-collapse: collapse; background: var(--color-bg-secondary); border-radius: 10px; overflow: hidden; }
 .pants-table th, .pants-table td {
     padding: 8px 12px; text-align: left; border-bottom: 1px solid var(--color-border); font-size: 0.9em;
@@ -45,14 +54,23 @@
     <div class="pants-month-label">за последние 30 дней: <strong id="pantsGlobalMonth">…</strong></div>
 
     <div class="pants-section">
-        <h2>Топ трусов по всему боту</h2>
+        <div class="pants-section-head">
+            <h2>Топ трусов по всему боту</h2>
+            <div class="pants-period-switch" id="pantsPeriodSwitch" role="tablist" aria-label="Период топа">
+                <button type="button" data-period="month" class="active" role="tab" aria-selected="true">За 30 дней</button>
+                <button type="button" data-period="90d" role="tab" aria-selected="false">За 90 дней</button>
+                <button type="button" data-period="all" role="tab" aria-selected="false">За всё время</button>
+            </div>
+        </div>
         <div class="pants-tops-grid">
-            <div><h3>Забрали больше всех · 30 дней</h3><div id="pantsTopStolenMonth"></div></div>
-            <div><h3>Забрали больше всех · 90 дней</h3><div id="pantsTopStolen90d"></div></div>
-            <div><h3>Забрали больше всех · всё время</h3><div id="pantsTopStolenAll"></div></div>
-            <div><h3>Чьи трусы воровали · 30 дней</h3><div id="pantsTopLostMonth"></div></div>
-            <div><h3>Чьи трусы воровали · 90 дней</h3><div id="pantsTopLost90d"></div></div>
-            <div><h3>Чьи трусы воровали · всё время</h3><div id="pantsTopLostAll"></div></div>
+            <div>
+                <h3>Забрали больше всех</h3>
+                <div id="pantsTopStolen"></div>
+            </div>
+            <div>
+                <h3>Чьи трусы воровали</h3>
+                <div id="pantsTopLost"></div>
+            </div>
         </div>
     </div>
 

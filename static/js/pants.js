@@ -1,5 +1,6 @@
 /* Рейтинги трусов: страницы /pants (глобальная) и /pants/<канал>.
-   Одна страница = один набор DOM-контейнеров; определяем режим по data-атрибуту. */
+   Одна страница = один набор DOM-контейнеров; определяем режим по data-атрибуту.
+   Топы переключаются периодом (30 дней / 90 дней / всё время) — данные кэшируются. */
 (() => {
     "use strict";
 
@@ -75,19 +76,56 @@
         }</tr></thead><tbody>${body}</tbody></table>`;
     }
 
-    async function loadTop(containerId, params) {
-        const query = new URLSearchParams({kind: params.kind, period: params.period, limit: String(params.limit || 10)});
-        const scope = params.channel ? `/channels/${encodeURIComponent(params.channel)}` : "/global";
+    // ── Топы с переключателем периода ────────────────────────────────────────
+
+    const topCache = new Map(); // `${scope}|${period}` -> {stolen, lost}
+
+    function renderTops(scope, period) {
+        const cached = topCache.get(`${scope}|${period}`);
+        if (!cached) return;
+        el("pantsTopStolen").innerHTML = topTable(cached.stolen);
+        el("pantsTopLost").innerHTML = topTable(cached.lost);
+    }
+
+    async function loadTops(scope, period, limit) {
+        if (topCache.has(`${scope}|${period}`)) {
+            renderTops(scope, period);
+            return;
+        }
+        const query = new URLSearchParams({kind: "stolen", period, limit: String(limit)});
         try {
-            const data = await api(`${scope}/top?${query}`);
-            el(containerId).innerHTML = topTable(data.items);
+            const [stolen, lost] = await Promise.all([
+                api(`${scope}/top?${query}`),
+                api(`${scope}/top?${new URLSearchParams({kind: "lost", period, limit: String(limit)})}`),
+            ]);
+            topCache.set(`${scope}|${period}`, {stolen: stolen.items, lost: lost.items});
+            renderTops(scope, period);
         } catch (e) {
-            el(containerId).innerHTML = `<div class="pants-empty">Не удалось загрузить</div>`;
+            el("pantsTopStolen").innerHTML = `<div class="pants-empty">Не удалось загрузить</div>`;
+            el("pantsTopLost").innerHTML = `<div class="pants-empty">Не удалось загрузить</div>`;
         }
     }
 
-    async function loadChannelPage(channel) {
-        api(`/channels/${encodeURIComponent(channel)}/totals`)
+    function initPeriodSwitch(scope, limit) {
+        const sw = el("pantsPeriodSwitch");
+        if (!sw) return;
+        sw.addEventListener("click", (event) => {
+            const btn = event.target.closest("button[data-period]");
+            if (!btn || btn.classList.contains("active")) return;
+            sw.querySelectorAll("button[data-period]").forEach((b) => {
+                b.classList.toggle("active", b === btn);
+                b.setAttribute("aria-selected", b === btn ? "true" : "false");
+            });
+            loadTops(scope, btn.dataset.period, limit);
+        });
+        loadTops(scope, sw.querySelector("button[data-period].active").dataset.period, limit);
+    }
+
+    // ── Страницы ─────────────────────────────────────────────────────────────
+
+    function loadChannelPage(channel) {
+        const scope = `/channels/${encodeURIComponent(channel)}`;
+        api(`${scope}/totals`)
             .then((totals) => {
                 el("pantsChannelTotal").textContent = totals.channel_total;
                 el("pantsChannelMonth").textContent = totals.channel_month;
@@ -99,7 +137,7 @@
                 el("pantsGlobalTotal").textContent = "?";
             });
 
-        api(`/channels/${encodeURIComponent(channel)}/recent?limit=20`)
+        api(`${scope}/recent?limit=20`)
             .then((data) => {
                 el("pantsRecentLoading").hidden = true;
                 if (!data.items.length) {
@@ -124,10 +162,7 @@
                 el("pantsRecentEmpty").textContent = "Не удалось загрузить.";
             });
 
-        loadTop("pantsTopStolenMonth", {channel, kind: "stolen", period: "month"}).catch(() => {});
-        loadTop("pantsTopStolenAll", {channel, kind: "stolen", period: "all"}).catch(() => {});
-        loadTop("pantsTopLostMonth", {channel, kind: "lost", period: "month"}).catch(() => {});
-        loadTop("pantsTopLostAll", {channel, kind: "lost", period: "all"}).catch(() => {});
+        initPeriodSwitch(scope, 10);
 
         if (el("pantsMeSection")) {
             api(`/me?channel=${encodeURIComponent(channel)}`)
@@ -142,7 +177,7 @@
         }
     }
 
-    async function loadGlobalPage() {
+    function loadGlobalPage() {
         api("/global/totals")
             .then((data) => {
                 el("pantsBigNumber").textContent = data.total;
@@ -152,17 +187,7 @@
                 el("pantsBigNumber").textContent = "?";
             });
 
-        const tops = [
-            ["pantsTopStolenMonth", "stolen", "month"],
-            ["pantsTopStolen90d", "stolen", "90d"],
-            ["pantsTopStolenAll", "stolen", "all"],
-            ["pantsTopLostMonth", "lost", "month"],
-            ["pantsTopLost90d", "lost", "90d"],
-            ["pantsTopLostAll", "lost", "all"],
-        ];
-        for (const [id, kind, period] of tops) {
-            loadTop(id, {kind, period, limit: 20}).catch(() => {});
-        }
+        initPeriodSwitch("/global", 20);
 
         api("/channels?limit=30")
             .then((data) => {

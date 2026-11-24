@@ -151,7 +151,7 @@ async def check_ai_stickers_reward(
     user: Annotated[User, Security(user_auth)],
 ) -> CheckMemealertsRewardStatusResponseSchema:
     if not user.settings.ai_sticker_reward_id:
-        return _reward_check_response(["Награда не создана"])
+        return _reward_check_response(["Награда не найдена"])
     try:
         problems = await twitch.validate_reward_subscription(
             user=user, reward_id=str(user.settings.ai_sticker_reward_id)
@@ -169,7 +169,7 @@ async def check_tts_reward(
 ) -> CheckMemealertsRewardStatusResponseSchema:
     tts = get_tts_settings(user)
     if not tts.tts_reward_id:
-        return _reward_check_response(["Награда не создана"])
+        return _reward_check_response(["Награда не найдена"])
     try:
         problems = await twitch.validate_reward_subscription(user=user, reward_id=str(tts.tts_reward_id))
     except TwitchTokenExpiredError:

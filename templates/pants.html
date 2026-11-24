@@ -5,8 +5,9 @@
 {% block canonical_url %}{{ site_url }}/pants/{{ channel_login }}{% endblock %}
 
 {% block styles %}
-.pants-page { max-width: 1000px; margin: 0 auto; }
-.pants-back-link { display: inline-block; margin-bottom: 10px; color: var(--color-text-muted); }
+.pants-page { max-width: 1000px; margin: 0 auto; padding-top: 72px; }
+.pants-back-link { display: inline-block; margin: 14px 0 10px; color: var(--color-text-muted); }
+.pants-header-buttons { display: flex; gap: 10px; flex-wrap: wrap; margin: 14px 0 0; }
 .pants-totals { display: flex; gap: 14px; flex-wrap: wrap; margin: 16px 0 24px; }
 .pants-total-card {
     flex: 1 1 180px; background: var(--color-bg-secondary); border-radius: 10px; padding: 14px 18px; text-align: center;
@@ -15,8 +16,17 @@
 .pants-total-card__label { color: var(--color-text-muted); font-size: 0.85em; margin-top: 4px; }
 .pants-section { margin-bottom: 28px; }
 .pants-section h2 { font-size: 1.1em; margin-bottom: 10px; }
+.pants-section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+.pants-section-head h2 { margin-bottom: 0; }
 .pants-tops-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
 @media (max-width: 720px) { .pants-tops-grid { grid-template-columns: 1fr; } }
+.pants-period-switch { display: inline-flex; border: 1px solid var(--color-border); border-radius: 8px; overflow: hidden; }
+.pants-period-switch button {
+    background: transparent; color: var(--color-text-muted); border: none; padding: 6px 14px;
+    font-size: 0.85em; cursor: pointer; transition: background 0.15s ease, color 0.15s ease;
+}
+.pants-period-switch button + button { border-left: 1px solid var(--color-border); }
+.pants-period-switch button.active { background: var(--color-header); color: var(--color-text); font-weight: 600; }
 .pants-table { width: 100%; border-collapse: collapse; background: var(--color-bg-secondary); border-radius: 10px; overflow: hidden; }
 .pants-table th, .pants-table td {
     padding: 8px 12px; text-align: left; border-bottom: 1px solid var(--color-border); font-size: 0.9em;
@@ -35,6 +45,13 @@
     <a class="pants-back-link" href="/pants">← Глобальный рейтинг трусов</a>
     <h1>Трусы канала {{ channel_login }}</h1>
 
+    <div class="pants-header-buttons">
+        <button class="streamers-btn" onclick="location.href='/profile/{{ channel_login }}';">Перейти в профиль</button>
+        <button class="twitch-login-button" onclick="window.open('https://twitch.tv/{{ channel_login }}', '_blank', 'noopener');">
+            <i class="fa fa-twitch" aria-hidden="true"></i> Перейти на канал
+        </button>
+    </div>
+
     <div class="pants-totals">
         <div class="pants-total-card">
             <div class="pants-total-card__value" id="pantsChannelTotal">…</div>
@@ -51,7 +68,9 @@
     </div>
 
     <div class="pants-section">
-        <h2>Последние розыгрыши</h2>
+        <div class="pants-section-head">
+            <h2>Последние розыгрыши</h2>
+        </div>
         <table class="pants-table" id="pantsRecentTable" hidden>
             <thead>
             <tr>
@@ -68,23 +87,21 @@
     </div>
 
     <div class="pants-section">
-        <h2>Топ трусов</h2>
+        <div class="pants-section-head">
+            <h2>Топ трусов</h2>
+            <div class="pants-period-switch" id="pantsPeriodSwitch" role="tablist" aria-label="Период топа">
+                <button type="button" data-period="month" class="active" role="tab" aria-selected="true">За 30 дней</button>
+                <button type="button" data-period="all" role="tab" aria-selected="false">За всё время</button>
+            </div>
+        </div>
         <div class="pants-tops-grid">
             <div>
-                <h3>Забрали больше всех · 30 дней</h3>
-                <div id="pantsTopStolenMonth"></div>
+                <h3>Забрали больше всех</h3>
+                <div id="pantsTopStolen"></div>
             </div>
             <div>
-                <h3>Забрали больше всех · всё время</h3>
-                <div id="pantsTopStolenAll"></div>
-            </div>
-            <div>
-                <h3>Чьи трусы воровали · 30 дней</h3>
-                <div id="pantsTopLostMonth"></div>
-            </div>
-            <div>
-                <h3>Чьи трусы воровали · всё время</h3>
-                <div id="pantsTopLostAll"></div>
+                <h3>Чьи трусы воровали</h3>
+                <div id="pantsTopLost"></div>
             </div>
         </div>
     </div>

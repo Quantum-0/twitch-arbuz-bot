@@ -277,9 +277,9 @@ class TestRewardChecks:
         with provide_overrides(checks_mod.check_ai_stickers_reward, {"twitch": twitch_fake}):
             resp = await client.get("/api/user/check/ai-stickers-reward")
         body = resp.json()
-        # «Награда не создана» не совпадает с «Награда не найдена» → state=broken
-        assert body["state"] == "broken"
-        assert body["problems"] == ["Награда не создана"]
+        # «Награда не найдена» → state=missing → кнопка «Создать награду»
+        assert body["state"] == "missing"
+        assert body["problems"] == ["Награда не найдена"]
 
     async def test_ai_stickers_reward_ok(self, client, user_auth_mock, twitch_fake, db_session, test_user):
         test_user.settings.ai_sticker_reward_id = uuid4()
@@ -291,7 +291,7 @@ class TestRewardChecks:
     async def test_tts_reward_no_reward(self, client, user_auth_mock, twitch_fake):
         with provide_overrides(checks_mod.check_tts_reward, {"twitch": twitch_fake}):
             resp = await client.get("/api/user/check/tts-reward")
-        assert resp.json()["problems"] == ["Награда не создана"]
+        assert resp.json()["problems"] == ["Награда не найдена"]
 
     async def test_tts_reward_ok(self, client, user_auth_mock, twitch_fake, db_session, test_user):
         from database.models import TTSSettings
