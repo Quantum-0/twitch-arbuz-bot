@@ -51,6 +51,7 @@ class GiveMemesHandler(CommonMessagesHandler):
                 f"@{user}, только через награду 👀",
                 f"@{user}, только если хорошо попросишь",
                 f"@{user}, воспользуйся наградой!",
+                f"@{user}, могу тебе бан вместо них выдать :з хочешь? owo",
             ]
         await self.send_response(chat=streamer, message=random.choice(replies))
         return HandlerResult.HANDLED_AND_CONTINUE
