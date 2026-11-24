@@ -582,6 +582,86 @@ class TestFinishRaffle:
 
         assert any("целых 5 человек" in m for m in send_message_mock.messages())
 
+    @pytest.mark.parametrize(("pick", "winner", "rival"), [(0, "A", "B"), (-1, "H", "G")])
+    async def test_fight_between_drumroll_and_winner(
+        self, make_command, sm, send_message_mock, streamer, fast_sleep, monkeypatch, pick, winner, rival
+    ):
+        """8 участников + сработавший шанс: «драка за трусы» между барабанной дробью и результатом."""
+        cmd, _, pants = make_command()
+        monkeypatch.setattr("twitch.chat.commands.pants.PANTS_FIGHT_CHANCE", 1.0)
+        monkeypatch.setattr("twitch.chat.commands.pants.random.choice", lambda seq: seq[pick])
+        await set_raffle(
+            sm,
+            "User2",
+            [part(n, 200 + i) for i, n in enumerate(["A", "B", "C", "D", "E", "F", "G", "H"])],
+            RaffleContext(target_id=102, target_login="user2", target_name="User2", style=PantsStyle(1, 1, 1)),
+        )
+
+        await cmd.finish_raffle(streamer, "User2")
+
+        messages = send_message_mock.messages()
+        assert len(messages) == 3
+        assert "*барабанная дробь*" in messages[0]
+        assert messages[1] == (
+            f"@{winner} и @{rival} буквально дерутся за трусы @User2,"
+            f" но по итогу @{winner} прям зубами вырывает их из коварных лапищ @{rival} и убегает, коварно хихикая"
+        )
+        assert "обладателем красных кружевных трусов @User2 !" in messages[2]
+        # Сценка не влияет на итог: победитель и запись в журнале те же, что и без неё
+        assert pants.win_calls[0]["winner"][2] == winner
+        assert pants.win_calls[0]["participants_count"] == 8
+
+    async def test_no_fight_with_seven_participants(
+        self, make_command, sm, send_message_mock, streamer, fast_sleep, monkeypatch
+    ):
+        """Порог — строго больше 7: при семи участниках драки нет даже со стопроцентным шансом."""
+        cmd, _, _ = make_command()
+        monkeypatch.setattr("twitch.chat.commands.pants.PANTS_FIGHT_CHANCE", 1.0)
+        await set_raffle(sm, "User2", [part(n, 200 + i) for i, n in enumerate("ABCDEFG")])
+
+        await cmd.finish_raffle(streamer, "User2")
+
+        assert len(send_message_mock.messages()) == 2
+        assert not any("дерутся за трусы" in m for m in send_message_mock.messages())
+
+    async def test_no_fight_when_chance_missed(
+        self, make_command, sm, send_message_mock, streamer, fast_sleep, monkeypatch
+    ):
+        """Шанс не сработал — обычный финал из двух сообщений."""
+        cmd, _, _ = make_command()
+        monkeypatch.setattr("twitch.chat.commands.pants.PANTS_FIGHT_CHANCE", 0.0)
+        await set_raffle(sm, "User2", [part(n, 200 + i) for i, n in enumerate("ABCDEFGH")])
+
+        await cmd.finish_raffle(streamer, "User2")
+
+        assert len(send_message_mock.messages()) == 2
+        assert not any("дерутся за трусы" in m for m in send_message_mock.messages())
+
+    async def test_minus_during_fight_pause_skips_winner(
+        self, make_command, sm, send_message_mock, streamer, monkeypatch
+    ):
+        """Жертва нажала «-» во время паузы после «драки»: победитель не объявляется,
+        передача не пишется."""
+        cmd, _, pants = make_command()
+        monkeypatch.setattr("twitch.chat.commands.pants.PANTS_FIGHT_CHANCE", 1.0)
+        sleeps = 0
+
+        async def cancel_on_fight_pause(delay: float) -> None:  # noqa: ARG001
+            nonlocal sleeps
+            sleeps += 1
+            if sleeps == 2:  # первая пауза — драматическая, вторая — после драки
+                await sm.set_state(None, channel=CHANNEL, command="pants", param=SMParam.USER)
+
+        monkeypatch.setattr(asyncio, "sleep", cancel_on_fight_pause)
+        await set_raffle(sm, "User2", [part(n, 200 + i) for i, n in enumerate("ABCDEFGH")])
+
+        await cmd.finish_raffle(streamer, "User2")
+
+        messages = send_message_mock.messages()
+        assert any("дерутся за трусы" in m for m in messages)
+        assert not any("обладателем" in m for m in messages)
+        assert pants.win_calls == []
+
     async def test_minus_during_final_pause_skips_winner(
         self, make_command, sm, send_message_mock, streamer, monkeypatch, db_session
     ):

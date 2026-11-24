@@ -27,6 +27,14 @@ tracer = trace.get_tracer(__name__)
 # Ачивка «Вернул своё»: минимум участников, претендующих на трусы стримера.
 PANTS_ACHIEVEMENT_MIN_PARTICIPANTS = 5
 
+# «Драка за трусы»: в больших розыгрышах с шансом PANTS_FIGHT_CHANCE между барабанной
+# дробью и объявлением победителя появляется сценка борьбы за пару. Условие —
+# участников строго больше PANTS_FIGHT_MIN_PARTICIPANTS.
+PANTS_FIGHT_MIN_PARTICIPANTS = 7
+PANTS_FIGHT_CHANCE = 0.02
+# Пауза после сценки, чтобы она не склеилась с объявлением победителя
+PANTS_FIGHT_PAUSE_SEC = 2
+
 
 def pants_achievement_earned(channel_login: str, target: str, winner: str, participants_count: int) -> bool:
     """Стример выиграл розыгрыш собственных трусов (зрители пытались украсть,
@@ -107,6 +115,27 @@ def _winner_message(style: PantsStyle | None, winner: str, target: str) -> str:
     return f"@{winner} ! Поздравляем, сегодня ты становишься счастливым обладателем{pants_phrase}"
 
 
+def _fight_rival(participants: Sequence[list[Any]], winner_entry: list[Any]) -> list[Any] | None:
+    """Соперник победителя в «драке за трусы» или ``None``, если драки не будет.
+
+    Драка — редкое событие больших розыгрышей: участников строго больше
+    ``PANTS_FIGHT_MIN_PARTICIPANTS`` и сработал шанс ``PANTS_FIGHT_CHANCE``.
+    Соперник — случайный участник, но не сам победитель.
+    """
+    if len(participants) <= PANTS_FIGHT_MIN_PARTICIPANTS or random.random() >= PANTS_FIGHT_CHANCE:
+        return None
+    rivals = [entry for entry in participants if entry[1] != winner_entry[1]]
+    return random.choice(rivals) if rivals else None
+
+
+def _fight_message(winner: str, rival: str, target: str) -> str:
+    """Сценка «драка за трусы»: победитель вырывает пару у соперника."""
+    return (
+        f"@{winner} и @{rival} буквально дерутся за трусы @{target},"
+        f" но по итогу @{winner} прям зубами вырывает их из коварных лапищ @{rival} и убегает, коварно хихикая"
+    )
+
+
 class PantsRaffleMixin:
     """Общий движок розыгрыша трусов: стейт, таймер финала, запись в журнал.
 
@@ -154,6 +183,32 @@ class PantsRaffleMixin:
         )
         asyncio.create_task(call_with_delay(60, run_in_clean_otel_context(self.finish_raffle(channel, target.name))))
 
+    async def _raffle_intact(self, channel: User, target: str, winner_entry: list[Any]) -> bool:
+        """Розыгрыш не отменён и не заменён: имя цели то же и победитель всё ещё
+        в списке участников. Сверка после пауз финала."""
+        user_after_pause = await self._state_manager.get_state(
+            channel=channel.login_name, command=self._raffle_command_name, param=SMParam.USER
+        )
+        participants_after_pause = await self._state_manager.get_state(
+            channel=channel.login_name, command=self._raffle_command_name, param=SMParam.PARTICIPANTS
+        )
+        return bool(
+            user_after_pause
+            and user_after_pause.lower() == target.lower()
+            and isinstance(participants_after_pause, list)
+            and winner_entry in participants_after_pause
+        )
+
+    async def _play_fight(self, channel: User, target: str, winner_entry: list[Any], rival: list[Any]) -> bool:
+        """Сценка «драка за трусы»: сообщение, пауза, повторная сверка стейта.
+
+        ``False`` — во время паузы розыгрыш отменили «-» или заменили: финал
+        сворачивается, победителя не объявляем.
+        """
+        await self.send_response(chat=channel, message=_fight_message(winner_entry[2], rival[2], target))
+        await asyncio.sleep(PANTS_FIGHT_PAUSE_SEC)
+        return await self._raffle_intact(channel, target, winner_entry)
+
     async def finish_raffle(self, channel: User, target: str) -> None:
         """Финал: выбор победителя, анонс, запись передачи в журнал, ачивка."""
         logger.info(f"Finishing raffle for channel {channel.login_name}")
@@ -198,6 +253,7 @@ class PantsRaffleMixin:
 
             winner_entry: list[Any] = random.choice(list(participants))
             winner_name: str = winner_entry[2]
+            fight_rival = _fight_rival(participants, winner_entry)
             logger.info(f"winner = {winner_name}")
 
             # Информируем об окончании розыгрыша
@@ -217,19 +273,14 @@ class PantsRaffleMixin:
             # и что победитель всё ещё в списке участников: иначе при отмене
             # и мгновенном новом розыгрыше той же цели финал старого украл бы
             # результат нового
-            user_after_pause = await self._state_manager.get_state(
-                channel=channel.login_name, command=self._raffle_command_name, param=SMParam.USER
-            )
-            participants_after_pause = await self._state_manager.get_state(
-                channel=channel.login_name, command=self._raffle_command_name, param=SMParam.PARTICIPANTS
-            )
-            if (
-                not user_after_pause
-                or user_after_pause.lower() != target.lower()
-                or not isinstance(participants_after_pause, list)
-                or winner_entry not in participants_after_pause
-            ):
+            if not await self._raffle_intact(channel, target, winner_entry):
                 logger.info("Raffle was canceled/replaced during the final pause")
+                return
+
+            # «Драка за трусы» — до объявления победителя. Пауза после неё — ещё одно
+            # окно для отмены «-», поэтому стейт сверяем повторно
+            if fight_rival is not None and not await self._play_fight(channel, target, winner_entry, fight_rival):
+                logger.info("Raffle was canceled/replaced during the fight pause")
                 return
 
             # Объявляем победителя (склонение — внутри хелпера)
