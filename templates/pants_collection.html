@@ -1,0 +1,95 @@
+{% extends "base.html" %}
+
+{% block title %}Коллекция трусов {{ chatter_name }} — Quantum0's Bot{% endblock %}
+{% block description %}Коллекция трусов {{ chatter_name }}: сколько пар добыто, на каких каналах стащено и потеряно больше всего, какие виды собраны.{% endblock %}
+{% block canonical_url %}{{ site_url }}/pants/collection/{{ chatter_login }}{% endblock %}
+
+{% block styles %}
+/* Хедер фиксированный и у авторизованных выше (аватар): 84px против 70px, на которых
+   начинает контент .container. Отступ как на /pants/<канал> — ссылка «назад» не заезжает под хедер. */
+.pants-collection { padding-top: 72px; }
+.pants-back-link { display: inline-block; margin: 14px 0 10px; color: var(--color-text-muted); }
+.pants-collection-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 4px;
+}
+.pants-collection-head h1 { margin: 0; }
+.pants-big-number {
+    font-size: 4em; font-weight: 800; text-align: center; margin: 10px 0 2px;
+    color: #f7c873; text-shadow: 0 0 18px rgba(247, 200, 115, 0.55), 0 0 42px rgba(247, 200, 115, 0.25);
+    animation: pants-glow 2.4s ease-in-out infinite alternate;
+}
+.pants-big-number--inline { font-size: 2.4em; margin: 0; vertical-align: -0.1em; }
+@keyframes pants-glow {
+    from { text-shadow: 0 0 12px rgba(247, 200, 115, 0.4), 0 0 30px rgba(247, 200, 115, 0.15); }
+    to { text-shadow: 0 0 22px rgba(247, 200, 115, 0.7), 0 0 56px rgba(247, 200, 115, 0.35); }
+}
+.pants-big-label { text-align: center; color: var(--color-text-muted); margin-bottom: 26px; }
+.pants-section { margin-bottom: 28px; }
+.pants-section h2 { font-size: 1.1em; margin-bottom: 10px; }
+.pants-tops-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+@media (max-width: 720px) { .pants-tops-grid { grid-template-columns: 1fr; } }
+.pants-table { width: 100%; border-collapse: collapse; background: var(--color-bg-secondary); border-radius: 10px; overflow: hidden; }
+.pants-table th, .pants-table td {
+    padding: 8px 12px; text-align: left; border-bottom: 1px solid var(--color-border); font-size: 0.9em;
+}
+.pants-table th { color: var(--color-text-muted); font-weight: 600; }
+.pants-table tr:last-child td { border-bottom: none; }
+.pants-table td.pants-count { font-weight: 700; text-align: right; white-space: nowrap; }
+.pants-table a { color: inherit; }
+.pants-channel-cell { display: flex; align-items: center; gap: 10px; }
+.pants-channel-avatar { width: 26px; height: 26px; border-radius: 50%; object-fit: cover; }
+.pants-empty { padding: 20px; text-align: center; color: var(--color-text-muted); background: var(--color-bg-secondary); border-radius: 10px; }
+.pants-kinds-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 10px; margin: 0 0 16px; font-size: 1.1em; }
+.pants-grid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 8px; }
+@media (max-width: 720px) { .pants-grid { grid-template-columns: repeat(4, 1fr); } }
+.pants-tile {
+    margin: 0; aspect-ratio: 1; overflow: hidden; cursor: help;
+    background: var(--color-bg-secondary); border: 1px solid var(--color-border); border-radius: 10px;
+    transition: box-shadow 0.15s ease, transform 0.15s ease;
+}
+.pants-tile:hover { box-shadow: 0 0 12px rgba(247, 200, 115, 0.4); transform: translateY(-2px); }
+.pants-tile svg { display: block; width: 100%; height: 100%; }
+{% endblock %}
+
+{% block content %}
+<div class="pants-page pants-collection" data-collection="{{ chatter_login }}">
+    <a class="pants-back-link" href="/pants">← Глобальный рейтинг трусов</a>
+
+    <div class="pants-collection-head">
+        <h1>Коллекция трусов — {{ chatter_name }}</h1>
+        <button class="twitch-login-button" onclick="window.open('https://twitch.tv/{{ chatter_login }}', '_blank', 'noopener');">
+            <i class="fa fa-twitch" aria-hidden="true"></i> Перейти на твич
+        </button>
+    </div>
+
+    <div class="pants-big-number" id="pantsCollectionTotal">…</div>
+    <div class="pants-big-label">пар трусов добыто за всё время</div>
+
+    <div class="pants-section">
+        <div class="pants-tops-grid">
+            <div>
+                <h2>Больше всего стащено на каналах</h2>
+                <div id="pantsCollectionStolen"><div class="pants-empty">Загрузка…</div></div>
+            </div>
+            <div>
+                <h2>Больше всего стащено у чаттеров</h2>
+                <div id="pantsCollectionTargets"><div class="pants-empty">Загрузка…</div></div>
+            </div>
+        </div>
+    </div>
+
+    <div class="pants-section">
+        <p class="pants-kinds-head">
+            Собрано уникальных видов трусов:
+            <span class="pants-big-number pants-big-number--inline" id="pantsCollectionKinds">…</span>
+        </p>
+        <div class="pants-grid" id="pantsCollectionGrid"></div>
+        <div class="pants-empty" id="pantsCollectionEmpty" hidden>В коллекции пока пусто</div>
+    </div>
+</div>
+{% endblock %}
+
+{% block body_scripts %}
+<script src="{{ static_url('js/pants_art.js') }}"></script>
+<script src="{{ static_url('js/pants.js') }}"></script>
+{% endblock %}

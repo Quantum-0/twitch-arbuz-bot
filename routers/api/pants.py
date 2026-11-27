@@ -1,4 +1,4 @@
-"""Публичное API рейтингов трусов (страницы /pants и /pants/<канал>).
+"""Публичное API рейтингов трусов (страницы /pants, /pants/<канал>, /pants/collection/<чаттер>).
 
 Все эндпоинты кроме ``/me*`` доступны без авторизации; имена чаттеров
 отдаются из справочника ``chatters`` без обращений к Twitch API.
@@ -15,10 +15,10 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from container import Container
-from database.models import User
+from database.models import Chatter, User
 from dependencies import get_db
 from routers.security_helpers import user_auth
-from services.pants import PantsService
+from services.pants import ChannelRank, PantsService, TargetRank, fetch_channel_users
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +91,50 @@ class PantsMeChannelsResponseSchema(BaseModel):
     lost: list[PantsMeChannelRowSchema]
 
 
+class PantsCollectorEntrySchema(BaseModel):
+    login: str
+    display_name: str
+    unique_kinds: int
+
+
+class PantsCollectorsResponseSchema(BaseModel):
+    items: list[PantsCollectorEntrySchema]
+
+
+class PantsCollectionKindSchema(BaseModel):
+    color: int
+    adj: int
+    noun: int
+    title: str
+    count: int
+
+
+class PantsCollectionChannelSchema(BaseModel):
+    login: str
+    avatar_url: str | None = None
+    count: int
+    last_at: datetime
+
+
+class PantsTargetSchema(BaseModel):
+    login: str
+    display_name: str
+    count: int
+    last_at: datetime
+
+
+class PantsCollectionResponseSchema(BaseModel):
+    login: str
+    display_name: str
+    # Всего выиграно (включая свои собственные) и число уникальных видов
+    total: int
+    unique_kinds: int
+    # На каких каналах / у кого чаще всего стащено (self-win не в счёт)
+    channels_stolen: list[PantsCollectionChannelSchema]
+    targets: list[PantsTargetSchema]
+    kinds: list[PantsCollectionKindSchema]
+
+
 def _since(period: PeriodType) -> datetime | None:
     if period == "month":
         return datetime.utcnow() - timedelta(days=30)
@@ -104,6 +148,22 @@ async def _resolve_channel(db: AsyncSession, login: str) -> User:
     if channel is None:
         raise HTTPException(404, "Канал не найден")
     return channel
+
+
+async def _ranked_channels(db: AsyncSession, rows: list[ChannelRank]) -> list[PantsCollectionChannelSchema]:
+    """Каналы личного топа + аватарки/логины из ``users`` (сохраняем порядок строк топа)."""
+    by_id = await fetch_channel_users(db, [row.channel_id for row in rows])
+    return [
+        PantsCollectionChannelSchema(
+            login=channel.login, avatar_url=channel.avatar_url, count=row.count, last_at=row.last_at
+        )
+        for row in rows
+        if (channel := by_id.get(str(row.channel_id))) is not None
+    ]
+
+
+def _target_schema(t: TargetRank) -> PantsTargetSchema:
+    return PantsTargetSchema(login=t.login, display_name=t.display_name, count=t.count, last_at=t.last_at)
 
 
 @router.get("/channels/{login}/top")
@@ -174,6 +234,53 @@ async def global_totals(
     return PantsGlobalTotalsSchema(
         total=await pants.total(),
         month=await pants.total(since=_since("month")),
+    )
+
+
+@router.get("/global/collectors")
+@inject
+async def global_collectors(
+    pants: Annotated[PantsService, Depends(Provide[Container.pants])],
+    limit: Annotated[int, Query(ge=1, le=50)] = 10,
+) -> PantsCollectorsResponseSchema:
+    """«Лучшие коллекционеры»: чаттеры с наибольшим числом уникальных видов."""
+    entries = await pants.top_collectors(limit=limit)
+    return PantsCollectorsResponseSchema(
+        items=[
+            PantsCollectorEntrySchema(login=e.login, display_name=e.display_name, unique_kinds=e.unique_kinds)
+            for e in entries
+        ]
+    )
+
+
+@router.get("/collection/{login}")
+@inject
+async def collection(
+    login: str,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    pants: Annotated[PantsService, Depends(Provide[Container.pants])],
+) -> PantsCollectionResponseSchema:
+    """Коллекция чаттера: страница /pants/collection/<login> (публичная)."""
+    chatter = (await db.execute(sa.select(Chatter).where(Chatter.login == login.lower()))).scalar_one_or_none()
+    if chatter is None:
+        raise HTTPException(404, "Чаттер не найден")
+    chatter_id = int(chatter.twitch_id)
+    total, kinds = await pants.collection(chatter_id)
+    channels = await _ranked_channels(db, await pants.collection_channels(chatter_id))
+    targets = [_target_schema(t) for t in await pants.collection_targets(chatter_id)]
+    return PantsCollectionResponseSchema(
+        login=chatter.login,
+        display_name=chatter.display_name,
+        total=total,
+        unique_kinds=len(kinds),
+        channels_stolen=channels,
+        targets=targets,
+        kinds=[
+            PantsCollectionKindSchema(
+                color=k.style.color, adj=k.style.adj, noun=k.style.noun, title=k.style.title(), count=k.count
+            )
+            for k in kinds
+        ],
     )
 
 

@@ -20,6 +20,7 @@ from fastapi.templating import Jinja2Templates
 from jinja2 import StrictUndefined
 
 from routers.web.pages import TTS_ROLE_ICONS, TTS_ROLE_LABELS, TTS_TRIGGER_KEYS
+from tests.front import api_mocks
 from utils.template_globals import register_template_globals
 
 # 1x1 прозрачный PNG — безопасная подстановка для аватарок/картинок.
@@ -328,6 +329,25 @@ def _pants_channel(base_url: str) -> dict[str, Any]:
     return {"request": MockRequest(base_url), "user": make_user(), "channel_login": "mock_streamer"}
 
 
+def _pants_collection(base_url: str) -> dict[str, Any]:
+    """Коллекция чаттера /pants/collection/<login> (данные — мок /api/pants/collection/<login>)."""
+    return {
+        "request": MockRequest(base_url),
+        "user": make_user(),
+        "chatter_login": "mock_chatter",
+        "chatter_name": "MockChatter",
+    }
+
+
+def _pants_collection_404(base_url: str) -> dict[str, Any]:
+    """Страница 404 коллекции: незнакомый логин, картинка + случайные каналы."""
+    return {
+        "request": MockRequest(base_url),
+        "user": make_user(),
+        "channels": api_mocks.PANTS_NOT_FOUND_CHANNELS,
+    }
+
+
 @dataclass(frozen=True)
 class PageSpec:
     url_path: str
@@ -359,6 +379,8 @@ PAGES: tuple[PageSpec, ...] = (
     PageSpec("/cmdlist", "streamer-commands.html", _cmdlist),
     PageSpec("/profile/mock_streamer", "profile.html", _profile),
     PageSpec("/pants", "pants_global.html", _user_only),
+    PageSpec("/pants/collection/mock_chatter", "pants_collection.html", _pants_collection),
+    PageSpec("/pants/collection/nobody", "pants_collection_404.html", _pants_collection_404),
     PageSpec("/pants/mock_streamer", "pants.html", _pants_channel),
 )
 
@@ -394,7 +416,44 @@ PAGE_MARKERS: dict[str, tuple[str, ...]] = {
     "/faq": ("Кто такой бот",),
     "/kinda_roadmap": ("Рефакторинг панели",),
     "/cmdlist": ("!кусь",),
-    "/pants": ("pants-big-number", "pants.js", "Каналы", "Забрали больше всех", "pants-period-switch", "За 90 дней"),
+    "/pants": (
+        "pants-big-number",
+        "pants.js",
+        "Каналы",
+        "Забрали больше всех",
+        "pants-period-switch",
+        "За 90 дней",
+        "Лучшие коллекционеры",
+        "pantsCollectorsTable",
+        "/pants/collection",
+    ),
+    "/pants/collection/mock_chatter": (
+        "pants-collection",
+        "← Глобальный рейтинг трусов",
+        'href="/pants"',
+        "Коллекция трусов — MockChatter",
+        "https://twitch.tv/mock_chatter",
+        "Перейти на твич",
+        "Собрано уникальных видов трусов",
+        "pantsCollectionGrid",
+        "pantsCollectionKinds",
+        "pantsCollectionStolen",
+        "pantsCollectionTargets",
+        "Больше всего стащено у чаттеров",
+        "pants_art.js",
+        "pants.js",
+    ),
+    "/pants/collection/nobody": (
+        "pants-notfound",
+        "← Глобальный рейтинг трусов",
+        "images/pants_collection_404.webp",
+        "Простите, но такого пользователя нет :с",
+        "Вся статистика по трусам",
+        'href="/pants/mock_streamer"',
+        'href="/pants/second_channel"',
+        'href="/pants/third_channel"',
+        "noindex",
+    ),
     "/pants/mock_streamer": (
         "pants-totals",
         "pants.js",

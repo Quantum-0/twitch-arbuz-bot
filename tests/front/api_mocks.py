@@ -106,8 +106,68 @@ PANTS_TRANSFER = {
     "participants_count": 4,
     "created_at": "2026-11-20T12:00:00",
 }
+# «Лучшие коллекционеры» (/pants) и коллекция чаттера (/pants/collection/<login>).
+# Виды — int-коды реестра utils/pants.py; сумма count по видам равна total.
+PANTS_COLLECTORS = {
+    "items": [
+        {"login": "thief1", "display_name": "ThiefOne", "unique_kinds": 37},
+        {"login": "thief2", "display_name": "ThiefTwo", "unique_kinds": 21},
+    ]
+}
+
+
+def _pants_kind(color: int, adj: int, noun: int, title: str, count: int) -> dict[str, Any]:
+    return {"color": color, "adj": adj, "noun": noun, "title": title, "count": count}
+
+
+PANTS_COLLECTION_KINDS = [
+    _pants_kind(4, 1, 1, "розовые кружевные трусы", 9),
+    _pants_kind(1, 5, 2, "красные в горошек трусики", 7),
+    _pants_kind(12, 8, 3, "золотые полосатые шортики", 6),
+    _pants_kind(2, 7, 4, "чёрные в сеточку стринги", 5),
+    _pants_kind(13, 4, 1, "радужные в сердечки трусы", 4),
+    _pants_kind(14, 13, 2, "леопардовые вязаные трусики", 3),
+    _pants_kind(3, 14, 3, "белые с дыркой шортики", 3),
+    _pants_kind(9, 12, 4, "фиолетовые бархатные стринги", 2),
+    _pants_kind(11, 15, 1, "серые застиранные трусы", 1),
+]
+
+
+def _pants_channel_row(login: str, count: int, last_at: str) -> dict[str, Any]:
+    return {"login": login, "avatar_url": None, "count": count, "last_at": last_at}
+
+
+def _pants_target_row(login: str, display_name: str, count: int, last_at: str) -> dict[str, Any]:
+    return {"login": login, "display_name": display_name, "count": count, "last_at": last_at}
+
+
+PANTS_COLLECTION = {
+    "login": "mock_chatter",
+    "display_name": "MockChatter",
+    "total": sum(kind["count"] for kind in PANTS_COLLECTION_KINDS),
+    "unique_kinds": len(PANTS_COLLECTION_KINDS),
+    "channels_stolen": [
+        _pants_channel_row("mock_streamer", 12, "2026-11-26T19:00:00"),
+        _pants_channel_row("second_channel", 8, "2026-11-25T19:00:00"),
+    ],
+    "targets": [
+        _pants_target_row("victim1", "VictimOne", 6, "2026-11-26T20:00:00"),
+        _pants_target_row("victim2", "VictimTwo", 2, "2026-11-22T20:00:00"),
+    ],
+    "kinds": PANTS_COLLECTION_KINDS,
+}
+
+# Случайные каналы на странице 404 коллекции (сервис PantsService.random_channels).
+PANTS_NOT_FOUND_CHANNELS = [
+    {"login": "mock_streamer", "avatar_url": None},
+    {"login": "second_channel", "avatar_url": None},
+    {"login": "third_channel", "avatar_url": None},
+]
+
 PANTS_RESPONSES: dict[str, Any] = {
     "/api/pants/global/totals": {"total": 1234, "month": 56},
+    "/api/pants/global/collectors": PANTS_COLLECTORS,
+    "/api/pants/collection/mock_chatter": PANTS_COLLECTION,
     "/api/pants/channels": {"items": [{"login": "mock_streamer", "avatar_url": None, "total": 30, "month": 12}]},
     "/api/pants/me": {"won": [PANTS_TRANSFER], "lost": [PANTS_TRANSFER], "self_wins": 2},
     "/api/pants/me/channels": {

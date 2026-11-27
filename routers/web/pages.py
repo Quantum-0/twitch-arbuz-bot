@@ -15,7 +15,7 @@ from starlette.templating import Jinja2Templates
 
 from config import settings
 from container import Container
-from database.models import CharacterInfo, GeneratedImage, User, UserLike
+from database.models import CharacterInfo, Chatter, GeneratedImage, User, UserLike
 from dependencies import get_db
 from routers.security_helpers import admin_auth, staff_auth, user_auth, user_auth_optional
 from routers.web.overlays import get_temp_commands
@@ -23,6 +23,7 @@ from schemas.enums import ChatterRole, TTSTrigger
 from services.achievements import AchievementsService
 from services.bans import BanService
 from services.cache import Cache
+from services.pants import PantsService
 from twitch.chat.bot import ChatBot
 from twitch.client.twitch import Twitch
 from twitch.state_manager import StateManager
@@ -608,6 +609,56 @@ async def pants_global_page(
     )
 
 
+@router.get("/pants/collection", response_class=HTMLResponse)
+async def pants_collection_my_page(
+    user: Annotated[User | None, Security(user_auth_optional)],
+):
+    """Своя коллекция трусов: авторизован — редирект на /pants/collection/<login>.
+
+    Анониму смотреть не на что — отправляем на главную (там вход через Twitch),
+    как и остальные страницы «только для авторизованных». Роут объявлен выше
+    ``/pants/{channel_login}``, иначе «collection» попадёт в параметр канала.
+    """
+    if user is None:
+        return RedirectResponse(url="/")
+    return RedirectResponse(url=f"/pants/collection/{user.login_name}")
+
+
+@router.get("/pants/collection/{username}", response_class=HTMLResponse)
+async def pants_collection_page(
+    request: Request,
+    username: str,
+    user: Annotated[User | None, Security(user_auth_optional)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    pants: Annotated[PantsService, Depends(Provide[Container.pants])],
+):
+    """Коллекция трусов чаттера (публичная; данные грузит JS из /api/pants).
+
+    Незнакомый логин — не голый 404, а страница-заглушка: картинка, переход на
+    глобальный рейтинг и случайные каналы, где трусы разыгрывались.
+    """
+    chatter = (await db.execute(sa.select(Chatter).where(Chatter.login == username.lower()))).scalar_one_or_none()
+    if chatter is None:
+        return templates.TemplateResponse(
+            "pants_collection_404.html",
+            {
+                "request": request,
+                "user": user,
+                "channels": await pants.random_channels(),
+            },
+            status_code=404,
+        )
+    return templates.TemplateResponse(
+        "pants_collection.html",
+        {
+            "request": request,
+            "user": user,
+            "chatter_login": chatter.login,
+            "chatter_name": chatter.display_name,
+        },
+    )
+
+
 @router.get("/pants/{channel_login}", response_class=HTMLResponse)
 async def pants_channel_page(
     request: Request,
@@ -874,6 +925,11 @@ async def roadmap_page(
                     "text": "Панель настроек разделена на разделы, команды чат-бота сгруппированы по категориям со справкой. "
                     "В разделе Memealerts добавлена история пополнений мемкоинов через награду. Добавлена система ачивок. "
                     "Крупная доработка логики чат-бот (трусы). Ответ на «что за игра», смена категории.",
+                },
+                {
+                    "date": "Ноябрь 2026",
+                    "text": "Коллекции трусов: страница коллекции с картинками трусов, «Лучшие коллекционеры», "
+                    "новые команды !коллекциятрусов и !моитрусы.",
                 },
             ],
             "todos": [

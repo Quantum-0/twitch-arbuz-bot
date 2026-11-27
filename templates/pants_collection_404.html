@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+
+{% block title %}Такого пользователя нет — Quantum0's Bot{% endblock %}
+{% block description %}Простите, но такого пользователя нет :с Зато можно посмотреть всю статистику по трусам или рейтинг одного из каналов.{% endblock %}
+{% block canonical_url %}{{ site_url }}/pants{% endblock %}
+{% block head_scripts %}<meta name="robots" content="noindex"/>{% endblock %}
+
+{% block styles %}
+.pants-notfound { padding-top: 72px; }
+.pants-back-link { display: inline-block; margin: 14px 0 10px; color: var(--color-text-muted); }
+.pants-notfound__body { text-align: center; }
+.pants-notfound__art {
+    display: block; width: min(100%, 420px); height: auto; margin: 0 auto 6px;
+    filter: drop-shadow(0 14px 26px rgba(0, 0, 0, 0.28));
+    animation: pants-notfound-float 4s ease-in-out infinite;
+}
+@keyframes pants-notfound-float {
+    0%, 100% { transform: translateY(0); }
+    50% { transform: translateY(-8px); }
+}
+@media (prefers-reduced-motion: reduce) { .pants-notfound__art { animation: none; } }
+.pants-notfound__title { margin: 6px 0 22px; font-size: 1.6em; }
+.pants-notfound__hint { color: var(--color-text-muted); margin: 0 0 10px; }
+/* Цвета — через :link/:visited: глобальные a:link/a:visited из styles.css перебивают класс */
+.pants-notfound__big:link, .pants-notfound__big:visited {
+    display: inline-block; margin: 0 0 26px; padding: 15px 34px; border-radius: 14px;
+    font-size: 1.2em; font-weight: 700; text-decoration: none; color: #3a2700;
+    background: linear-gradient(135deg, #f9d98a, #f7c873 45%, #e3a63b);
+    box-shadow: 0 0 22px rgba(247, 200, 115, 0.6), 0 6px 18px var(--color-shadow);
+    transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+.pants-notfound__big:hover { transform: translateY(-2px); box-shadow: 0 0 34px rgba(247, 200, 115, 0.85), 0 10px 22px var(--color-shadow); }
+.pants-notfound__big:active { transform: translateY(0); }
+.pants-notfound__big:focus-visible { outline: 3px solid var(--color-primary); outline-offset: 3px; }
+.pants-notfound__channels { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin-top: 12px; }
+.pants-notfound__channel:link, .pants-notfound__channel:visited {
+    display: inline-flex; align-items: center; gap: 9px; padding: 6px 16px 6px 7px; border-radius: 999px;
+    background: var(--color-bg-secondary); border: 2px solid var(--color-primary); color: var(--color-text);
+    text-decoration: none; font-size: 0.95em; transition: box-shadow 0.15s ease, transform 0.15s ease;
+}
+.pants-notfound__channel:hover { box-shadow: 0 0 10px rgba(76, 175, 80, 0.45); transform: translateY(-1px); }
+.pants-notfound__channel img { width: 28px; height: 28px; border-radius: 50%; object-fit: cover; }
+{% endblock %}
+
+{% block content %}
+<div class="pants-page pants-notfound">
+    <a class="pants-back-link" href="/pants">← Глобальный рейтинг трусов</a>
+
+    <div class="pants-notfound__body">
+        <img
+            class="pants-notfound__art"
+            src="{{ static_url('images/pants_collection_404.webp') }}"
+            alt="Персонаж с двумя парами трусов в лапах разводит их в стороны — такого пользователя здесь нет"
+            width="720"
+            height="720"
+        />
+        <h1 class="pants-notfound__title">Простите, но такого пользователя нет :с</h1>
+
+        <p class="pants-notfound__hint">Зато вы можете посмотреть всю статистику по трусам</p>
+        <a class="pants-notfound__big" href="/pants">Вся статистика по трусам</a>
+
+        {% if channels %}
+        <p class="pants-notfound__hint">или статистику по какому-нибудь каналу</p>
+        <div class="pants-notfound__channels">
+            {% for channel in channels %}
+            <a class="pants-notfound__channel" href="/pants/{{ channel.login }}">
+                {% if channel.avatar_url %}
+                <img src="{{ channel.avatar_url }}" alt="" loading="lazy" referrerpolicy="no-referrer">
+                {% endif %}
+                <span>{{ channel.login }}</span>
+            </a>
+            {% endfor %}
+        </div>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}

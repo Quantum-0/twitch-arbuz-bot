@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>PantsArt showcase</title>
+<!-- Витрина SVG-генератора трусов (static/js/pants_art.js) и его самопроверка:
+     все комбинации цвет × фасон × крой собираются в строку без undefined/NaN,
+     кладутся в DOM, внутренние id не конфликтуют, картинка не пустая.
+     Ручной просмотр: дев-сервер tests.front.dev_server → /__front/pants-art.html
+     (параметры: ?theme=dark, ?all=1 — все 840 видов подряд). -->
+<style>
+    body { font-family: sans-serif; margin: 16px; background: var(--bg, #f4f4f4); color: #333; }
+    html[data-theme="dark"] { --bg: #121212; color: #e0e0e0; }
+    .grid { display: grid; grid-template-columns: repeat(14, 76px); gap: 6px; }
+    .grid.all { grid-template-columns: repeat(20, 64px); }
+    figure { margin: 0; }
+    figcaption { font-size: 9px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    svg { width: 100%; display: block; }
+    h3 { margin: 14px 0 6px; }
+</style>
+</head>
+<body>
+<h3>PantsArt showcase</h3>
+<p id="summary"></p>
+<h3>Цвета (крой «трусы»)</h3>
+<div id="colors" class="grid"></div>
+<h3>Фасоны (кружевные → застиранные)</h3>
+<div id="adjs" class="grid"></div>
+<h3>Крой: трусы / трусики / шортики / стринги</h3>
+<div id="nouns" class="grid"></div>
+<h3>Все виды</h3>
+<div id="all" class="grid all"></div>
+<script src="/static/js/pants_art.js"></script>
+<script>
+(() => {
+    "use strict";
+    // Размеры реестра utils/pants.py: если там добавили виды — обновить и здесь.
+    const COLORS = 14, ADJS = 15;
+    const NOUNS = {1: "трусы", 2: "трусики", 3: "шортики", 4: "стринги"};
+
+    if (new URLSearchParams(location.search).get("theme") === "dark") {
+        document.documentElement.setAttribute("data-theme", "dark");
+    }
+
+    let uid = 0;
+    function tile(color, adj, noun) {
+        const html = window.PantsArt.svg(color, adj, noun, ++uid);
+        const fig = document.createElement("figure");
+        fig.innerHTML = html + `<figcaption>${color}-${adj}-${noun}</figcaption>`;
+        fig.dataset.label = `${color}-${adj}-${noun}`;
+        fig.dataset.svg = html;
+        return fig;
+    }
+
+    const colors = document.getElementById("colors");
+    const adjs = document.getElementById("adjs");
+    const nouns = document.getElementById("nouns");
+    const all = document.getElementById("all");
+    for (let c = 1; c <= COLORS; c++) colors.appendChild(tile(c, 1, 1));
+    for (let a = 1; a <= ADJS; a++) adjs.appendChild(tile(1, a, 1));
+    for (const n of Object.keys(NOUNS)) nouns.appendChild(tile(1, 1, Number(n)));
+    if (new URLSearchParams(location.search).get("all") === "1") {
+        for (let c = 1; c <= COLORS; c++) {
+            for (let a = 1; a <= ADJS; a++) {
+                for (const n of Object.keys(NOUNS)) all.appendChild(tile(c, a, Number(n)));
+            }
+        }
+    }
+
+    // ── Самопроверка (результат забирает tests/front/test_pants_pages.py) ──
+    const failures = [];
+    const ids = new Set();
+    let total = 0;
+    for (const fig of document.querySelectorAll("figure")) {
+        total++;
+        const label = fig.dataset.label;
+        const html = fig.dataset.svg;
+        if (!/^<svg[\s>]/.test(html) || !html.includes("<path") || /undefined|NaN/.test(html)) failures.push(label);
+        const box = fig.querySelector("path").getBBox();
+        if (box.width < 50 || box.height < 40) failures.push(label + " (пустая картинка)");
+        for (const node of fig.querySelectorAll("[id]")) {
+            if (ids.has(node.id)) failures.push(label + " (дубль id " + node.id + ")");
+            ids.add(node.id);
+        }
+    }
+    document.getElementById("summary").textContent =
+        `видов: ${total}, ошибок: ${failures.length}`;
+    window.__harnessDone = {total, failed: failures.length, failedNames: failures};
+})();
+</script>
+</body>
+</html>

@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 import pytest
 import sqlalchemy as sa
 
-from database.models import Chatter, PantsCurrent, PantsTransfer
+from database.models import Chatter, PantsCurrent, PantsTransfer, User
 from services.pants import PantsService
 from tests.unit.fixtures.fake_redis import SessionCtx
 from utils.pants import PANTS_ADJ, PANTS_COLORS, PANTS_NOUNS, PantsStyle, pants_count, random_style
@@ -42,6 +42,12 @@ class TestRegistry:
         assert len(PANTS_COLORS) == 14
         assert len(PANTS_ADJ) == 15
         assert len(PANTS_NOUNS) == 4
+
+    def test_registry_has_pink_and_lace(self):
+        """Розовый цвет и «кружевные» есть в реестре — вид «розовые кружевные трусы» собирается."""
+        assert any(nominative == "розовые" for nominative, _ in PANTS_COLORS.values())
+        assert any(nominative == "кружевные" for nominative, _ in PANTS_ADJ.values())
+        assert PantsStyle(color=4, adj=1, noun=1).title() == "розовые кружевные трусы"
 
     def test_random_style_codes_within_dicts(self):
         for _ in range(100):
@@ -247,3 +253,341 @@ class TestTransfersAndQueries:
 
         assert await service.me_self_wins(chatter_twitch_id=3) == 1
         assert await service.me_self_wins(chatter_twitch_id=1) == 0
+
+
+async def space_out_created_at(db_session) -> None:
+    """В тесте все строки живут в одной транзакции: server-default ``now()`` даёт им
+    одно и то же время. Расставляем ``created_at`` по порядку вставки (id), как если
+    бы каждая передача коммитилась отдельно, как в проде."""
+    await db_session.execute(
+        sa.text(
+            "UPDATE pants_transfers SET created_at = (now() at time zone 'utc') - interval '1 hour' + interval '1 minute' * id"
+        )
+    )
+    await db_session.flush()
+
+
+ALICE = (1, "alice", "Alice")
+BOB = (2, "bob", "Bob")
+CAROL = (3, "carol", "Carol")
+DAVE = (4, "dave", "Dave")
+
+
+class TestCurrentAndThieves:
+    """``my_current`` (ответ !моитрусы): текущая пара + последние, кто её таскал."""
+
+    @staticmethod
+    async def seed(service: PantsService, db_session) -> PantsStyle:
+        pair = PantsStyle(color=1, adj=1, noun=1)
+        other = PantsStyle(color=2, adj=2, noun=2)
+        # Пару Alice по очереди таскали Carol, Dave, Eve, а затем Bob — свежее всех
+        await service.record_win(10, ALICE, BOB, pair, 3)
+        await service.record_win(10, ALICE, CAROL, pair, 3)
+        await service.record_win(10, ALICE, (4, "dave", "Dave"), pair, 3)
+        await service.record_win(10, ALICE, (5, "eve", "Eve"), pair, 3)
+        await service.record_win(11, ALICE, BOB, pair, 3)
+        # Другую пару Alice стащил Frank — для «розыгрыша этой пары» он не вор
+        await service.record_win(10, ALICE, (6, "frank", "Frank"), other, 3)
+        # Alice выиграла собственную пару — тоже не вор
+        await service.record_win(10, ALICE, ALICE, pair, 3)
+        await space_out_created_at(db_session)
+        return pair
+
+    async def test_lists_last_thieves_of_the_pair(self, service, db_session, monkeypatch):
+        pair = await self.seed(service, db_session)
+        monkeypatch.setattr("services.pants.random_style", lambda exclude=None: pair)
+
+        info = await service.my_current(*ALICE)
+
+        assert info is not None
+        assert info.style == pair
+        # Новые первыми, без повторов (Bob таскал дважды), не более трёх: Carol не влезла
+        assert info.thieves == ["Bob", "Eve", "Dave"]
+
+    async def test_never_stolen_pair_has_no_thieves(self, service, db_session, monkeypatch):
+        pair = await self.seed(service, db_session)
+        monkeypatch.setattr("services.pants.random_style", lambda exclude=None: pair)
+
+        info = await service.my_current(6, "frank", "Frank")
+
+        assert info is not None
+        assert info.style == pair
+        assert info.thieves == []
+
+    async def test_creates_pair_on_first_call(self, service, db_session, monkeypatch):
+        """Пары ещё не было — генерируется (как при первом розыгрыше)."""
+        monkeypatch.setattr("services.pants.random_style", lambda exclude=None: PantsStyle(4, 1, 1))
+
+        info = await service.my_current(*ALICE)
+
+        assert info is not None
+        assert info.style == PantsStyle(4, 1, 1)
+        assert (await db_session.execute(sa.select(PantsCurrent))).scalar_one().chatter_id == ALICE[0]
+
+    async def test_stale_pair_is_reset_and_thieves_follow_new_pair(self, service, db_session, monkeypatch):
+        """Пара старше недели перегенерируется; воры ищутся уже по новому виду."""
+        pair = await self.seed(service, db_session)
+        monkeypatch.setattr("services.pants.random_style", lambda exclude=None: pair)
+        await service.my_current(*ALICE)
+        await db_session.execute(
+            sa.update(PantsCurrent)
+            .where(PantsCurrent.chatter_id == ALICE[0])
+            .values(updated_at=datetime.utcnow() - timedelta(days=8))
+        )
+        await db_session.flush()
+        fresh = PantsStyle(color=9, adj=13, noun=2)
+        monkeypatch.setattr("services.pants.random_style", lambda exclude=None: fresh)
+
+        info = await service.my_current(*ALICE)
+
+        assert info is not None
+        assert info.style == fresh
+        assert info.thieves == []
+
+    async def test_db_failure_returns_none(self):
+        def broken_factory():
+            raise RuntimeError("db down")
+
+        assert await PantsService(broken_factory).my_current(*ALICE) is None
+
+
+class TestCollection:
+    """Коллекция чаттера и личные топы каналов (страница /pants/collection/<чаттер>)."""
+
+    @staticmethod
+    async def seed(service: PantsService, db_session) -> None:
+        red = PantsStyle(color=1, adj=1, noun=1)
+        blue = PantsStyle(color=2, adj=2, noun=2)
+        green = PantsStyle(color=3, adj=3, noun=3)
+        # Alice стащила: канал 10 — 2 пары, канал 11 — 1, канал 12 — 1
+        await service.record_win(10, BOB, ALICE, red, 3)
+        await service.record_win(11, CAROL, ALICE, red, 3)
+        await service.record_win(10, BOB, ALICE, blue, 3)
+        await service.record_win(12, CAROL, ALICE, green, 3)
+        # Alice выиграла собственные на канале 11
+        await service.record_win(11, ALICE, ALICE, red, 3)
+        # У Alice таскали: канал 20 — 2 раза, канал 21 — 1 раз (это не её кражи)
+        await service.record_win(20, ALICE, BOB, green, 3)
+        await service.record_win(20, ALICE, CAROL, green, 3)
+        await service.record_win(21, ALICE, BOB, green, 3)
+        # Dave выиграл только собственные трусы
+        await service.record_win(30, DAVE, DAVE, green, 3)
+        await space_out_created_at(db_session)
+
+    async def test_total_and_kinds_include_self_win(self, service, db_session):
+        await self.seed(service, db_session)
+
+        total, kinds = await service.collection(ALICE[0])
+
+        assert total == 5
+        assert [(kind.style, kind.count) for kind in kinds] == [
+            (PantsStyle(1, 1, 1), 3),
+            (PantsStyle(2, 2, 2), 1),
+            (PantsStyle(3, 3, 3), 1),
+        ]
+
+    async def test_empty_collection(self, service, db_session):
+        assert await service.collection(99) == (0, [])
+
+    async def test_won_channels_tie_broken_by_last_transfer(self, service, db_session):
+        await self.seed(service, db_session)
+
+        ranks = await service.collection_channels(ALICE[0])
+
+        # Каналы 11 и 12 по одной паре: выше тот, где последняя передача свежее (12)
+        assert [(rank.channel_id, rank.count) for rank in ranks] == [(10, 2), (12, 1), (11, 1)]
+        assert all(isinstance(rank.last_at, datetime) for rank in ranks)
+
+        # Делаем последнюю передачу на канале 11 свежее — он поднимается
+        await db_session.execute(
+            sa.update(PantsTransfer)
+            .where(PantsTransfer.channel_id == 11)
+            .values(created_at=datetime.utcnow() + timedelta(days=1))
+        )
+        await db_session.flush()
+
+        ranks = await service.collection_channels(ALICE[0])
+        assert [(rank.channel_id, rank.count) for rank in ranks] == [(10, 2), (11, 1), (12, 1)]
+
+    async def test_only_self_wins_have_no_channels(self, service, db_session):
+        """Самовыигрыш — пара в коллекции, но не кража: в топах каналов её нет."""
+        await self.seed(service, db_session)
+
+        assert await service.collection_channels(DAVE[0]) == []
+        assert (await service.collection(DAVE[0]))[0] == 1
+
+    async def test_channels_limit(self, service, db_session):
+        await self.seed(service, db_session)
+
+        ranks = await service.collection_channels(ALICE[0], limit=1)
+
+        assert [(rank.channel_id, rank.count) for rank in ranks] == [(10, 2)]
+
+
+class TestTopCollectors:
+    """«Лучшие коллекционеры»: число уникальных видов, при равенстве — случайный порядок."""
+
+    @staticmethod
+    async def seed(service: PantsService) -> list[PantsStyle]:
+        kinds = [PantsStyle(color=c, adj=1, noun=1) for c in (1, 2, 3, 4, 5)]
+        # Alice — 3 вида (5 выигрышей), Bob — 2, Carol — 2 (5 выигрышей), Dave — 1
+        for style in (kinds[0], kinds[0], kinds[1], kinds[2], kinds[2]):
+            await service.record_win(10, BOB, ALICE, style, 3)
+        for style in (kinds[3], kinds[4]):
+            await service.record_win(10, ALICE, BOB, style, 3)
+        for style in (kinds[0], kinds[0], kinds[1], kinds[1], kinds[1]):
+            await service.record_win(10, ALICE, CAROL, style, 3)
+        await service.record_win(10, ALICE, DAVE, kinds[0], 3)
+        return kinds
+
+    async def test_sorted_by_unique_kinds_not_wins(self, service, db_session):
+        """Carol выигрывала столько же, сколько Alice, но видов у неё меньше."""
+        await self.seed(service)
+
+        entries = await service.top_collectors(limit=4)
+
+        assert [(e.login, e.unique_kinds) for e in entries[:1]] == [("alice", 3)]
+        assert [(e.login, e.unique_kinds) for e in entries[3:]] == [("dave", 1)]
+        tied = entries[1:3]
+        assert {e.login for e in tied} == {"bob", "carol"}
+        assert [e.unique_kinds for e in tied] == [2, 2]
+
+    async def test_ties_are_randomized(self, service, db_session):
+        await self.seed(service)
+
+        second = {(await service.top_collectors(limit=3))[1].login for _ in range(30)}
+
+        # Bob и Carol при равенстве встречаются на втором месте в обоих порядках
+        assert second == {"bob", "carol"}
+
+    async def test_self_win_counts_as_kind(self, service, db_session):
+        kinds = await self.seed(service)
+        await service.record_win(10, DAVE, DAVE, kinds[1], 3)
+
+        entries = {e.login: e.unique_kinds for e in await service.top_collectors()}
+
+        assert entries["dave"] == 2
+
+    async def test_limit_and_empty(self, service, db_session):
+        assert await service.top_collectors() == []
+
+        await self.seed(service)
+
+        assert len(await service.top_collectors(limit=2)) == 2
+
+
+class TestCollectionTargets:
+    """«У кого чаще всего таскал» — топ жертв чаттера (правая таблица страницы коллекции)."""
+
+    @staticmethod
+    async def seed(service: PantsService, db_session) -> None:
+        red = PantsStyle(color=1, adj=1, noun=1)
+        blue = PantsStyle(color=2, adj=2, noun=2)
+        # Alice таскала: у Bob — 2 раза, у Carol — 2 раза, у Dave — 1 раз
+        await service.record_win(10, BOB, ALICE, red, 3)
+        await service.record_win(11, BOB, ALICE, red, 3)
+        await service.record_win(10, CAROL, ALICE, blue, 3)
+        await service.record_win(12, CAROL, ALICE, blue, 3)
+        await service.record_win(11, DAVE, ALICE, blue, 3)
+        # Свои трусы — не жертва
+        await service.record_win(10, ALICE, ALICE, red, 3)
+        await space_out_created_at(db_session)
+
+    async def test_sorted_by_count_then_last_transfer(self, service, db_session):
+        await self.seed(service, db_session)
+
+        ranks = await service.collection_targets(ALICE[0])
+
+        # Bob и Carol по 2 кражи: выше тот, у кого последняя кража свежее (Carol)
+        assert [(rank.login, rank.count) for rank in ranks] == [("carol", 2), ("bob", 2), ("dave", 1)]
+        assert ranks[0].twitch_id == CAROL[0]
+        assert ranks[0].display_name == "Carol"
+        assert all(isinstance(rank.last_at, datetime) for rank in ranks)
+        assert ranks[0].last_at > ranks[1].last_at
+
+        # Последняя кража у Bob становится свежее — он поднимается
+        await db_session.execute(
+            sa.update(PantsTransfer)
+            .where(PantsTransfer.target_chatter_id == BOB[0])
+            .values(created_at=datetime.utcnow() + timedelta(days=1))
+        )
+        await db_session.flush()
+
+        ranks = await service.collection_targets(ALICE[0])
+        assert [(rank.login, rank.count) for rank in ranks] == [("bob", 2), ("carol", 2), ("dave", 1)]
+
+    async def test_limit_and_empty(self, service, db_session):
+        await self.seed(service, db_session)
+
+        # Dave ничего не таскал — пусто
+        assert await service.collection_targets(DAVE[0]) == []
+        assert [(rank.login, rank.count) for rank in await service.collection_targets(ALICE[0], limit=1)] == [
+            ("carol", 2)
+        ]
+
+
+async def add_site_user(db_session, twitch_id: int, login: str) -> None:
+    """Пользователь сайта (канал в журнале): как фикстура test_user, с заданным twitch-id."""
+    db_session.add(
+        User(
+            twitch_id=str(twitch_id),
+            login_name=login,
+            profile_image_url=f"https://example.com/{login}.png",
+            access_token="test-access-token",
+            refresh_token="test-refresh-token",
+            followers_count=0,
+        )
+    )
+    await db_session.flush()
+
+
+class TestRandomChannels:
+    """Случайные каналы, где разыгрывались трусы (кнопки на странице 404 коллекции)."""
+
+    @staticmethod
+    async def seed(service: PantsService, db_session) -> None:
+        green = PantsStyle(color=3, adj=3, noun=3)
+        for channel in (10, 11, 12):
+            await service.record_win(channel, BOB, ALICE, green, 3)
+        # Канал 12 — аккаунт удалён (пользователя сайта нет); 13 — пользователь есть, трусов не было
+        await add_site_user(db_session, 10, "chan_ten")
+        await add_site_user(db_session, 11, "chan_eleven")
+        await add_site_user(db_session, 13, "chan_thirteen")
+
+    async def test_only_channels_with_transfers_and_site_user(self, service, db_session):
+        await self.seed(service, db_session)
+
+        channels = await service.random_channels(limit=10)
+
+        assert sorted(channel.login for channel in channels) == ["chan_eleven", "chan_ten"]
+        assert all(channel.avatar_url == f"https://example.com/{channel.login}.png" for channel in channels)
+
+    async def test_order_is_random(self, service, db_session):
+        await self.seed(service, db_session)
+
+        seen = {(await service.random_channels(limit=1))[0].login for _ in range(25)}
+
+        assert seen == {"chan_ten", "chan_eleven"}
+
+    async def test_fewer_buttons_when_valid_channels_ran_out(self, service, db_session):
+        """Валидных каналов меньше лимита — кнопок столько, сколько есть (не падаем)."""
+        await self.seed(service, db_session)
+
+        channels = await service.random_channels()  # лимит по умолчанию — 3
+
+        assert sorted(channel.login for channel in channels) == ["chan_eleven", "chan_ten"]
+
+    async def test_full_limit_despite_channels_without_site_user(self, service, db_session):
+        """Запрос берёт каналы с запасом: кнопок ровно по лимиту, даже если среди
+        случайных попались каналы без пользователя сайта."""
+        await self.seed(service, db_session)
+        await service.record_win(14, BOB, ALICE, PantsStyle(color=3, adj=3, noun=3), 3)
+        await add_site_user(db_session, 14, "chan_fourteen")
+
+        for _ in range(5):
+            channels = await service.random_channels()
+            assert len(channels) == 3
+            assert {channel.login for channel in channels} <= {"chan_ten", "chan_eleven", "chan_fourteen"}
+
+    async def test_empty_journal(self, service, db_session):
+        assert await service.random_channels() == []

@@ -1,6 +1,8 @@
-/* Рейтинги трусов: страницы /pants (глобальная) и /pants/<канал>.
+/* Рейтинги трусов: страницы /pants (глобальная), /pants/<канал> и /pants/collection/<чаттер>.
    Одна страница = один набор DOM-контейнеров; определяем режим по data-атрибуту.
-   Топы переключаются периодом (30 дней / 90 дней / всё время) — данные кэшируются. */
+   Топы переключаются периодом (30 дней / 90 дней / всё время) — данные кэшируются.
+   Имя чаттера всегда ведёт на его коллекцию (/pants/collection/<login>), а не на twitch:
+   на коллекции есть кнопка перехода на twitch. */
 (() => {
     "use strict";
 
@@ -27,18 +29,53 @@
         return await resp.json();
     }
 
+    function chatterLink(login, name) {
+        return `<a href="/pants/collection/${esc(login)}">${esc(name)}</a>`;
+    }
+
     function topTable(entries) {
         if (!entries || !entries.length) return `<div class="pants-empty">Пока пусто</div>`;
         const rows = entries
             .map(
                 (e, i) => `<tr>
                     <td>${i + 1}.</td>
-                    <td><a href="https://twitch.tv/${esc(e.login)}" target="_blank" rel="noopener">${esc(e.display_name)}</a></td>
+                    <td>${chatterLink(e.login, e.display_name)}</td>
                     <td class="pants-count">${esc(e.count)}</td>
                 </tr>`
             )
             .join("");
         return `<table class="pants-table"><thead><tr><th></th><th>Чаттер</th><th>Трусов</th></tr></thead><tbody>${rows}</tbody></table>`;
+    }
+
+    function channelCell(c, href, text) {
+        return `<span class="pants-channel-cell">${
+            c.avatar_url
+                ? `<img class="pants-channel-avatar" src="${esc(c.avatar_url)}" alt="" loading="lazy">`
+                : ""
+        }<a href="${href}">${esc(text)}</a></span>`;
+    }
+
+    // Таблицы страницы коллекции: на каких каналах / у кого чаще всего стащено.
+    // firstCell собирает первую колонку (канал с аватаркой или чаттер), счёт — с луной.
+    function rankedTable(rows, firstTitle, firstCell) {
+        if (!rows || !rows.length) return `<div class="pants-empty">Пока пусто</div>`;
+        const body = rows
+            .map(
+                (row, i) => `<tr>
+                    <td>${i + 1}.</td>
+                    <td>${firstCell(row)}</td>
+                    <td class="pants-count">🌙 ${esc(row.count)}</td>
+                </tr>`
+            )
+            .join("");
+        return `<table class="pants-table"><thead><tr><th></th><th>${firstTitle}</th><th>Стырено</th></tr></thead><tbody>${body}</tbody></table>`;
+    }
+
+    // Плитка вида в коллекции: SVG собирается в браузере из int-кодов (pants_art.js).
+    function collectionTile(kind, index) {
+        const svg = window.PantsArt ? window.PantsArt.svg(kind.color, kind.adj, kind.noun, index) : "";
+        const label = `${kind.title} — ${kind.count} шт.`;
+        return `<figure class="pants-tile" role="img" aria-label="${esc(label)}" title="${esc(label)}">${svg}</figure>`;
     }
 
     function transfersTable(items) {
@@ -47,8 +84,8 @@
             .map(
                 (t) => `<tr>
                     <td>${esc(formatDate(t.created_at))}</td>
-                    <td><a href="https://twitch.tv/${esc(t.target_login)}" target="_blank" rel="noopener">${esc(t.target_display_name)}</a></td>
-                    <td><a href="https://twitch.tv/${esc(t.winner_login)}" target="_blank" rel="noopener">${esc(t.winner_display_name)}</a></td>
+                    <td>${chatterLink(t.target_login, t.target_display_name)}</td>
+                    <td>${chatterLink(t.winner_login, t.winner_display_name)}</td>
                     <td class="pants-style">${esc(t.style)}</td>
                 </tr>`
             )
@@ -61,11 +98,7 @@
         const body = rows
             .map(
                 (c) => `<tr>
-                    <td><span class="pants-channel-cell">${
-                        c.avatar_url
-                            ? `<img class="pants-channel-avatar" src="${esc(c.avatar_url)}" alt="" loading="lazy">`
-                            : ""
-                    }<a href="/pants/${esc(c.login)}">${esc(c.login)}</a></span></td>
+                    <td>${channelCell(c, `/pants/${esc(c.login)}`, c.login)}</td>
                     <td class="pants-count">${esc(c.total != null ? c.total : c.count)}</td>
                     ${withMonth ? `<td class="pants-count">${esc(c.month)}</td>` : ""}
                 </tr>`
@@ -149,8 +182,8 @@
                     .map(
                         (t) => `<tr>
                             <td>${esc(formatDate(t.created_at))}</td>
-                            <td><a href="https://twitch.tv/${esc(t.target_login)}" target="_blank" rel="noopener">${esc(t.target_display_name)}</a></td>
-                            <td><a href="https://twitch.tv/${esc(t.winner_login)}" target="_blank" rel="noopener">${esc(t.winner_display_name)}</a></td>
+                            <td>${chatterLink(t.target_login, t.target_display_name)}</td>
+                            <td>${chatterLink(t.winner_login, t.winner_display_name)}</td>
                             <td class="pants-style">${esc(t.style)}</td>
                         </tr>`
                     )
@@ -189,6 +222,30 @@
 
         initPeriodSwitch("/global", 20);
 
+        api("/global/collectors?limit=10")
+            .then((data) => {
+                el("pantsCollectorsLoading").hidden = true;
+                if (!data.items.length) {
+                    el("pantsCollectorsEmpty").hidden = false;
+                    return;
+                }
+                el("pantsCollectorsTable").hidden = false;
+                el("pantsCollectorsBody").innerHTML = data.items
+                    .map(
+                        (e, i) => `<tr>
+                            <td>${i + 1}.</td>
+                            <td><a href="/pants/collection/${esc(e.login)}">${esc(e.display_name)}</a></td>
+                            <td class="pants-count">${esc(e.unique_kinds)}</td>
+                        </tr>`
+                    )
+                    .join("");
+            })
+            .catch(() => {
+                el("pantsCollectorsLoading").hidden = true;
+                el("pantsCollectorsEmpty").hidden = false;
+                el("pantsCollectorsEmpty").textContent = "Не удалось загрузить.";
+            });
+
         api("/channels?limit=30")
             .then((data) => {
                 el("pantsChannelsLoading").hidden = true;
@@ -200,11 +257,7 @@
                 el("pantsChannelsBody").innerHTML = data.items
                     .map(
                         (c) => `<tr>
-                            <td><span class="pants-channel-cell">${
-                                c.avatar_url
-                                    ? `<img class="pants-channel-avatar" src="${esc(c.avatar_url)}" alt="" loading="lazy">`
-                                    : ""
-                            }<a href="/pants/${esc(c.login)}">${esc(c.login)}</a></span></td>
+                            <td>${channelCell(c, `/pants/${esc(c.login)}`, c.login)}</td>
                             <td class="pants-count">${esc(c.total)}</td>
                             <td class="pants-count">${esc(c.month)}</td>
                         </tr>`
@@ -229,6 +282,31 @@
         }
     }
 
+    function loadCollectionPage(login) {
+        api(`/collection/${encodeURIComponent(login)}`)
+            .then((data) => {
+                el("pantsCollectionTotal").textContent = data.total;
+                el("pantsCollectionKinds").textContent = data.unique_kinds;
+                el("pantsCollectionStolen").innerHTML = rankedTable(data.channels_stolen, "Канал", (c) =>
+                    channelCell(c, `/pants/${esc(c.login)}`, c.login)
+                );
+                el("pantsCollectionTargets").innerHTML = rankedTable(data.targets, "Чаттер", (t) =>
+                    chatterLink(t.login, t.display_name)
+                );
+                const kinds = data.kinds || [];
+                el("pantsCollectionGrid").innerHTML = kinds.map(collectionTile).join("");
+                el("pantsCollectionEmpty").hidden = kinds.length > 0;
+            })
+            .catch(() => {
+                el("pantsCollectionTotal").textContent = "?";
+                el("pantsCollectionKinds").textContent = "?";
+                el("pantsCollectionStolen").innerHTML = `<div class="pants-empty">Не удалось загрузить</div>`;
+                el("pantsCollectionTargets").innerHTML = `<div class="pants-empty">Не удалось загрузить</div>`;
+                el("pantsCollectionEmpty").hidden = false;
+                el("pantsCollectionEmpty").textContent = "Не удалось загрузить.";
+            });
+    }
+
     function init() {
         const page = document.querySelector(".pants-page");
         if (!page) return;
@@ -236,6 +314,8 @@
             loadGlobalPage();
         } else if (page.dataset.channel) {
             loadChannelPage(page.dataset.channel);
+        } else if (page.dataset.collection) {
+            loadCollectionPage(page.dataset.collection);
         }
     }
 

@@ -7,6 +7,18 @@ from utils.pants import pants_count
 
 logger = logging.getLogger(__name__)
 
+# Личные команды статистики (!моитрусы, !коллекциятрусов): антифлуд только на юзера.
+# Канального КД нет — ответ адресный и про самого спрашивающего, соседям не мешает.
+PANTS_PERSONAL_USER_COOLDOWN_SEC = 5 * 60
+
+
+def _join_tags(names: list[str]) -> str:
+    """«@A, @B и @C» — перечень имён тегами."""
+    tags = [f"@{name}" for name in names]
+    if len(tags) == 1:
+        return tags[0]
+    return ", ".join(tags[:-1]) + " и " + tags[-1]
+
 
 def _join_top(entries: list[TopEntry]) -> str:
     """«@A — 7, @B — 4 и @C — 3» — строки топа: тег чаттера и число трусов."""
@@ -19,14 +31,51 @@ def _join_top(entries: list[TopEntry]) -> str:
 
 
 class MyPantsCommand(SimpleCDCommand):
-    """``!моитрусы`` — сколько трусов собрал на канале + последняя кража."""
+    """``!моитрусы`` — какие трусы на тебе сейчас и кто их в последний раз таскал."""
 
     command_name = "my_pants"
     command_aliases = ["моитрусы", "mypants"]
-    command_description = "Сколько трусов ты собрал на канале"
+    command_description = "Какие трусы на тебе сейчас и кто их последние воры"
 
-    cooldown_timer_per_chat = 5
-    cooldown_timer_per_user = 30
+    cooldown_timer_per_chat = None
+    cooldown_timer_per_user = PANTS_PERSONAL_USER_COOLDOWN_SEC
+
+    def is_enabled(self, streamer_settings: TwitchUserSettings) -> bool:
+        return streamer_settings.enable_pants
+
+    async def _handle(self, streamer: User, user: str, message: str) -> str | None:
+        chatter = await self.chat_bot.get_active_chatter(streamer.login_name, user)
+        # Без twitch-id пару не найти (ключ pants_current)
+        if chatter is None or not chatter.twitch_id:
+            return "Не вижу тебя в чате :<"
+
+        from container_runtime import get_container
+
+        info = await get_container().pants().my_current(chatter.twitch_id, chatter.login, chatter.name)
+        if info is None:
+            return f"@{user}, что-то сломалось в стиралке, и твои трусы не нашлись :с Попробуй ещё раз чуть позже!"
+        worn = f"@{user}, на тебе сейчас {info.style.title()}"
+        if not info.thieves:
+            return f"{worn}, эта пара ещё никем не украдена :с"
+        return f"{worn}, последний раз их у тебя стащили: {_join_tags(info.thieves)}"
+
+    async def _cooldown_reply(self, user: str, delay: int) -> str | None:
+        return None
+
+
+class PantsCollectionCommand(SimpleCDCommand):
+    """``!коллекциятрусов`` — коллекция на канале: сколько набрано + последнее пополнение.
+
+    Формулировки без рода и без глаголов в прошедшем времени к спрашивающему:
+    пол чаттера неизвестен («ты собрал/украл» — нельзя).
+    """
+
+    command_name = "pants_collection"
+    command_aliases = ["коллекциятрусов", "pantscollection"]
+    command_description = "Твоя коллекция трусов на этом канале"
+
+    cooldown_timer_per_chat = None
+    cooldown_timer_per_user = PANTS_PERSONAL_USER_COOLDOWN_SEC
 
     def is_enabled(self, streamer_settings: TwitchUserSettings) -> bool:
         return streamer_settings.enable_pants
@@ -41,14 +90,16 @@ class MyPantsCommand(SimpleCDCommand):
         summary = await get_container().pants().my_summary(int(streamer.twitch_id), chatter.twitch_id)
         if summary is None:
             return f"@{user}, что-то сломалось в стиралке, и твои трусы не посчитались :с Попробуй ещё раз чуть позже!"
+        collected = f"@{user}, в твоей коллекции с этого канала {pants_count(summary.total)}"
         if summary.total == 0:
-            return f"@{user}, у тебя пока нет трусов на этом канале :с"
-        collected = f"@{user}, ты собрал на этом канале {pants_count(summary.total)}"
+            return f"@{user}, в твоей коллекции с этого канала пока пусто :с"
         if summary.last_style is None:
             return collected
         if summary.last_is_self:
-            return f"{collected}, последние {summary.last_style.title()} ты оставил у себя"
-        return f"{collected}, последние {summary.last_style.title()} ты украл у @{summary.last_target_display_name}"
+            return f"{collected}, последнее пополнение — твои собственные {summary.last_style.title()}"
+        return (
+            f"{collected}, последнее пополнение — {summary.last_style.title()} от @{summary.last_target_display_name}"
+        )
 
     async def _cooldown_reply(self, user: str, delay: int) -> str | None:
         return None

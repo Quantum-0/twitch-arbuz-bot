@@ -131,6 +131,7 @@ class ChatBot:
         self._command_manager.register(PantsDenyCommand)  # noqa: F405
         self._command_manager.register(PantsChangeCommand)  # noqa: F405
         self._command_manager.register(MyPantsCommand)  # noqa: F405
+        self._command_manager.register(PantsCollectionCommand)  # noqa: F405
         self._command_manager.register(PantsChannelTopCommand)  # noqa: F405
         self._command_manager.register(PantsRatingCommand)  # noqa: F405
         self._command_manager.register(WhoAmICommand)  # noqa: F405
