@@ -1,7 +1,8 @@
 # ruff: noqa: S101, S105, S106, S107, ARG001, ARG002, ARG005, PT011, SLF001
 
-"""Юнит-тесты services/steam.py: OpenID-флоу и GetPlayerSummaries."""
+"""Юнит-тесты services/steam.py: OpenID-флоу, GetPlayerSummaries, запущенная игра, жанры магазина."""
 
+import json
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -14,6 +15,7 @@ from schemas.steam import SteamPlayerSummary
 from services.steam import (
     STEAM_OPENID_ENDPOINT,
     STEAM_SUMMARIES_CHUNK_SIZE,
+    SteamNowPlaying,
     SteamService,
 )
 
@@ -247,3 +249,85 @@ class TestGetPlayerSummaries:
     async def test_empty_input(self, http_fake):
         assert await SteamService().get_player_summaries([]) == []
         assert http_fake.requests == []
+
+
+def playing_body(**fields: Any) -> FakeResp:
+    player = {"steamid": STEAM_ID, "personaname": "name", **fields}
+    body = {"response": {"players": [player]}}
+    return FakeResp(text=json.dumps(body), json_body=body)
+
+
+def appdetails_body(app_id: str, data: dict[str, Any] | None) -> FakeResp:
+    body = {app_id: {"success": data is not None, **({"data": data} if data is not None else {})}}
+    return FakeResp(text=json.dumps(body), json_body=body)
+
+
+class TestGetPlayingInfo:
+    async def test_store_game_running(self, http_fake):
+        http_fake.responses = [("GetPlayerSummaries", playing_body(gameid="440", gameextrainfo="Team Fortress 2"))]
+
+        assert await SteamService().get_playing_info(STEAM_ID) == SteamNowPlaying("Team Fortress 2", "440")
+
+    async def test_non_store_shortcut(self, http_fake):
+        # Сторонний ярлык: gameid — 64-битное число вне диапазона appid магазина.
+        http_fake.responses = [
+            ("GetPlayerSummaries", playing_body(gameid="12649205426992473664", gameextrainfo="OBS Studio"))
+        ]
+
+        assert await SteamService().get_playing_info(STEAM_ID) == SteamNowPlaying("OBS Studio", None)
+
+    async def test_not_in_game(self, http_fake):
+        http_fake.responses = [("GetPlayerSummaries", summaries_body(STEAM_ID))]  # без game-полей
+
+        assert await SteamService().get_playing_info(STEAM_ID) is None
+
+    async def test_unknown_profile(self, http_fake):
+        http_fake.responses = [("GetPlayerSummaries", FakeResp(text="{}", json_body={"response": {"players": []}}))]
+
+        assert await SteamService().get_playing_info(STEAM_ID) is None
+
+    async def test_network_error(self, http_fake):
+        http_fake.responses = [("GetPlayerSummaries", httpx.ConnectError("down"))]
+
+        assert await SteamService().get_playing_info(STEAM_ID) is None
+
+
+class TestGetAppGenres:
+    async def test_genres(self, http_fake):
+        http_fake.responses = [
+            (
+                "appdetails",
+                appdetails_body(
+                    "440",
+                    {"genres": [{"id": "1", "description": "Action"}, {"id": "2", "description": "Free To Play"}]},
+                ),
+            )
+        ]
+
+        assert await SteamService().get_app_genres("440") == ["Action", "Free To Play"]
+        request = http_fake.requests[0]
+        assert request["params"]["appids"] == "440"
+        assert request["params"]["filters"] == "genres"
+
+    async def test_unknown_app(self, http_fake):
+        http_fake.responses = [("appdetails", appdetails_body("1", None))]
+
+        assert await SteamService().get_app_genres("1") is None
+
+    async def test_no_genres_field(self, http_fake):
+        http_fake.responses = [("appdetails", appdetails_body("440", {"type": "game"}))]
+
+        assert await SteamService().get_app_genres("440") == []
+
+    async def test_http_error_propagates(self, http_fake):
+        # 429/сеть не проглатываются: вызывающий код не должен кэшировать «не утилита».
+        http_fake.responses = [("appdetails", FakeResp(status_exc=httpx.ReadTimeout("slow")))]
+
+        with pytest.raises(httpx.HTTPError):
+            await SteamService().get_app_genres("440")
+
+    async def test_non_json_propagates(self, http_fake):
+        http_fake.responses = [("appdetails", FakeResp(text="not json"))]
+
+        with pytest.raises(ValueError):
+            await SteamService().get_app_genres("440")

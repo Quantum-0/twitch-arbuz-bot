@@ -11,8 +11,8 @@ from playwright.async_api import Page
 
 from tests.front.helpers import APICall, mock_api
 
-# Числа из разметки chatbot-страницы: 24 командных тумблера + мастер + общие чаты.
-CHATBOT_SWITCHES = 26
+# Числа из разметки chatbot-страницы: 25 командных тумблеров + мастер + общие чаты.
+CHATBOT_SWITCHES = 27
 # star 4 + fireworks 3 + xp-error 3 + pair 6 + chibi 1 + slovotron 3 + ai-sticker 2.
 OVERLAY_SLIDERS = 22
 # chat_control ×2, sound, use_twitch_emoji, arbuz, show_names.

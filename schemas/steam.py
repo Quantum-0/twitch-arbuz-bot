@@ -31,6 +31,10 @@ class SteamPlayerSummary(BaseModel):
     loccountrycode: str | None = None
     locstatecode: str | None = None
     loccityid: int | None = None
+    # Запущенная игра. Steam отдаёт поля только когда игра запущена и сведения об игре
+    # в приватности профиля общедоступны.
+    gameid: str | None = None
+    gameextrainfo: str | None = None
 
 
 class SteamPlayersResponse(BaseModel):

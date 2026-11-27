@@ -28,7 +28,7 @@ from services.sse_manager import SSEManager
 from services.statistics import StatisticsService
 from twitch.chat.command_manager import CommandsManager
 from twitch.chat.commands import *  # noqa: F403
-from twitch.chat.handlers import GiveMemesHandler, PantsRaffleHandler, ThanksHandler
+from twitch.chat.handlers import GameQuestionHandler, GiveMemesHandler, PantsRaffleHandler, ThanksHandler
 from twitch.chat.handlers.handlers import (
     HelloHandler,
     IAmBotHandler,
@@ -103,6 +103,8 @@ class ChatBot:
         self._handler_manager.register(PyramidHandler)
         self._handler_manager.register(PantsRaffleHandler)
         self._handler_manager.register(UnlurkHandler)
+        # До HelloHandler: иначе «привет, а что за игра?» в адрес бота съедается приветствием.
+        self._handler_manager.register(GameQuestionHandler)
         self._handler_manager.register(HelloHandler)
         self._handler_manager.register(IAmBotHandler)
         self._handler_manager.register(ThanksHandler)
@@ -141,6 +143,7 @@ class ChatBot:
         self._command_manager.register(SteamCommand)  # noqa: F405
         self._command_manager.register(BanCommand)  # noqa: F405
         self._command_manager.register(UnbanCommand)  # noqa: F405
+        self._command_manager.register(CategoryCommand)  # noqa: F405
 
         # chat.register_event(ChatEvent.MESSAGE, on_message)
         logger.debug("On_message handler registered")

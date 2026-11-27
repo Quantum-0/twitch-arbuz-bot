@@ -20,6 +20,7 @@ from twitchAPI.object.api import (
     CustomReward,
     EventSubSubscription,
     Moderator,
+    SearchCategoryResult,
     SendMessageResponse,
     Stream,
     TwitchUser,
@@ -129,7 +130,7 @@ _SHOUTOUT_REFRESH_TIMEOUT = (
 _SHOUTOUT_SAME_TARGET_MARKER = "the same broadcaster"
 
 
-def _shoutout_error_message(resp: httpx.Response) -> str:
+def _twitch_error_message(resp: httpx.Response) -> str:
     """Текст ошибки Twitch из тела ответа (защищён от не-JSON и не-dict JSON)."""
     try:
         data = resp.json()
@@ -151,6 +152,28 @@ class ShoutoutStatus(enum.Enum):
 class ShoutoutResult:
     status: ShoutoutStatus
     retry_at: float | None = None  # RATE_LIMITED: unix-ts сброса кулдауна из Ratelimit-Reset
+    message: str = ""  # текст ошибки Twitch (для ERROR и логов)
+    http_status: int | None = None
+
+
+# ── Категория канала: PATCH /helix/channels напрямую, в обход twitchAPI ─────────
+# twitchAPI.modify_channel_information требует объявленный скоуп channel:manage:broadcast
+# (а токенам наших стримеров хватает уже выданного user:edit:broadcast) и на 429 молча
+# засыпает до Ratelimit-Reset — статус ответа нужен вызывающему коду.
+_CHANNELS_URL = "https://api.twitch.tv/helix/channels"
+
+
+class SetChannelGameStatus(enum.Enum):
+    SUCCESS = "success"
+    INVALID_GAME = "invalid_game"  # 400: Twitch не знает game_id или не даёт его поставить
+    REAUTH_REQUIRED = "reauth_required"  # 401: токен стримера недействителен
+    RATE_LIMITED = "rate_limited"  # 429
+    ERROR = "error"
+
+
+@dataclass
+class SetChannelGameResult:
+    status: SetChannelGameStatus
     message: str = ""  # текст ошибки Twitch (для ERROR и логов)
     http_status: int | None = None
 
@@ -352,7 +375,7 @@ class Twitch:
     def _parse_shoutout_response(resp: httpx.Response) -> ShoutoutResult:
         if resp.status_code == 204:
             return ShoutoutResult(status=ShoutoutStatus.SUCCESS, http_status=204)
-        message = _shoutout_error_message(resp)
+        message = _twitch_error_message(resp)
         if resp.status_code == 429:
             # По докам Twitch 429 покрывает оба лимита: глобальный (2 мин, известен
             # Ratelimit-Reset) и на ту же цель (60 мин, тело "... the same broadcaster ...").
@@ -525,6 +548,65 @@ class Twitch:
                 }
             )
         return {user: streams.get(user if isinstance(user, str) else user.login_name) for user in users}
+
+    async def search_categories(self, query: str, first: int = 20) -> list[SearchCategoryResult]:
+        """Поиск категорий по названию (GET /helix/search/categories) — только первая страница.
+
+        twitchAPI читает выдачу генератором и сам идёт по курсору, поэтому
+        останавливаем на ``first``.
+        """
+        categories: list[SearchCategoryResult] = []
+        async for category in self._twitch.search_categories(query, first=first):
+            categories.append(category)
+            if len(categories) >= first:
+                break
+        return categories
+
+    async def get_top_stream_viewers(self, game_id: str) -> int:
+        """Зрители самого популярного живого стрима категории (0 — живых стримов нет).
+
+        ``first=20``, а не 1: с единицей Twitch для популярных игр периодически отвечает
+        пустым списком (проверено на Apex Legends — 8 пустых из 10).
+        """
+        async for stream in self._twitch.get_streams(game_id=[game_id], first=20):
+            return stream.viewer_count
+        return 0
+
+    async def set_channel_game(self, user: User, game_id: str) -> SetChannelGameResult:
+        """Сменить категорию канала от имени стримера (PATCH /helix/channels).
+
+        ``broadcaster_id`` обязан совпадать с токеном — смена всегда идёт user-токеном
+        стримера, даже когда команду вызвал модератор. Идёт напрямую через httpx (см. выше).
+
+        :raises TwitchTokenRefreshError: нет действующего токена стримера.
+        """
+        if not user.access_token or not user.refresh_token:
+            raise TwitchTokenExpiredError("no_token", "У пользователя нет токенов Twitch")
+        token = await get_container().twitch_token_service().get_valid_access_token(user)
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.patch(
+                _CHANNELS_URL,
+                params={"broadcaster_id": user.twitch_id},
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Client-Id": settings.twitch.client_id,
+                    "Content-Type": "application/json",
+                },
+                json={"game_id": game_id},
+            )
+        if resp.status_code == 204:
+            return SetChannelGameResult(SetChannelGameStatus.SUCCESS, http_status=204)
+        statuses = {
+            400: SetChannelGameStatus.INVALID_GAME,
+            401: SetChannelGameStatus.REAUTH_REQUIRED,
+            429: SetChannelGameStatus.RATE_LIMITED,
+        }
+        message = _twitch_error_message(resp)
+        logger.warning(
+            "Twitch PATCH /channels returned %s for channel %s: %s", resp.status_code, user.login_name, message
+        )
+        status = statuses.get(resp.status_code, SetChannelGameStatus.ERROR)
+        return SetChannelGameResult(status, message=message, http_status=resp.status_code)
 
     @staticmethod
     @_reauth_on_auth_error

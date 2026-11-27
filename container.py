@@ -26,6 +26,7 @@ from services.statistics import StatisticsService
 from services.steam import SteamService
 from services.stickers import StickersService
 from services.stickers_processor import StickerProcessor
+from services.stream_category import StreamCategoryService
 from services.stream_notifications import StreamNotificationsService
 from services.telegram_oidc import TelegramLoginService
 from services.tts import TTSService
@@ -174,6 +175,13 @@ class Container(containers.DeclarativeContainer):
         statistics=statistics,
     )
     steam_service = providers.Singleton(SteamService)
+    stream_category = providers.Singleton(
+        StreamCategoryService,
+        twitch=twitch,
+        steam_service=steam_service,
+        cache=cache,
+        state_manager=state_manager,
+    )
     telegram_login_service = providers.Singleton(TelegramLoginService)
     twitch_eventsub_service = providers.Singleton(
         TwitchEventSubService,

@@ -264,6 +264,8 @@ class TwitchUserSettings(Base):
         Boolean, default=False, server_default=false(), nullable=False
     )
 
+    enable_category: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
+
     personal_pasta: Mapped[str] = mapped_column(String, default=None, nullable=True)
 
     memealerts_link: Mapped[str] = mapped_column(  # TODO: перенести в линкс по аналогии с другими

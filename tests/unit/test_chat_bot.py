@@ -352,7 +352,7 @@ class TestSseBroadcast:
 
 class TestStartup:
     async def test_startup_registers_all(self, bot, monkeypatch, db_session):
-        """Стартап регистрирует все хендлеры (8) и команды (29), чат-клиент сохранён."""
+        """Стартап регистрирует все хендлеры (9) и команды (34), чат-клиент сохранён."""
         fake_chat = object()
         fake_twitch = SimpleNamespace(build_chat_client=AsyncMock(return_value=fake_chat))
         fake_container = SimpleNamespace(chat_bot=lambda: object(), twitch=lambda: object(), bans=lambda: object())
@@ -362,11 +362,15 @@ class TestStartup:
 
         assert bot._chat is fake_chat
         assert bot._twitch is fake_twitch
-        assert len(bot._handler_manager.handlers) == 8
-        assert len(bot._command_manager.commands) == 33
+        assert len(bot._handler_manager.handlers) == 9
+        assert len(bot._command_manager.commands) == 34
         names = {c.command_name for c in bot._command_manager.commands}
-        assert {"pants", "dice", "ban", "unban", "links", "steam", "whoami"} <= names
+        assert {"pants", "dice", "ban", "unban", "links", "steam", "whoami", "category"} <= names
         assert {"pants_change", "my_pants", "pants_channel_top", "pants_rating"} <= names
+        # Вопрос «что за игра?» должен дойти до GameQuestionHandler раньше, чем HelloHandler
+        # съест сообщение с приветствием в адрес бота.
+        handler_names = [type(handler).__name__ for handler in bot._handler_manager.handlers]
+        assert handler_names.index("GameQuestionHandler") < handler_names.index("HelloHandler")
 
 
 class TestOnMessageIntegration:

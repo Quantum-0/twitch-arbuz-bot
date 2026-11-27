@@ -4,6 +4,7 @@ from .bite import BiteCommand
 from .bonk import BonkCommand
 from .boop import BoopCommand
 from .bush import BushCommand
+from .category import CategoryCommand
 from .cmdlist import CmdlistCommand
 from .dice import DiceCommand
 from .discord import LinkDisCommand
@@ -38,6 +39,7 @@ __all__ = [
     "BonkCommand",
     "BoopCommand",
     "BushCommand",
+    "CategoryCommand",
     "CmdlistCommand",
     "DiceCommand",
     "LinkDisCommand",

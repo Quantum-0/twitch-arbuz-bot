@@ -14,13 +14,13 @@ from time import time
 from opentelemetry import trace
 
 from database.models import TwitchUserSettings, User
-from schemas.enums import VIEWER_BAN_FEATURES, BanScope, ChatterRole
+from schemas.enums import VIEWER_BAN_FEATURES, BanScope
 from schemas.twitch import ChatMessageWebhookEventSchema
 from services.bans import MAX_BAN_DURATION, BanService, looks_like_duration, parse_ban_duration
 from twitch.chat.base.base_command import Command
 from twitch.client.twitch import Twitch
 from twitch.state_manager import SMParam, StateManager
-from utils.chat_roles import classify_chatter
+from utils.chat_roles import is_streamer_or_moderator
 
 logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
@@ -39,13 +39,6 @@ def _format_duration(delta: timedelta) -> str:
     if minutes and not days:
         parts.append(f"{minutes}м")
     return " ".join(parts) or "меньше минуты"
-
-
-def _is_moderator(message: ChatMessageWebhookEventSchema) -> bool:
-    return classify_chatter(message.badges, message.chatter_user_login) in (
-        ChatterRole.STREAMER,
-        ChatterRole.MODERATOR,
-    )
 
 
 class BanCommand(Command):
@@ -104,7 +97,7 @@ class BanCommand(Command):
         await super().handle(streamer, message)
         issuer = message.chatter_user_name
 
-        if not _is_moderator(message):
+        if not is_streamer_or_moderator(message):
             await self.send_response(
                 chat=streamer, message=f"@{issuer}, банить могут только стример и модераторы канала"
             )
@@ -200,7 +193,7 @@ class UnbanCommand(Command):
         await super().handle(streamer, message)
         issuer = message.chatter_user_name
 
-        if not _is_moderator(message):
+        if not is_streamer_or_moderator(message):
             await self.send_response(
                 chat=streamer, message=f"@{issuer}, разбанивать могут только стример и модераторы канала"
             )

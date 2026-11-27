@@ -71,6 +71,7 @@ _CHATBOT_TOGGLE_SETTINGS = [
     "enable_memealerts_link",
     "enable_links_command",
     "enable_steam_link",
+    "enable_category",
 ]
 
 

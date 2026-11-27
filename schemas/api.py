@@ -50,6 +50,7 @@ class UpdateSettingsForm(BaseModel):
 
     enable_riot: bool | None = Field(None)
     enable_pants: bool | None = Field(None)
+    enable_category: bool | None = Field(None)
 
     enable_pyramid: bool | None = Field(None)
     enable_pyramid_breaker: bool | None = Field(None)

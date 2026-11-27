@@ -11,9 +11,13 @@
     ``https://steamcommunity.com/id/<custom>/``).
 5. ``get_player_summaries`` — то же API, но для списка steamID64 (до 100 за запрос,
     список автоматом бьётся на чанки) с парсингом в Pydantic-схемы.
+6. ``get_playing_info`` — игра, запущенная у пользователя сейчас (``gameextrainfo``).
+7. ``get_app_genres`` — жанры приложения из магазина Steam (неофициальный ``appdetails``).
 """
 
 import logging
+from dataclasses import dataclass
+from typing import Any
 from urllib.parse import urlencode, urlparse
 
 import httpx
@@ -25,10 +29,22 @@ logger = logging.getLogger(__name__)
 
 STEAM_OPENID_ENDPOINT = "https://steamcommunity.com/openid/login"
 STEAM_API_BASE = "https://api.steampowered.com"
+STEAM_STORE_BASE = "https://store.steampowered.com"
 # Префикс claimed_id у Steam: https://steamcommunity.com/openid/id/<steamID64>
 STEAM_OPENID_ID_PREFIX = "https://steamcommunity.com/openid/id/"
 # Лимит Steam Web API: до 100 steamids за один запрос GetPlayerSummaries.
 STEAM_SUMMARIES_CHUNK_SIZE = 100
+# AppID приложений из магазина — семизначные числа; у игр, добавленных как сторонние
+# ярлыки, gameid не попадает в этот диапазон.
+STEAM_STORE_APP_ID_MAX = 1_000_000_000
+
+
+@dataclass(frozen=True)
+class SteamNowPlaying:
+    """Игра, запущенная у пользователя прямо сейчас."""
+
+    name: str
+    app_id: str | None  # None — сторонний ярлык, не приложение из магазина
 
 
 class SteamService:
@@ -171,3 +187,44 @@ class SteamService:
                 continue
             result.extend(parsed.response.players)
         return result
+
+    async def get_playing_info(self, steam_id: str) -> SteamNowPlaying | None:
+        """Игра, запущенная у пользователя сейчас.
+
+        :param steam_id: steamID64 (например, 76561198073593788).
+        :return: ``None``, если игра не запущена либо профиль её не показывает
+            (приватность «Сведения об игре», недоступный Steam).
+        """
+        summaries = await self.get_player_summaries([steam_id])
+        if not summaries:
+            return None
+        summary = summaries[0]
+        if not summary.gameextrainfo:
+            return None
+        game_id = summary.gameid
+        is_store_app = game_id is not None and game_id.isdigit() and int(game_id) < STEAM_STORE_APP_ID_MAX
+        return SteamNowPlaying(name=summary.gameextrainfo, app_id=game_id if is_store_app else None)
+
+    async def get_app_genres(self, app_id: str) -> list[str] | None:
+        """Жанры приложения из магазина Steam (``api/appdetails``).
+
+        :return: названия жанров; ``None`` — приложение магазину неизвестно.
+        :raises httpx.HTTPError: сеть, не-2xx (в т.ч. 429 — лимит ~200 запросов / 5 мин).
+        :raises ValueError: ответ не JSON.
+        """
+        async with httpx.AsyncClient() as client:
+            response = await client.get(
+                f"{STEAM_STORE_BASE}/api/appdetails",
+                params={"appids": app_id, "filters": "genres", "l": "english", "cc": "us"},
+                timeout=10.0,
+            )
+            response.raise_for_status()
+        data: Any = response.json()
+        entry = data.get(app_id) if isinstance(data, dict) else None
+        if not isinstance(entry, dict) or not entry.get("success"):
+            return None
+        details: Any = entry.get("data")
+        genres: Any = details.get("genres") if isinstance(details, dict) else None
+        if not isinstance(genres, list):
+            return []
+        return [str(genre["description"]) for genre in genres if isinstance(genre, dict) and "description" in genre]

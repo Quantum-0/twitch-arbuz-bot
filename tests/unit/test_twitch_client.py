@@ -14,8 +14,9 @@ import pytest
 from twitchAPI.type import TwitchResourceNotFound, UnauthorizedException
 
 import twitch.client.twitch as tw
+from services.twitch_token_service import TwitchTokenExpiredError
 from tests.unit.fixtures.fake_redis import FakeRedis
-from twitch.client.twitch import ShoutoutStatus, Twitch
+from twitch.client.twitch import SetChannelGameStatus, ShoutoutStatus, Twitch
 
 
 class FakeResponse:
@@ -908,3 +909,113 @@ class TestModerationAndHelpers:
         result = await client.get_streams(["live", "offline"])
         assert result["live"] is not None
         assert result["offline"] is None
+
+
+class PatchRouterFake(HttpRouterFake):
+    """Фейк httpx.AsyncClient с маршрутом PATCH /helix/channels."""
+
+    def __init__(self, status_code: int = 204, message: str = "") -> None:
+        super().__init__()
+        self.patch_response = FakeResponse(status_code, {"message": message} if message else {})
+        self.patch_requests: list[dict[str, Any]] = []
+
+    async def patch(self, url: str, **kwargs: Any) -> FakeResponse:
+        self.patch_requests.append({"url": url, **kwargs})
+        return self.patch_response
+
+
+@pytest.fixture
+def user_token_service(monkeypatch) -> AsyncMock:
+    get_token = AsyncMock(return_value="user-token")
+    token_service = SimpleNamespace(get_valid_access_token=get_token)
+    monkeypatch.setattr(tw, "get_container", lambda: SimpleNamespace(twitch_token_service=lambda: token_service))
+    return get_token
+
+
+def token_user() -> SimpleNamespace:
+    return SimpleNamespace(twitch_id="123", login_name="chan", access_token="enc", refresh_token="enc")
+
+
+class TestSetChannelGame:
+    async def test_patch_with_streamer_token(self, client, monkeypatch, user_token_service):
+        router = PatchRouterFake(204)
+        monkeypatch.setattr(tw.httpx, "AsyncClient", lambda *a, **kw: router)
+
+        result = await client.set_channel_game(token_user(), "512953")
+
+        assert result.status == SetChannelGameStatus.SUCCESS
+        user_token_service.assert_awaited_once()
+        request = router.patch_requests[0]
+        assert request["url"] == tw._CHANNELS_URL
+        assert request["params"] == {"broadcaster_id": "123"}  # broadcaster_id обязан совпадать с токеном
+        assert request["json"] == {"game_id": "512953"}
+        assert request["headers"]["Authorization"] == "Bearer user-token"
+        assert request["headers"]["Client-Id"] == tw.settings.twitch.client_id
+
+    @pytest.mark.parametrize(
+        ("status_code", "expected"),
+        [
+            (400, SetChannelGameStatus.INVALID_GAME),
+            (401, SetChannelGameStatus.REAUTH_REQUIRED),
+            (429, SetChannelGameStatus.RATE_LIMITED),
+            (500, SetChannelGameStatus.ERROR),
+        ],
+    )
+    async def test_error_statuses(self, client, monkeypatch, user_token_service, status_code, expected):
+        router = PatchRouterFake(status_code, "nope")
+        monkeypatch.setattr(tw.httpx, "AsyncClient", lambda *a, **kw: router)
+
+        result = await client.set_channel_game(token_user(), "1")
+
+        assert result.status == expected
+        assert result.http_status == status_code
+        assert result.message == "nope"
+
+    async def test_missing_tokens(self, client, user_token_service):
+        user = SimpleNamespace(twitch_id="123", login_name="chan", access_token="", refresh_token="")
+
+        with pytest.raises(TwitchTokenExpiredError):
+            await client.set_channel_game(user, "1")
+        user_token_service.assert_not_awaited()
+
+
+class TestSearchCategories:
+    async def test_reads_only_requested_page(self, client):
+        produced = 0
+
+        async def search_categories(query, first):
+            nonlocal produced
+            for index in range(300):
+                produced += 1
+                yield SimpleNamespace(id=str(index), name=f"Category {index}")
+
+        client._twitch = SimpleNamespace(search_categories=search_categories)
+
+        categories = await client.search_categories("query", first=100)
+
+        assert len(categories) == 100
+        assert produced == 100  # генератор twitchAPI сам идёт по страницам — останавливаем
+
+
+class TestTopStreamViewers:
+    async def test_top_stream_of_category(self, client):
+        calls = []
+
+        async def get_streams(**kwargs):
+            calls.append(kwargs)
+            yield SimpleNamespace(viewer_count=42)
+            yield SimpleNamespace(viewer_count=1)
+
+        client._twitch = SimpleNamespace(get_streams=get_streams)
+
+        assert await client.get_top_stream_viewers("511224") == 42
+        assert calls == [{"game_id": ["511224"], "first": 20}]
+
+    async def test_no_live_streams(self, client):
+        async def get_streams(**kwargs):
+            if False:
+                yield SimpleNamespace(viewer_count=1)
+
+        client._twitch = SimpleNamespace(get_streams=get_streams)
+
+        assert await client.get_top_stream_viewers("511224") == 0

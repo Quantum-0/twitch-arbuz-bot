@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from schemas.enums import ChatterRole
-from schemas.twitch import ChatMessageBadge
+from schemas.twitch import ChatMessageBadge, ChatMessageWebhookEventSchema
 
 # Display name нашего бота: его исходящие сообщения не приходят вебхуком, поэтому
 # в списки активных он не попадает — для «!кусь бота» добавляем себя явно.
@@ -50,3 +50,8 @@ def classify_chatter(badges: list[ChatMessageBadge], login: str) -> ChatterRole:
     if "subscriber" in set_ids or "founder" in set_ids:
         return ChatterRole.SUBSCRIBER
     return ChatterRole.CHATTER
+
+
+def is_streamer_or_moderator(message: ChatMessageWebhookEventSchema) -> bool:
+    """Стример канала или его модератор — право на модерационные команды чат-бота."""
+    return classify_chatter(message.badges, message.chatter_user_login) in (ChatterRole.STREAMER, ChatterRole.MODERATOR)
