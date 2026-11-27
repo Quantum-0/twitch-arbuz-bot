@@ -26,7 +26,7 @@ from container import Container
 from database.models import User
 from dependencies import get_db
 from routers.security_helpers import user_auth
-from services.telegram_oidc import TelegramLoginService
+from services.telegram_oidc import TELEGRAM_CALLBACK_PATH, TelegramLoginService
 from utils.telegram import ensure_telegram_settings
 
 logger = logging.getLogger(__name__)
@@ -57,7 +57,7 @@ async def telegram_auth(
     return RedirectResponse(login.build_auth_url(state, login.pkce_challenge(verifier)))
 
 
-@router.get("/auth/telegram/callback", response_class=RedirectResponse)
+@router.get(TELEGRAM_CALLBACK_PATH, response_class=RedirectResponse)
 @inject
 async def telegram_callback(
     request: Request,

@@ -18,7 +18,10 @@
    ``username``/``preferred_username`` → ``telegram_username``.
 
 Client ID/Secret выдаёт @BotFather (Login Widget → Allowed URLs). Если не
-заданы в конфиге — ``is_configured`` False, флоу отключён.
+заданы в конфиге — ``is_configured`` False, флоу отключён. ``redirect_uri``
+отдельной настройкой не задаётся: ``TelegramLoginService.redirect_uri()`` =
+публичный адрес сайта (``BASE_URL``) + ``TELEGRAM_CALLBACK_PATH``; адрес должен
+быть в Allowed URLs бота.
 """
 
 import asyncio
@@ -47,6 +50,8 @@ TG_RELAY_JWKS_PATH = "/api/oauth/jwks"
 # в _ProxiedJWKClient (реальный запрос идёт через релей).
 TELEGRAM_JWKS_URL = "https://oauth.telegram.org/.well-known/jwks.json"
 TELEGRAM_ISSUER = "https://oauth.telegram.org"
+# Путь колбэка — тот же использует роут telegram_callback (routers/web/telegram_routes.py).
+TELEGRAM_CALLBACK_PATH = "/auth/telegram/callback"
 
 # openid обязателен по спеке; profile — имя/username в id_token;
 # telegram:bot_access — разрешение боту писать юзеру в личку
@@ -112,11 +117,16 @@ class TelegramLoginService:
             settings.telegram.login_client_secret.get_secret_value()
         )
 
+    @staticmethod
+    def redirect_uri() -> str:
+        """redirect_uri OIDC-флоу: публичный адрес сайта + путь роута колбэка."""
+        return f"{settings.app.base_url.rstrip('/')}{TELEGRAM_CALLBACK_PATH}"
+
     def build_auth_url(self, state: str, code_challenge: str) -> str:
         """Сформировать URL инициации авторизации на oauth.telegram.org."""
         params = {
             "client_id": str(settings.telegram.login_client_id),
-            "redirect_uri": str(settings.telegram.login_redirect_url),
+            "redirect_uri": self.redirect_uri(),
             "response_type": "code",
             "scope": TELEGRAM_LOGIN_SCOPES,
             "state": state,
@@ -142,7 +152,7 @@ class TelegramLoginService:
                     json={
                         "grant_type": "authorization_code",
                         "code": code,
-                        "redirect_uri": str(settings.telegram.login_redirect_url),
+                        "redirect_uri": self.redirect_uri(),
                         "client_id": str(settings.telegram.login_client_id),
                         "code_verifier": code_verifier,
                     },

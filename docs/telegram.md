@@ -25,6 +25,9 @@
   JWKS в Telegram Login идут через релей TG-микросервиса (`/api/oauth/token`,
   `/api/oauth/jwks`) — у хоста основного сервиса нет доступа к Telegram;
   сохранение `telegram_username` (OIDC + приватные `chat_connected`).
+- ✅ 2026-11-28, имплементировано в коде (деплой ожидает): `redirect_uri`
+  Telegram Login собирается из `BASE_URL` + путь роута колбэка, настройка
+  `TELEGRAM_LOGIN_REDIRECT_URL` убрана.
 - После деплоя на прод — актуализировать этот список.
 
 ## Архитектура и смежный сервис
@@ -127,9 +130,14 @@ AI-стикеров (`stickers_*`), заготовки моста чатов (`t
    Сервис: `services/telegram_oidc.py` (`TelegramLoginService`), роуты:
    `routers/web/telegram_routes.py`. Конфиг: `telegram_login_client_id`
    (числовой id бота, выдаёт @BotFather → Login Widget),
-   `telegram_login_client_secret`, `telegram_login_redirect_url`
-   (дефолт `https://bot.quantum0.ru/auth/telegram/callback`);
+   `telegram_login_client_secret`;
    `telegram_service_url`/`telegram_service_api_key` — доступ к релею.
+   `redirect_uri` отдельной настройкой не задаётся (env
+   `TELEGRAM_LOGIN_REDIRECT_URL` больше не читается):
+   `TelegramLoginService.redirect_uri()` = `BASE_URL` + путь роута
+   (`TELEGRAM_CALLBACK_PATH`, та же константа в декораторе колбэка) → на проде
+   `https://bot.quantum0.ru/auth/telegram/callback`. Адрес должен **точно**
+   совпадать с одним из Allowed URLs бота в BotFather (Login Widget).
    Scope: `openid profile telegram:bot_access` (последний — разрешение боту
    писать юзеру в личку). Если client_id/secret не заданы — кнопка в панели
    скрыта, флоу отключён.
@@ -264,6 +272,7 @@ Twitch. Две причины: юзер включил у награды «ав�
 | Get Streams недоступен в момент срабатывания джобы | До 3 проверок с интервалом 2 мин; после — окончание не применяется (error в лог), деструктивных действий нет |
 | Настройки выключили / чат отвязали во время pending | Джоба при исполнении видит выключенные настройки и выходит |
 | Twitch не прислал offline вовсе | Окончание не детектится (как раньше); пост «начало» остаётся висеть |
+| Telegram Login: oauth.telegram.org отвечает `redirect_uri required` | `redirect_uri` отсутствует или не совпадает с Allowed URLs бота (BotFather → Login Widget) — проверять `BASE_URL`. Одинаково отвечает и на незарегистрированный, и на пропущенный параметр |
 
 ## Redis-ключи
 

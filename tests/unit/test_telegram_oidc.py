@@ -12,7 +12,7 @@ from jwt.algorithms import RSAAlgorithm
 from pydantic import SecretStr
 
 from config import settings
-from services.telegram_oidc import TelegramLoginService
+from services.telegram_oidc import TELEGRAM_CALLBACK_PATH, TelegramLoginService
 
 CLIENT_ID = 123456789
 CLIENT_SECRET = "test-secret"  # noqa: S105
@@ -136,6 +136,7 @@ def test_build_auth_url(monkeypatch) -> None:
     from urllib.parse import parse_qs, urlparse
 
     configure(monkeypatch)
+    monkeypatch.setattr(settings.app, "base_url", "https://bot.quantum0.ru")
     url = make_login().build_auth_url("state123", "challenge456")
     parsed = urlparse(url)
     assert parsed.scheme == "https"
@@ -148,7 +149,18 @@ def test_build_auth_url(monkeypatch) -> None:
     assert q["state"] == ["state123"]
     assert q["code_challenge"] == ["challenge456"]
     assert q["code_challenge_method"] == ["S256"]
-    assert q["redirect_uri"] == [str(settings.telegram.login_redirect_url)]
+    assert q["redirect_uri"] == ["https://bot.quantum0.ru/auth/telegram/callback"]
+
+
+def test_redirect_uri_is_base_url_plus_callback_route(monkeypatch) -> None:
+    """redirect_uri = BASE_URL + путь, по которому реально зарегистрирован роут колбэка."""
+    import routers.web.telegram_routes as web_tg_routes
+
+    monkeypatch.setattr(settings.app, "base_url", "https://bot.quantum0.ru/")
+
+    assert TelegramLoginService.redirect_uri() == "https://bot.quantum0.ru/auth/telegram/callback"
+    callback_routes = [r for r in web_tg_routes.router.routes if r.endpoint is web_tg_routes.telegram_callback]
+    assert [r.path for r in callback_routes] == [TELEGRAM_CALLBACK_PATH]
 
 
 async def test_validate_id_token_ok(monkeypatch) -> None:
@@ -262,6 +274,8 @@ async def test_exchange_code_goes_through_relay(monkeypatch) -> None:
     assert sent["json"]["code"] == "code123"
     assert sent["json"]["code_verifier"] == "verifier456"
     assert sent["json"]["client_id"] == str(CLIENT_ID)
+    # Telegram требует на token-эндпоинте тот же redirect_uri, что был в auth-запросе.
+    assert sent["json"]["redirect_uri"] == TelegramLoginService.redirect_uri()
 
 
 async def test_exchange_code_relay_error_returns_none(monkeypatch) -> None:

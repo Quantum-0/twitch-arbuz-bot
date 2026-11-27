@@ -190,9 +190,11 @@ class TelegramSettings(BaseSettings):
     # Client ID/Secret выдаёт @BotFather (Login Widget → Allowed URLs).
     # client_id — числовой id бота. Если не задан — кнопка «Привязать Telegram»
     # в панели скрыта, /auth/telegram редиректит обратно на /panel.
+    # redirect_uri отдельной настройкой не задаётся: собирается из app.base_url
+    # и пути роута колбэка (TELEGRAM_CALLBACK_PATH) и должен точно совпадать
+    # с одним из Allowed URLs бота в BotFather.
     login_client_id: int | None = None
     login_client_secret: SecretStr = SecretStr("")
-    login_redirect_url: AnyHttpUrl = "https://bot.quantum0.ru/auth/telegram/callback"  # type: ignore[assignment]
     model_config = SettingsConfigDict(env_prefix="TELEGRAM_", env_file=".env", extra="ignore")
 
 
