@@ -1,6 +1,7 @@
 import logging
 from abc import abstractmethod
 from time import time
+from typing import Any
 
 from opentelemetry import trace
 
@@ -14,6 +15,19 @@ tracer = trace.get_tracer(__name__)
 
 
 class SimpleCDCommand(Command):
+    """Команда с КД на канал и на пользователя.
+
+    КД — плата за полученный ответ: ключи ставятся **до** обработчика (иначе два
+    быстрых вызова прошли бы проверку оба и обработчик выполнился бы дважды), но
+    если команда не ответила — ``_handle`` вернул пустой ответ или упал — ключи
+    снимаются. Молча замуровать пользователя на срок КД за сбой или «нечего
+    сказать» нельзя: например, совет «попробуй ещё раз чуть позже» иначе неисполним.
+    Текст на такой случай — ``unanswered_reply`` (по умолчанию команда молчит).
+    """
+
+    # Шаблон ответа, когда _handle не ответил (с подстановкой «{user}»); None — молчать
+    unanswered_reply: str | None = None
+
     @property
     @abstractmethod
     def cooldown_timer_per_chat(self) -> int | None:
@@ -64,26 +78,59 @@ class SimpleCDCommand(Command):
             await self.send_response(chat=streamer, message=response)
             return
 
+        # Ключи КД, поставленные этим вызовом: команда обязана отработать их ответом
+        armed: list[dict[str, Any]] = []
         if self.cooldown_timer_per_chat:
             await self._state_manager.set_state(
+                value=time(),
                 channel=streamer.login_name,
                 command=self.command_name,
                 param=SMParam.COOLDOWN,
-                value=time(),
             )
+            armed.append({"channel": streamer.login_name, "command": self.command_name, "param": SMParam.COOLDOWN})
         if self.cooldown_timer_per_user:
             await self._state_manager.set_state(
+                value=time(),
                 channel=streamer.login_name,
                 user=user_id,
                 command=self.command_name,
                 param=SMParam.COOLDOWN,
-                value=time(),
+            )
+            armed.append(
+                {
+                    "channel": streamer.login_name,
+                    "user": user_id,
+                    "command": self.command_name,
+                    "param": SMParam.COOLDOWN,
+                }
             )
 
         logger.debug("Handling with command handler")
-        response = await self._handle(streamer, user, message.message.text)
+        try:
+            response = await self._handle(streamer, user, message.message.text)
+        except Exception:
+            await self._release_cooldowns(armed)
+            raise
+        if not response:
+            await self._release_cooldowns(armed)
+            response = self._unanswered_reply(user)
         await self.send_response(chat=streamer, message=response)
         return
+
+    async def _release_cooldowns(self, keys: list[dict[str, Any]]) -> None:
+        """Снять КД, поставленные текущим вызовом (команда не ответила).
+
+        Проверка КД уже прошла, значит чужого действующего ключа здесь быть не
+        может: удаляем не оглядываясь.
+        """
+        for key in keys:
+            await self._state_manager.del_state(**key)
+
+    def _unanswered_reply(self, user: str) -> str | None:
+        """Ответ на пустой результат ``_handle``; по умолчанию — ничего."""
+        if self.unanswered_reply is None:
+            return None
+        return self.unanswered_reply.format(user=user)
 
     @abstractmethod
     async def _handle(self, streamer: User, user: str, message: str) -> str | None:

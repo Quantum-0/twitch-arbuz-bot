@@ -146,6 +146,8 @@ PANTS_COLLECTION = {
     "display_name": "MockChatter",
     "total": sum(kind["count"] for kind in PANTS_COLLECTION_KINDS),
     "unique_kinds": len(PANTS_COLLECTION_KINDS),
+    "unique_targets": 21,
+    "streamers_pants": 4,
     "channels_stolen": [
         _pants_channel_row("mock_streamer", 12, "2026-11-26T19:00:00"),
         _pants_channel_row("second_channel", 8, "2026-11-25T19:00:00"),

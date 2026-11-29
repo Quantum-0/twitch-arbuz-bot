@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 
 {% block title %}Коллекция трусов {{ chatter_name }} — Quantum0's Bot{% endblock %}
-{% block description %}Коллекция трусов {{ chatter_name }}: сколько пар добыто, на каких каналах стащено и потеряно больше всего, какие виды собраны.{% endblock %}
+{% block description %}Коллекция трусов {{ chatter_name }}: сколько пар добыто, у кого и на каких каналах чаще всего стащено, какие виды собраны.{% endblock %}
 {% block canonical_url %}{{ site_url }}/pants/collection/{{ chatter_login }}{% endblock %}
 
 {% block styles %}
@@ -13,12 +13,28 @@
     display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 4px;
 }
 .pants-collection-head h1 { margin: 0; }
+/* Кнопка-ссылка на twitch: глобальные a:link/a:visited из styles.css перебивают цвет класса */
+.pants-collection-head .twitch-login-button:link,
+.pants-collection-head .twitch-login-button:visited {
+    display: inline-block; color: #FFFFFF; text-decoration: none;
+}
+/* Большие числа: в светлой теме — читаемый янтарный без свечения (бледное золото на
+   светло-сером давало контраст ≈1.4:1), в тёмной — светящееся золото. Как на /pants. */
 .pants-big-number {
     font-size: 4em; font-weight: 800; text-align: center; margin: 10px 0 2px;
+    color: #a86a00;
+}
+.pants-big-number--inline { font-size: 2.4em; margin: 0; vertical-align: -0.1em; }
+html[data-theme="dark"] .pants-big-number {
     color: #f7c873; text-shadow: 0 0 18px rgba(247, 200, 115, 0.55), 0 0 42px rgba(247, 200, 115, 0.25);
     animation: pants-glow 2.4s ease-in-out infinite alternate;
 }
-.pants-big-number--inline { font-size: 2.4em; margin: 0; vertical-align: -0.1em; }
+@media (prefers-color-scheme: dark) {
+    html:not([data-theme]) .pants-big-number {
+        color: #f7c873; text-shadow: 0 0 18px rgba(247, 200, 115, 0.55), 0 0 42px rgba(247, 200, 115, 0.25);
+        animation: pants-glow 2.4s ease-in-out infinite alternate;
+    }
+}
 @keyframes pants-glow {
     from { text-shadow: 0 0 12px rgba(247, 200, 115, 0.4), 0 0 30px rgba(247, 200, 115, 0.15); }
     to { text-shadow: 0 0 22px rgba(247, 200, 115, 0.7), 0 0 56px rgba(247, 200, 115, 0.35); }
@@ -39,7 +55,7 @@
 .pants-channel-cell { display: flex; align-items: center; gap: 10px; }
 .pants-channel-avatar { width: 26px; height: 26px; border-radius: 50%; object-fit: cover; }
 .pants-empty { padding: 20px; text-align: center; color: var(--color-text-muted); background: var(--color-bg-secondary); border-radius: 10px; }
-.pants-kinds-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 10px; margin: 0 0 16px; font-size: 1.1em; }
+.pants-kinds-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px 28px; margin: 0 0 16px; font-size: 1.1em; }
 .pants-grid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 8px; }
 @media (max-width: 720px) { .pants-grid { grid-template-columns: repeat(4, 1fr); } }
 .pants-tile {
@@ -57,9 +73,9 @@
 
     <div class="pants-collection-head">
         <h1>Коллекция трусов — {{ chatter_name }}</h1>
-        <button class="twitch-login-button" onclick="window.open('https://twitch.tv/{{ chatter_login }}', '_blank', 'noopener');">
+        <a class="twitch-login-button" href="https://twitch.tv/{{ chatter_login }}" target="_blank" rel="noopener noreferrer">
             <i class="fa fa-twitch" aria-hidden="true"></i> Перейти на твич
-        </button>
+        </a>
     </div>
 
     <div class="pants-big-number" id="pantsCollectionTotal">…</div>
@@ -79,10 +95,14 @@
     </div>
 
     <div class="pants-section">
-        <p class="pants-kinds-head">
-            Собрано уникальных видов трусов:
-            <span class="pants-big-number pants-big-number--inline" id="pantsCollectionKinds">…</span>
-        </p>
+        <div class="pants-kinds-head">
+            <span>Собрано уникальных видов трусов:
+                <span class="pants-big-number pants-big-number--inline" id="pantsCollectionKinds">…</span></span>
+            <span>Уникальных зрителей, у которых стащены трусы:
+                <span class="pants-big-number pants-big-number--inline" id="pantsCollectionViewers">…</span></span>
+            <span>Забрано трусов стримеров на их каналах:
+                <span class="pants-big-number pants-big-number--inline" id="pantsCollectionStreamers">…</span></span>
+        </div>
         <div class="pants-grid" id="pantsCollectionGrid"></div>
         <div class="pants-empty" id="pantsCollectionEmpty" hidden>В коллекции пока пусто</div>
     </div>

@@ -242,7 +242,7 @@ class TestPantsStatsCommands:
         return make
 
     async def test_my_pants_with_thieves(self, sm, send_message_mock, db_session, monkeypatch, streamer):
-        """Новые трусы + последние воры (теги, «A, B и C»); пару ищем по twitch-id чаттера."""
+        """Текущие трусы + последние воры (теги, «A, B и C»); пару ищем по twitch-id чаттера."""
         pants = StatsFakePants()
         pants.current = CurrentPants(style=PINK_LACE, thieves=["Bob", "Eve", "Dave"])
         make = self.make_stats_command(sm, send_message_mock, db_session, monkeypatch, [("Chatter", 77)], pants)
@@ -257,6 +257,7 @@ class TestPantsStatsCommands:
         assert pants.summary_calls == []
 
     async def test_my_pants_single_thief(self, sm, send_message_mock, db_session, monkeypatch, streamer):
+        """Один вор — глагол в единственном числе (решение владельца бота)."""
         pants = StatsFakePants()
         pants.current = CurrentPants(style=NEW_STYLE, thieves=["Bob"])
         make = self.make_stats_command(sm, send_message_mock, db_session, monkeypatch, [("Chatter", 77)], pants)
@@ -264,7 +265,7 @@ class TestPantsStatsCommands:
 
         response = await cmd._handle(streamer, "Chatter", "!моитрусы")
 
-        assert response == ("@Chatter, на тебе сейчас золотые в горошек шортики, последний раз их у тебя стащили: @Bob")
+        assert response == "@Chatter, на тебе сейчас золотые в горошек шортики, последний раз их у тебя стащил: @Bob"
 
     async def test_my_pants_never_stolen(self, sm, send_message_mock, db_session, monkeypatch, streamer):
         """Пару ещё никто не забирал — воров нет, род не определяется."""
@@ -278,16 +279,15 @@ class TestPantsStatsCommands:
         assert response == "@Chatter, на тебе сейчас розовые кружевные трусы, эта пара ещё никем не украдена :с"
 
     async def test_my_pants_db_failure(self, sm, send_message_mock, db_session, monkeypatch, streamer):
-        """Сбой БД — не «на тебе ничего»: сервис вернул None."""
+        """Сбой БД: _handle отвечает пусто (текст за него отправит SimpleCDCommand без КД) —
+        это не «на тебе ничего нет» и не «никто не крал»."""
         pants = StatsFakePants()
         make = self.make_stats_command(sm, send_message_mock, db_session, monkeypatch, [("Chatter", 77)], pants)
         cmd = make(MyPantsCommand)
 
-        response = await cmd._handle(streamer, "Chatter", "!моитрусы")
-
-        assert (
-            response == "@Chatter, что-то сломалось в стиралке, и твои трусы не нашлись :с Попробуй ещё раз чуть позже!"
-        )
+        assert await cmd._handle(streamer, "Chatter", "!моитрусы") is None
+        assert cmd.unanswered_reply is not None
+        assert "Попробуй ещё раз чуть позже" in cmd.unanswered_reply
 
     @pytest.mark.parametrize("active", [[], [("Chatter", 0)]])
     async def test_my_pants_chatter_not_identifiable(
@@ -316,52 +316,83 @@ class TestPantsStatsCommands:
         assert pants.summary_calls == [(1001, 77)]
 
     async def test_collection_db_failure(self, sm, send_message_mock, db_session, monkeypatch, streamer):
-        """Сбой БД — не «пусто»: сервис вернул None."""
+        """Сбой БД — не «пусто»: сервис вернул None, текст отправит базовый класс."""
         pants = StatsFakePants()
+        make = self.make_stats_command(sm, send_message_mock, db_session, monkeypatch, [("Chatter", 77)], pants)
+        cmd = make(PantsCollectionCommand)
+
+        assert await cmd._handle(streamer, "Chatter", "!коллекциятрусов") is None
+        assert "Попробуй ещё раз чуть позже" in (cmd.unanswered_reply or "")
+
+    @pytest.mark.parametrize(
+        ("kinds", "targets", "phrase"),
+        [
+            (3, 2, "3 уникальные пары трусов от 2 уникальных зрителей"),
+            (1, 1, "1 уникальная пара трусов от 1 уникального зрителя"),
+            (4, 12, "4 уникальные пары трусов от 12 уникальных зрителей"),
+            (7, 21, "7 уникальных пар трусов от 21 уникального зрителя"),
+            (11, 25, "11 уникальных пар трусов от 25 уникальных зрителей"),
+            (22, 104, "22 уникальные пары трусов от 104 уникальных зрителей"),
+            (100, 5, "100 уникальных пар трусов от 5 уникальных зрителей"),
+        ],
+    )
+    async def test_collection_counts_and_forms(
+        self, sm, send_message_mock, db_session, monkeypatch, streamer, kinds, targets, phrase
+    ):
+        """«N уникальных пар трусов от M уникальных зрителей, последние {вид} от @Y» —
+        формы слов после числа; без рода и без глаголов в прошедшем времени."""
+        pants = StatsFakePants()
+        pants.summary = MySummary(
+            total=kinds * 2,
+            last_style=OLD_STYLE,
+            last_target_display_name="User2",
+            last_is_self=False,
+            unique_kinds=kinds,
+            unique_targets=targets,
+        )
         make = self.make_stats_command(sm, send_message_mock, db_session, monkeypatch, [("Chatter", 77)], pants)
         cmd = make(PantsCollectionCommand)
 
         response = await cmd._handle(streamer, "Chatter", "!коллекциятрусов")
 
-        assert response == (
-            "@Chatter, что-то сломалось в стиралке, и твои трусы не посчитались :с Попробуй ещё раз чуть позже!"
-        )
-
-    async def test_collection_stolen(self, sm, send_message_mock, db_session, monkeypatch, streamer):
-        """Прежний ответ !моитрусы — но без рода: «последнее пополнение — … от @Y»."""
-        pants = StatsFakePants()
-        pants.summary = MySummary(total=5, last_style=OLD_STYLE, last_target_display_name="User2", last_is_self=False)
-        make = self.make_stats_command(sm, send_message_mock, db_session, monkeypatch, [("Chatter", 77)], pants)
-        cmd = make(PantsCollectionCommand)
-
-        response = await cmd._handle(streamer, "Chatter", "!коллекциятрусов")
-
-        assert response == (
-            "@Chatter, в твоей коллекции с этого канала 5 трусов, последнее пополнение — красные кружевные трусы от @User2"
-        )
+        assert response == f"@Chatter, в твоей коллекции {phrase}, последние красные кружевные трусы от @User2"
 
     async def test_collection_self_kept(self, sm, send_message_mock, db_session, monkeypatch, streamer):
         pants = StatsFakePants()
-        pants.summary = MySummary(total=21, last_style=NEW_STYLE, last_target_display_name="Chatter", last_is_self=True)
+        pants.summary = MySummary(
+            total=2,
+            last_style=NEW_STYLE,
+            last_target_display_name="Chatter",
+            last_is_self=True,
+            unique_kinds=2,
+            unique_targets=1,
+        )
         make = self.make_stats_command(sm, send_message_mock, db_session, monkeypatch, [("Chatter", 77)], pants)
         cmd = make(PantsCollectionCommand)
 
         response = await cmd._handle(streamer, "Chatter", "!коллекциятрусов")
 
         assert response == (
-            "@Chatter, в твоей коллекции с этого канала 21 трусы, последнее пополнение — твои собственные "
-            "золотые в горошек шортики"
+            "@Chatter, в твоей коллекции 2 уникальные пары трусов от 1 уникального зрителя,"
+            " последние золотые в горошек шортики — твои собственные"
         )
 
     async def test_collection_without_last_style(self, sm, send_message_mock, db_session, monkeypatch, streamer):
         pants = StatsFakePants()
-        pants.summary = MySummary(total=3, last_style=None, last_target_display_name=None, last_is_self=False)
+        pants.summary = MySummary(
+            total=3,
+            last_style=None,
+            last_target_display_name=None,
+            last_is_self=False,
+            unique_kinds=3,
+            unique_targets=2,
+        )
         make = self.make_stats_command(sm, send_message_mock, db_session, monkeypatch, [("Chatter", 77)], pants)
         cmd = make(PantsCollectionCommand)
 
         response = await cmd._handle(streamer, "Chatter", "!коллекциятрусов")
 
-        assert response == "@Chatter, в твоей коллекции с этого канала 3 трусов"
+        assert response == "@Chatter, в твоей коллекции 3 уникальные пары трусов от 2 уникальных зрителей"
 
     async def test_collection_chatter_not_active(self, sm, send_message_mock, db_session, monkeypatch, streamer):
         pants = StatsFakePants()
@@ -373,36 +404,23 @@ class TestPantsStatsCommands:
         assert response == "Не вижу тебя в чате :<"
         assert pants.summary_calls == []
 
-    @pytest.mark.parametrize(
-        ("total", "count_phrase"),
-        [(1, "1 трусы"), (21, "21 трусы"), (2, "2 трусов"), (11, "11 трусов")],
-    )
-    async def test_collection_count_form(
-        self, sm, send_message_mock, db_session, monkeypatch, streamer, total, count_phrase
-    ):
-        """«1 трусы», но «2 трусов»: форма слова после числа."""
-        pants = StatsFakePants()
-        pants.summary = MySummary(
-            total=total, last_style=OLD_STYLE, last_target_display_name="User2", last_is_self=False
-        )
-        make = self.make_stats_command(sm, send_message_mock, db_session, monkeypatch, [("Chatter", 77)], pants)
-        cmd = make(PantsCollectionCommand)
-
-        response = await cmd._handle(streamer, "Chatter", "!коллекциятрусов")
-
-        assert response == (
-            f"@Chatter, в твоей коллекции с этого канала {count_phrase},"
-            " последнее пополнение — красные кружевные трусы от @User2"
-        )
-
     @pytest.mark.parametrize("command_cls", [MyPantsCommand, PantsCollectionCommand])
     async def test_personal_replies_have_no_masculine_past_tense(
         self, sm, send_message_mock, db_session, monkeypatch, streamer, command_cls
     ):
-        """Личные команды отвечают без глаголов в прошедшем времени к чаттеру."""
+        """К спрашивающему — без глаголов в прошедшем времени (род неизвестен).
+        Ветку «стащил: @Bob» для одного вора здесь не проверяем — она о воре и
+        заведена владельцем бота осознанно."""
         pants = StatsFakePants()
-        pants.current = CurrentPants(style=PINK_LACE, thieves=["Bob"])
-        pants.summary = MySummary(total=5, last_style=OLD_STYLE, last_target_display_name="User2", last_is_self=False)
+        pants.current = CurrentPants(style=PINK_LACE, thieves=["Bob", "Eve"])
+        pants.summary = MySummary(
+            total=5,
+            last_style=OLD_STYLE,
+            last_target_display_name="User2",
+            last_is_self=False,
+            unique_kinds=2,
+            unique_targets=1,
+        )
         make = self.make_stats_command(sm, send_message_mock, db_session, monkeypatch, [("Chatter", 77)], pants)
         cmd = make(command_cls)
 
@@ -483,7 +501,8 @@ class TestPantsStatsCommands:
 
 
 class TestPersonalCooldowns:
-    """!моитрусы и !коллекциятрусов: КД 5 минут на юзера, канального КД нет."""
+    """!моитрусы и !коллекциятрусов: КД 5 минут на юзера, канального КД нет;
+    сбой БД КД не вешает (SimpleCDCommand), «не вижу тебя» — обычный ответ с КД."""
 
     @staticmethod
     def make_command(sm, send_message_mock, db_session, monkeypatch, command_cls):
@@ -493,7 +512,11 @@ class TestPersonalCooldowns:
         pants.summary = MySummary(total=0, last_style=None, last_target_display_name=None, last_is_self=False)
         holder = SimpleNamespace(chat_bot=lambda: bot, pants=lambda: pants)
         monkeypatch.setattr("container_runtime.get_container", lambda: holder)
-        return command_cls(sm, send_message_mock, lambda: SessionCtx(db_session))
+        return command_cls(sm, send_message_mock, lambda: SessionCtx(db_session)), pants
+
+    @staticmethod
+    async def user_cooldown(sm, cmd, user: int = 1):
+        return await sm.get_state(channel=CHANNEL, command=cmd.command_name, user=user, param=SMParam.COOLDOWN)
 
     @pytest.mark.parametrize(
         ("command_cls", "command_name"), [(MyPantsCommand, "my_pants"), (PantsCollectionCommand, "pants_collection")]
@@ -507,7 +530,7 @@ class TestPersonalCooldowns:
     async def test_same_user_silenced_neighbour_answers(
         self, sm, send_message_mock, db_session, monkeypatch, streamer, command_cls
     ):
-        cmd = self.make_command(sm, send_message_mock, db_session, monkeypatch, command_cls)
+        cmd, _ = self.make_command(sm, send_message_mock, db_session, monkeypatch, command_cls)
 
         await cmd.handle(streamer, make_event("!x", chatter_id=1, chatter_login="a", chatter_name="A"))
         # Тот же юзер в пределах 5 минут — молчаливый пропуск (send_response с None)
@@ -516,10 +539,44 @@ class TestPersonalCooldowns:
         await cmd.handle(streamer, make_event("!x", chatter_id=2, chatter_login="b", chatter_name="B"))
 
         # КД: _cooldown_reply -> None, send_response с None молчит
-        assert [message[:4] if message else message for message in send_message_mock.calls] == [
-            "@A, ",
-            None,
-            "@B, ",
-        ]
+        assert [message[:4] if message else message for message in send_message_mock.calls] == ["@A, ", None, "@B, "]
         assert await sm.get_state(channel=CHANNEL, command=cmd.command_name, param=SMParam.COOLDOWN) is None
-        assert await sm.get_state(channel=CHANNEL, command=cmd.command_name, user=1, param=SMParam.COOLDOWN) is not None
+        assert await self.user_cooldown(sm, cmd, 1) is not None
+
+    @pytest.mark.parametrize("command_cls", [MyPantsCommand, PantsCollectionCommand])
+    async def test_db_failure_answers_and_does_not_arm_cooldown(
+        self, sm, send_message_mock, db_session, monkeypatch, streamer, command_cls
+    ):
+        """«Попробуй ещё раз чуть позже» исполнимо: сбой не вешает КД, повтор сразу отвечает."""
+        cmd, pants = self.make_command(sm, send_message_mock, db_session, monkeypatch, command_cls)
+        pants.current = None
+        pants.summary = None
+
+        await cmd.handle(streamer, make_event("!x", chatter_id=1, chatter_login="a", chatter_name="A"))
+
+        assert send_message_mock.last() is not None
+        assert send_message_mock.last().startswith("@A, что-то сломалось в стиралке")
+        assert "Попробуй ещё раз чуть позже" in send_message_mock.last()
+        assert await self.user_cooldown(sm, cmd, 1) is None
+
+        # БД ожила — тот же юзер сразу получает ответ, теперь уже с КД
+        pants.current = CurrentPants(style=PINK_LACE, thieves=[])
+        pants.summary = MySummary(total=0, last_style=None, last_target_display_name=None, last_is_self=False)
+        await cmd.handle(streamer, make_event("!x", chatter_id=1, chatter_login="a", chatter_name="A"))
+
+        assert send_message_mock.calls[-1] is not None
+        assert send_message_mock.calls[-1].startswith("@A, ")
+        assert await self.user_cooldown(sm, cmd, 1) is not None
+
+    @pytest.mark.parametrize("command_cls", [MyPantsCommand, PantsCollectionCommand])
+    async def test_not_seen_in_chat_is_an_answer_with_cooldown(
+        self, sm, send_message_mock, db_session, monkeypatch, streamer, command_cls
+    ):
+        """«Не вижу тебя в чате» — ответ бота: КД вешается, чтобы команда не работала эхом."""
+        cmd, _ = self.make_command(sm, send_message_mock, db_session, monkeypatch, command_cls)
+
+        await cmd.handle(streamer, make_event("!x", chatter_id=3, chatter_login="ghost", chatter_name="Ghost"))
+        await cmd.handle(streamer, make_event("!x", chatter_id=3, chatter_login="ghost", chatter_name="Ghost"))
+
+        assert send_message_mock.calls == ["Не вижу тебя в чате :<", None]
+        assert await self.user_cooldown(sm, cmd, 3) is not None

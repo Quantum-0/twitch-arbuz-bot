@@ -15,10 +15,18 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from container import Container
-from database.models import Chatter, User
+from database.models import User
 from dependencies import get_db
 from routers.security_helpers import user_auth
-from services.pants import ChannelRank, PantsService, TargetRank, fetch_channel_users
+from services.pants import (
+    COLLECTION_TOP_ROWS,
+    ChannelRank,
+    PantsService,
+    TargetRank,
+    fetch_channel_users,
+    is_twitch_login,
+    resolve_collection_owner,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -129,6 +137,10 @@ class PantsCollectionResponseSchema(BaseModel):
     # Всего выиграно (включая свои собственные) и число уникальных видов
     total: int
     unique_kinds: int
+    # Скольким уникальным зрителям стащено (по всем каналам, self-win в счёт) и сколько
+    # из передач — трусы стримера у него же на канале
+    unique_targets: int
+    streamers_pants: int
     # На каких каналах / у кого чаще всего стащено (self-win не в счёт)
     channels_stolen: list[PantsCollectionChannelSchema]
     targets: list[PantsTargetSchema]
@@ -144,6 +156,8 @@ def _since(period: PeriodType) -> datetime | None:
 
 
 async def _resolve_channel(db: AsyncSession, login: str) -> User:
+    if not is_twitch_login(login):
+        raise HTTPException(404, "Канал не найден")
     channel = (await db.execute(sa.select(User).where(User.login_name == login.lower()))).scalar_one_or_none()
     if channel is None:
         raise HTTPException(404, "Канал не найден")
@@ -260,19 +274,26 @@ async def collection(
     db: Annotated[AsyncSession, Depends(get_db)],
     pants: Annotated[PantsService, Depends(Provide[Container.pants])],
 ) -> PantsCollectionResponseSchema:
-    """Коллекция чаттера: страница /pants/collection/<login> (публичная)."""
-    chatter = (await db.execute(sa.select(Chatter).where(Chatter.login == login.lower()))).scalar_one_or_none()
-    if chatter is None:
+    """Коллекция: страница /pants/collection/<login> (публичная). Пользователь сайта без
+    переда́ч в журнале получает пустую коллекцию, а не 404."""
+    owner = await resolve_collection_owner(db, login)
+    if owner is None:
         raise HTTPException(404, "Чаттер не найден")
-    chatter_id = int(chatter.twitch_id)
+    chatter_id = owner.twitch_id
     total, kinds = await pants.collection(chatter_id)
-    channels = await _ranked_channels(db, await pants.collection_channels(chatter_id))
+    stats = await pants.collection_stats(chatter_id)
+    # С запасом: среди первых каналов могут быть без пользователя сайта (удалённый
+    # аккаунт) — после фильтра строк всё равно должно быть COLLECTION_TOP_ROWS
+    ranked = await pants.collection_channels(chatter_id, limit=COLLECTION_TOP_ROWS * 3)
+    channels = (await _ranked_channels(db, ranked))[:COLLECTION_TOP_ROWS]
     targets = [_target_schema(t) for t in await pants.collection_targets(chatter_id)]
     return PantsCollectionResponseSchema(
-        login=chatter.login,
-        display_name=chatter.display_name,
+        login=owner.login,
+        display_name=owner.display_name,
         total=total,
         unique_kinds=len(kinds),
+        unique_targets=stats.unique_targets,
+        streamers_pants=stats.streamers_pants,
         channels_stolen=channels,
         targets=targets,
         kinds=[

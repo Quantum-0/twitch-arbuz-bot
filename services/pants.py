@@ -12,6 +12,7 @@ int из реестра ``utils/pants.py``.
 """
 
 import logging
+import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -38,16 +39,38 @@ COLLECTION_TOP_ROWS = 7
 # Случайных каналов на странице 404 коллекции
 NOT_FOUND_CHANNELS = 3
 
+# Twitch-логин: латиница (нижний регистр), цифры и «_»; до 64 — размер колонки chatters.login.
+# Строка пути идёт в SQL-параметр как есть: всё, что не логин (например NUL-байт из «%00»),
+# в запрос не попадает — asyncpg на нём падает, и страница отдавала бы 500 вместо 404.
+TWITCH_LOGIN_RE = re.compile(r"[a-z0-9_]{1,64}")
+
+
+def is_twitch_login(login: str) -> bool:
+    return TWITCH_LOGIN_RE.fullmatch(login.lower()) is not None
+
 
 @dataclass(frozen=True)
 class MySummary:
-    """Ответ ``!коллекциятрусов``: сколько собрал на канале + последняя выигранная пара."""
+    """Ответ ``!коллекциятрусов``: коллекция на канале + последняя выигранная пара."""
 
     total: int
     last_style: PantsStyle | None
     last_target_display_name: str | None
     # Последняя транзакция — выигрыш собственных трусов («оставил у себя»).
     last_is_self: bool
+    # Уникальные виды и уникальные зрители, у которых стащено на канале; self-win входит в оба
+    unique_kinds: int = 0
+    unique_targets: int = 0
+
+
+@dataclass(frozen=True)
+class CollectionStats:
+    """Сводка по жертвам коллекции (по всем каналам): self-win — тоже зритель и,
+    на своём канале, тоже «стример, у которого забрали трусы»."""
+
+    unique_targets: int
+    # Передачи, где жертва — владелец канала (трусы стримера у него же на стриме)
+    streamers_pants: int
 
 
 @dataclass(frozen=True)
@@ -93,6 +116,15 @@ class ChannelUser:
 
     login: str
     avatar_url: str | None
+
+
+@dataclass(frozen=True)
+class CollectionOwner:
+    """Владелец коллекции: twitch-id и имя (display_name чаттера либо логин пользователя сайта)."""
+
+    twitch_id: int
+    login: str
+    display_name: str
 
 
 @dataclass(frozen=True)
@@ -269,39 +301,49 @@ class PantsService:
             )
 
     async def my_summary(self, channel_id: int, chatter_twitch_id: int) -> MySummary | None:
-        """Данные ``!коллекциятрусов``: всего выиграно на канале + последняя пара."""
+        """Данные ``!коллекциятрусов``: уникальные пары и зрители на канале + последняя пара."""
         try:
             async with self._db() as session:
-                total = (
+                mine = sa.and_(
+                    PantsTransfer.channel_id == channel_id, PantsTransfer.winner_chatter_id == chatter_twitch_id
+                )
+                stats = (
                     await session.execute(
-                        sa.select(sa.func.count())
-                        .select_from(PantsTransfer)
-                        .where(
-                            PantsTransfer.channel_id == channel_id,
-                            PantsTransfer.winner_chatter_id == chatter_twitch_id,
-                        )
+                        sa.select(
+                            sa.func.count().label("total"),
+                            sa.func.count(
+                                sa.distinct(sa.tuple_(PantsTransfer.color, PantsTransfer.adj, PantsTransfer.noun))
+                            ).label("kinds"),
+                            sa.func.count(sa.distinct(PantsTransfer.target_chatter_id)).label("targets"),
+                        ).where(mine)
                     )
-                ).scalar_one()
+                ).one()
                 last = (
                     await session.execute(
                         sa.select(PantsTransfer, Chatter.display_name)
                         .join(Chatter, Chatter.twitch_id == PantsTransfer.target_chatter_id)
-                        .where(
-                            PantsTransfer.channel_id == channel_id,
-                            PantsTransfer.winner_chatter_id == chatter_twitch_id,
-                        )
+                        .where(mine)
                         .order_by(PantsTransfer.created_at.desc(), PantsTransfer.id.desc())
                         .limit(1)
                     )
                 ).first()
                 if last is None:
-                    return MySummary(total=0, last_style=None, last_target_display_name=None, last_is_self=False)
+                    return MySummary(
+                        total=0,
+                        last_style=None,
+                        last_target_display_name=None,
+                        last_is_self=False,
+                        unique_kinds=0,
+                        unique_targets=0,
+                    )
                 transfer, target_name = last
                 return MySummary(
-                    total=total,
+                    total=stats.total,
                     last_style=PantsStyle(color=transfer.color, adj=transfer.adj, noun=transfer.noun),
                     last_target_display_name=target_name,
                     last_is_self=transfer.target_chatter_id == chatter_twitch_id,
+                    unique_kinds=stats.kinds,
+                    unique_targets=stats.targets,
                 )
         except Exception:
             logger.warning("Pants: my_summary failed user=%s", chatter_twitch_id, exc_info=True)
@@ -462,6 +504,22 @@ class PantsService:
                 )
             ).all()
             return [ChannelRank(channel_id=row.channel_id, count=row.cnt, last_at=row.last_at) for row in rows]
+
+    async def collection_stats(self, chatter_twitch_id: int) -> CollectionStats:
+        """Скольким уникальным зрителям стащил (по всем каналам) и сколько из этих
+        передач — трусы стримера у него же на канале (``target == channel``)."""
+        async with self._db() as session:
+            row = (
+                await session.execute(
+                    sa.select(
+                        sa.func.count(sa.distinct(PantsTransfer.target_chatter_id)).label("targets"),
+                        sa.func.count()
+                        .filter(PantsTransfer.target_chatter_id == PantsTransfer.channel_id)
+                        .label("streamers"),
+                    ).where(PantsTransfer.winner_chatter_id == chatter_twitch_id)
+                )
+            ).one()
+            return CollectionStats(unique_targets=row.targets, streamers_pants=row.streamers)
 
     async def collection_targets(self, chatter_twitch_id: int, *, limit: int = COLLECTION_TOP_ROWS) -> list[TargetRank]:
         """У кого чаттер чаще всего таскал: топ жертв (ключи сортировки те же, что у каналов)."""
@@ -656,6 +714,29 @@ class PantsService:
             q = q.where(PantsTransfer.channel_id == channel_id)
         rows = (await session.execute(q)).all()
         return [_transfer_view(row) for row in rows]
+
+
+async def resolve_collection_owner(db: AsyncSession, login: str) -> CollectionOwner | None:
+    """Владелец коллекции по логину: чаттер из ``chatters``; нет строки — пользователь
+    сайта с тем же логином (ещё не участвовал в трусах, коллекция пустая — иначе
+    «Моя коллекция» говорила бы зарегистрированному «такого пользователя нет»).
+
+    ``None`` — логин не похож на twitch-логин либо не известен ни там, ни там.
+    """
+    normalized = login.lower()
+    if not is_twitch_login(normalized):
+        return None
+    chatter = (await db.execute(sa.select(Chatter).where(Chatter.login == normalized))).scalar_one_or_none()
+    if chatter is not None:
+        return CollectionOwner(twitch_id=int(chatter.twitch_id), login=chatter.login, display_name=chatter.display_name)
+    site_user = (
+        await db.execute(sa.select(User.twitch_id, User.login_name).where(User.login_name == normalized))
+    ).first()
+    if site_user is None:
+        return None
+    return CollectionOwner(
+        twitch_id=int(site_user.twitch_id), login=site_user.login_name, display_name=site_user.login_name
+    )
 
 
 async def fetch_channel_users(db: AsyncSession, channel_ids: Iterable[int]) -> dict[str, ChannelUser]:

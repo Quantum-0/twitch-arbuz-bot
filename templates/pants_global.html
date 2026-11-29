@@ -6,10 +6,21 @@
 
 {% block styles %}
 .pants-page { max-width: 1100px; margin: 0 auto; padding-top: 72px; }
+/* Большие числа: в светлой теме — читаемый янтарный без свечения (бледное золото на
+   светло-сером давало контраст ≈1.4:1), в тёмной — светящееся золото. Как на странице коллекции. */
 .pants-big-number {
     font-size: 4em; font-weight: 800; text-align: center; margin: 10px 0 2px;
+    color: #a86a00;
+}
+html[data-theme="dark"] .pants-big-number {
     color: #f7c873; text-shadow: 0 0 18px rgba(247, 200, 115, 0.55), 0 0 42px rgba(247, 200, 115, 0.25);
     animation: pants-glow 2.4s ease-in-out infinite alternate;
+}
+@media (prefers-color-scheme: dark) {
+    html:not([data-theme]) .pants-big-number {
+        color: #f7c873; text-shadow: 0 0 18px rgba(247, 200, 115, 0.55), 0 0 42px rgba(247, 200, 115, 0.25);
+        animation: pants-glow 2.4s ease-in-out infinite alternate;
+    }
 }
 @keyframes pants-glow {
     from { text-shadow: 0 0 12px rgba(247, 200, 115, 0.4), 0 0 30px rgba(247, 200, 115, 0.15); }
@@ -112,7 +123,7 @@
             <h2>Мои трусы</h2>
             <a class="streamers-btn" href="/pants/collection">Моя коллекция →</a>
         </div>
-        <div class="pants-tops-grid">
+        <div class="pants-tops-grid" id="pantsMeTables">
             <div>
                 <h3>Каналы, где я забрал больше всего</h3>
                 <div id="pantsMeWon"></div>

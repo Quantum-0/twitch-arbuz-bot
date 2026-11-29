@@ -15,7 +15,7 @@ from starlette.templating import Jinja2Templates
 
 from config import settings
 from container import Container
-from database.models import CharacterInfo, Chatter, GeneratedImage, User, UserLike
+from database.models import CharacterInfo, GeneratedImage, User, UserLike
 from dependencies import get_db
 from routers.security_helpers import admin_auth, staff_auth, user_auth, user_auth_optional
 from routers.web.overlays import get_temp_commands
@@ -23,7 +23,7 @@ from schemas.enums import ChatterRole, TTSTrigger
 from services.achievements import AchievementsService
 from services.bans import BanService
 from services.cache import Cache
-from services.pants import PantsService
+from services.pants import PantsService, is_twitch_login, resolve_collection_owner
 from twitch.chat.bot import ChatBot
 from twitch.client.twitch import Twitch
 from twitch.state_manager import StateManager
@@ -632,13 +632,14 @@ async def pants_collection_page(
     db: Annotated[AsyncSession, Depends(get_db)],
     pants: Annotated[PantsService, Depends(Provide[Container.pants])],
 ):
-    """Коллекция трусов чаттера (публичная; данные грузит JS из /api/pants).
+    """Коллекция трусов (публичная; данные грузит JS из /api/pants).
 
-    Незнакомый логин — не голый 404, а страница-заглушка: картинка, переход на
-    глобальный рейтинг и случайные каналы, где трусы разыгрывались.
+    Пользователь сайта без передач в журнале видит пустую коллекцию, а незнакомый
+    логин — не голый 404, а страницу-заглушку: картинка, переход на глобальный
+    рейтинг и случайные каналы, где трусы разыгрывались.
     """
-    chatter = (await db.execute(sa.select(Chatter).where(Chatter.login == username.lower()))).scalar_one_or_none()
-    if chatter is None:
+    owner = await resolve_collection_owner(db, username)
+    if owner is None:
         return templates.TemplateResponse(
             "pants_collection_404.html",
             {
@@ -653,8 +654,8 @@ async def pants_collection_page(
         {
             "request": request,
             "user": user,
-            "chatter_login": chatter.login,
-            "chatter_name": chatter.display_name,
+            "chatter_login": owner.login,
+            "chatter_name": owner.display_name,
         },
     )
 
@@ -667,6 +668,8 @@ async def pants_channel_page(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """Рейтинг трусов конкретного канала (публичная; данные грузит JS из /api/pants)."""
+    if not is_twitch_login(channel_login):
+        raise HTTPException(status_code=404, detail="Канал не найден")
     channel = (await db.execute(sa.select(User).where(User.login_name == channel_login.lower()))).scalar_one_or_none()
     if channel is None:
         raise HTTPException(status_code=404, detail="Канал не найден")
@@ -929,7 +932,7 @@ async def roadmap_page(
                 {
                     "date": "Ноябрь 2026",
                     "text": "Коллекции трусов: страница коллекции с картинками трусов, «Лучшие коллекционеры», "
-                    "новые команды !коллекциятрусов и !моитрусы.",
+                    "новая команда !коллекциятрусов и обновлённая !моитрусы.",
                 },
             ],
             "todos": [

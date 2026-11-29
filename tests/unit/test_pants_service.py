@@ -8,9 +8,9 @@ import pytest
 import sqlalchemy as sa
 
 from database.models import Chatter, PantsCurrent, PantsTransfer, User
-from services.pants import PantsService
+from services.pants import CollectionStats, PantsService
 from tests.unit.fixtures.fake_redis import SessionCtx
-from utils.pants import PANTS_ADJ, PANTS_COLORS, PANTS_NOUNS, PantsStyle, pants_count, random_style
+from utils.pants import PANTS_ADJ, PANTS_COLORS, PANTS_NOUNS, PantsStyle, random_style
 
 
 class TestRegistry:
@@ -55,24 +55,6 @@ class TestRegistry:
             assert style.color in PANTS_COLORS
             assert style.adj in PANTS_ADJ
             assert style.noun in PANTS_NOUNS
-
-    @pytest.mark.parametrize(
-        ("count", "expected"),
-        [
-            (1, "1 трусы"),
-            (21, "21 трусы"),
-            (101, "101 трусы"),
-            (2, "2 трусов"),
-            (5, "5 трусов"),
-            (11, "11 трусов"),
-            (14, "14 трусов"),
-            (22, "22 трусов"),
-            (100, "100 трусов"),
-        ],
-    )
-    def test_pants_count(self, count, expected):
-        """«Трусы» — только для 1 (и 21, 31…), иначе «трусов»."""
-        assert pants_count(count) == expected
 
 
 @pytest.fixture
@@ -171,6 +153,8 @@ class TestTransfersAndQueries:
         assert summary.total == 2
         assert not summary.last_is_self
         assert summary.last_target_display_name == "Bob"
+        # Две передачи, но вид один и жертва одна
+        assert (summary.unique_kinds, summary.unique_targets) == (1, 1)
 
     async def test_my_summary_self_kept(self, service, db_session):
         await self.seed(db_session, service)
@@ -180,6 +164,8 @@ class TestTransfersAndQueries:
         assert summary is not None
         assert summary.total == 1
         assert summary.last_is_self
+        # Self-win — тоже зритель
+        assert (summary.unique_kinds, summary.unique_targets) == (1, 1)
 
     async def test_top_stolen_excludes_self_wins(self, service, db_session):
         await self.seed(db_session, service)
@@ -349,6 +335,71 @@ class TestCurrentAndThieves:
             raise RuntimeError("db down")
 
         assert await PantsService(broken_factory).my_current(*ALICE) is None
+
+
+class TestCollectionSummary:
+    """``my_summary`` (!коллекциятрусов) и ``collection_stats`` (числа над сеткой коллекции)."""
+
+    @staticmethod
+    async def seed(service: PantsService, db_session) -> None:
+        red = PantsStyle(color=1, adj=1, noun=1)
+        blue = PantsStyle(color=2, adj=2, noun=2)
+        green = PantsStyle(color=3, adj=3, noun=3)
+        # Канал 10: Alice стащила у Bob дважды (один вид), у Carol — раз, оставила свои
+        await service.record_win(10, BOB, ALICE, red, 3)
+        await service.record_win(10, BOB, ALICE, red, 3)
+        await service.record_win(10, CAROL, ALICE, blue, 3)
+        await service.record_win(10, ALICE, ALICE, green, 3)
+        # Канал Dave (id 4): Alice стащила трусы стримера у него же на стриме
+        await service.record_win(DAVE[0], DAVE, ALICE, red, 3)
+        # Своё канал (id 1): Alice оставила свои — target == channel
+        await service.record_win(1, ALICE, ALICE, red, 3)
+        # Чужие передачи Alice не считаются
+        await service.record_win(10, ALICE, BOB, blue, 3)
+        await space_out_created_at(db_session)
+
+    async def test_my_summary_counts_unique_kinds_and_targets(self, service, db_session):
+        """Только этот канал; self-win входит и в виды, и в зрителей; последняя — свои."""
+        await self.seed(service, db_session)
+
+        summary = await service.my_summary(10, ALICE[0])
+
+        assert summary is not None
+        assert summary.total == 4
+        assert (summary.unique_kinds, summary.unique_targets) == (3, 3)
+        assert summary.last_is_self
+        assert summary.last_style == PantsStyle(3, 3, 3)
+
+    async def test_my_summary_streamer_victim(self, service, db_session):
+        await self.seed(service, db_session)
+
+        summary = await service.my_summary(DAVE[0], ALICE[0])
+
+        assert summary is not None
+        assert (summary.total, summary.unique_kinds, summary.unique_targets) == (1, 1, 1)
+        assert not summary.last_is_self
+        assert summary.last_target_display_name == "Dave"
+
+    async def test_my_summary_empty(self, service, db_session):
+        await self.seed(service, db_session)
+
+        summary = await service.my_summary(10, DAVE[0])
+
+        assert summary is not None
+        assert (summary.total, summary.unique_kinds, summary.unique_targets) == (0, 0, 0)
+
+    async def test_collection_stats_all_channels(self, service, db_session):
+        """По всем каналам: 4 уникальных зрителя (включая себя), 2 — стримеры на своих каналах."""
+        await self.seed(service, db_session)
+
+        stats = await service.collection_stats(ALICE[0])
+
+        assert (stats.unique_targets, stats.streamers_pants) == (4, 2)
+
+    async def test_collection_stats_empty(self, service, db_session):
+        await self.seed(service, db_session)
+
+        assert await service.collection_stats(DAVE[0]) == CollectionStats(unique_targets=0, streamers_pants=0)
 
 
 class TestCollection:

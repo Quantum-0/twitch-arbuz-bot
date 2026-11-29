@@ -40,7 +40,12 @@ async def test_collection_page_renders(front_page: Page, front_server_url: str) 
     assert [call.path for call in calls] == [COLLECTION_API]
     assert (await page.locator("#pantsCollectionTotal").inner_text()).strip() == str(data["total"])
     assert (await page.locator("#pantsCollectionKinds").inner_text()).strip() == str(data["unique_kinds"])
-    assert "Собрано уникальных видов трусов" in (await page.locator(".pants-kinds-head").inner_text())
+    head = (await page.locator(".pants-kinds-head").inner_text()).replace("\n", " ")
+    assert "Собрано уникальных видов трусов" in head
+    assert "Уникальных зрителей, у которых стащены трусы" in head
+    assert "Забрано трусов стримеров на их каналах" in head
+    assert (await page.locator("#pantsCollectionViewers").inner_text()).strip() == str(data["unique_targets"])
+    assert (await page.locator("#pantsCollectionStreamers").inner_text()).strip() == str(data["streamers_pants"])
 
     # По плитке на каждый уникальный вид: SVG из int-кодов, подпись — «вид — N шт.»
     tiles = page.locator("#pantsCollectionGrid .pants-tile")
@@ -67,9 +72,14 @@ async def test_collection_page_renders(front_page: Page, front_server_url: str) 
         "els => els.map((el) => el.getAttribute('href'))"
     ) == ["/pants/mock_streamer", "/pants/second_channel"]
 
-    button = page.locator(".twitch-login-button")
+    # Настоящая ссылка (не onclick с логином внутри JS-строки): средний клик и контекстное меню работают
+    button = page.locator("a.twitch-login-button")
     assert "Перейти на твич" in (await button.inner_text()).strip()
-    assert "https://twitch.tv/mock_chatter" in (await button.get_attribute("onclick"))
+    assert await button.get_attribute("href") == "https://twitch.tv/mock_chatter"
+    assert await button.get_attribute("target") == "_blank"
+    assert "noopener" in (await button.get_attribute("rel"))
+    # Глобальные a:link/a:visited перебивали бы цвет класса — текст остаётся белым
+    assert await button.evaluate("el => getComputedStyle(el).color") == "rgb(255, 255, 255)"
     assert await page.locator(".pants-back-link").get_attribute("href") == "/pants"
 
 
@@ -110,6 +120,8 @@ async def test_collection_page_empty(front_page: Page, front_server_url: str) ->
         **api_mocks.PANTS_COLLECTION,
         "total": 0,
         "unique_kinds": 0,
+        "unique_targets": 0,
+        "streamers_pants": 0,
         "channels_stolen": [],
         "targets": [],
         "kinds": [],
@@ -119,6 +131,8 @@ async def test_collection_page_empty(front_page: Page, front_server_url: str) ->
 
     assert (await page.locator("#pantsCollectionTotal").inner_text()).strip() == "0"
     assert (await page.locator("#pantsCollectionKinds").inner_text()).strip() == "0"
+    assert (await page.locator("#pantsCollectionViewers").inner_text()).strip() == "0"
+    assert (await page.locator("#pantsCollectionStreamers").inner_text()).strip() == "0"
     assert await page.locator("#pantsCollectionGrid .pants-tile").count() == 0
     assert await page.locator("#pantsCollectionStolen .pants-empty").inner_text() == "Пока пусто"
     assert await page.locator("#pantsCollectionTargets .pants-empty").inner_text() == "Пока пусто"
@@ -139,7 +153,8 @@ async def test_collection_page_api_failure(front_page: Page, front_server_url: s
     await page.wait_for_selector("#pantsCollectionEmpty:not([hidden])")
 
     assert (await page.locator("#pantsCollectionTotal").inner_text()).strip() == "?"
-    assert (await page.locator("#pantsCollectionKinds").inner_text()).strip() == "?"
+    for number_id in ("pantsCollectionKinds", "pantsCollectionViewers", "pantsCollectionStreamers"):
+        assert (await page.locator(f"#{number_id}").inner_text()).strip() == "?"
     assert "Не удалось загрузить" in (await page.locator("#pantsCollectionStolen").inner_text())
     assert "Не удалось загрузить" in (await page.locator("#pantsCollectionTargets").inner_text())
 
@@ -165,6 +180,40 @@ async def test_global_page_collectors_and_collection_links(front_page: Page, fro
     )
     assert set(top_links) == {"/pants/collection/thief1", "/pants/collection/thief2"}
     assert await page.locator('#pantsMeSection a[href="/pants/collection"]').count() == 1
+
+
+@pytest.mark.parametrize("path", [COLLECTION_PATH, "/pants"])
+async def test_big_numbers_are_readable_in_both_themes(front_page: Page, front_server_url: str, path: str) -> None:
+    """Решение владельца: в светлой теме большие числа — тёмный янтарный без свечения
+    (бледное золото давало контраст ≈1.4:1), в тёмной — светящееся золото как раньше."""
+    page = front_page
+    await _open(page, front_server_url, path)
+    number = page.locator("#pantsCollectionTotal" if path == COLLECTION_PATH else "#pantsBigNumber")
+    await number.wait_for(state="visible")
+
+    light = await number.evaluate("el => [getComputedStyle(el).color, getComputedStyle(el).textShadow]")
+    assert light == ["rgb(168, 106, 0)", "none"]
+
+    await page.evaluate("document.documentElement.setAttribute('data-theme', 'dark')")
+    dark = await number.evaluate("el => [getComputedStyle(el).color, getComputedStyle(el).textShadow]")
+    assert dark[0] == "rgb(247, 200, 115)"
+    assert dark[1] != "none"
+
+
+async def test_my_collection_button_survives_me_channels_failure(front_page: Page, front_server_url: str) -> None:
+    """Кнопка «Моя коллекция» не зависит от /me/channels: при его сбое прячутся
+    только таблицы, кнопка остаётся (про код 200 вместо 5xx — test_collection_page_api_failure)."""
+    page = front_page
+    await _open(page, front_server_url, "/pants")
+
+    async def broken_json(route: Route) -> None:
+        await route.fulfill(status=200, content_type="application/json", body="<html>backend is down</html>")
+
+    await page.route(f"{front_server_url.rstrip('/')}/api/pants/me/channels", broken_json)
+    await page.reload()
+    await page.wait_for_selector("#pantsMeTables", state="hidden")
+
+    assert await page.locator('#pantsMeSection a[href="/pants/collection"]').is_visible()
 
 
 async def test_channel_page_chatter_links_lead_to_collections(front_page: Page, front_server_url: str) -> None:

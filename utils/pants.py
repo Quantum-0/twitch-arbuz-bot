@@ -88,13 +88,3 @@ def random_style(exclude: PantsStyle | None = None) -> PantsStyle:
         )
         if exclude is None or style != exclude:
             return style
-
-
-def pants_count(count: int) -> str:
-    """«1 трусы», «21 трусы», «2 трусов», «5 трусов» — счёт с формой слова.
-
-    «Трусы» употребляется только во множественном, поэтому правило проще
-    обычного склонения числительных: «трусы» — только для 1 (и 21, 31…).
-    """
-    form = "трусы" if count % 10 == 1 and count % 100 != 11 else "трусов"
-    return f"{count} {form}"

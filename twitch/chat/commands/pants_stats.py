@@ -3,13 +3,32 @@ import logging
 from database.models import TwitchUserSettings, User
 from services.pants import TopEntry
 from twitch.chat.base.cooldown_command import SimpleCDCommand
-from utils.pants import pants_count
 
 logger = logging.getLogger(__name__)
 
 # Личные команды статистики (!моитрусы, !коллекциятрусов): антифлуд только на юзера.
 # Канального КД нет — ответ адресный и про самого спрашивающего, соседям не мешает.
+# КД вешается за ответ (SimpleCDCommand): при сбое БД команды возвращают пустой ответ,
+# текст «попробуй ещё раз» за них отправляет базовый класс уже без КД.
 PANTS_PERSONAL_USER_COOLDOWN_SEC = 5 * 60
+
+# Формы после числа: «1 уникальная пара трусов», «2 уникальные пары…», «5 уникальных пар…»;
+# зритель — одушевлённое, с предлогом «от»: «от 1 уникального зрителя», «от 2/5 уникальных зрителей»
+_KIND_FORMS = ("уникальная пара трусов", "уникальные пары трусов", "уникальных пар трусов")
+_VIEWER_FORMS = ("уникального зрителя", "уникальных зрителей", "уникальных зрителей")
+
+
+def _count_with_form(count: int, forms: tuple[str, str, str]) -> str:
+    """Число с формой слова после него (один / два-четыре / пять и больше)."""
+    one, few, many = forms
+    last_two, last_digit = count % 100, count % 10
+    if last_digit == 1 and last_two != 11:
+        form = one
+    elif 2 <= last_digit <= 4 and not 12 <= last_two <= 14:
+        form = few
+    else:
+        form = many
+    return f"{count} {form}"
 
 
 def _join_tags(names: list[str]) -> str:
@@ -39,6 +58,7 @@ class MyPantsCommand(SimpleCDCommand):
 
     cooldown_timer_per_chat = None
     cooldown_timer_per_user = PANTS_PERSONAL_USER_COOLDOWN_SEC
+    unanswered_reply = "@{user}, что-то сломалось в стиралке, и твои трусы не нашлись :с Попробуй ещё раз чуть позже!"
 
     def is_enabled(self, streamer_settings: TwitchUserSettings) -> bool:
         return streamer_settings.enable_pants
@@ -53,10 +73,12 @@ class MyPantsCommand(SimpleCDCommand):
 
         info = await get_container().pants().my_current(chatter.twitch_id, chatter.login, chatter.name)
         if info is None:
-            return f"@{user}, что-то сломалось в стиралке, и твои трусы не нашлись :с Попробуй ещё раз чуть позже!"
+            return None
         worn = f"@{user}, на тебе сейчас {info.style.title()}"
         if not info.thieves:
             return f"{worn}, эта пара ещё никем не украдена :с"
+        if len(info.thieves) == 1:
+            return f"{worn}, последний раз их у тебя стащил: @{info.thieves[0]}"
         return f"{worn}, последний раз их у тебя стащили: {_join_tags(info.thieves)}"
 
     async def _cooldown_reply(self, user: str, delay: int) -> str | None:
@@ -64,10 +86,11 @@ class MyPantsCommand(SimpleCDCommand):
 
 
 class PantsCollectionCommand(SimpleCDCommand):
-    """``!коллекциятрусов`` — коллекция на канале: сколько набрано + последнее пополнение.
+    """``!коллекциятрусов`` — коллекция на канале: уникальные пары, у скольких зрителей
+    утащены, последняя пара.
 
     Формулировки без рода и без глаголов в прошедшем времени к спрашивающему:
-    пол чаттера неизвестен («ты собрал/украл» — нельзя).
+    пол чаттера неизвестен («ты собрал/украл» нельзя).
     """
 
     command_name = "pants_collection"
@@ -76,30 +99,34 @@ class PantsCollectionCommand(SimpleCDCommand):
 
     cooldown_timer_per_chat = None
     cooldown_timer_per_user = PANTS_PERSONAL_USER_COOLDOWN_SEC
+    unanswered_reply = (
+        "@{user}, что-то сломалось в стиралке, и твои трусы не посчитались :с Попробуй ещё раз чуть позже!"
+    )
 
     def is_enabled(self, streamer_settings: TwitchUserSettings) -> bool:
         return streamer_settings.enable_pants
 
     async def _handle(self, streamer: User, user: str, message: str) -> str | None:
         chatter = await self.chat_bot.get_active_chatter(streamer.login_name, user)
-        if chatter is None:
+        if chatter is None or not chatter.twitch_id:
             return "Не вижу тебя в чате :<"
 
         from container_runtime import get_container
 
         summary = await get_container().pants().my_summary(int(streamer.twitch_id), chatter.twitch_id)
         if summary is None:
-            return f"@{user}, что-то сломалось в стиралке, и твои трусы не посчитались :с Попробуй ещё раз чуть позже!"
-        collected = f"@{user}, в твоей коллекции с этого канала {pants_count(summary.total)}"
+            return None
         if summary.total == 0:
             return f"@{user}, в твоей коллекции с этого канала пока пусто :с"
+        collected = (
+            f"@{user}, в твоей коллекции {_count_with_form(summary.unique_kinds, _KIND_FORMS)}"
+            f" от {_count_with_form(summary.unique_targets, _VIEWER_FORMS)}"
+        )
         if summary.last_style is None:
             return collected
         if summary.last_is_self:
-            return f"{collected}, последнее пополнение — твои собственные {summary.last_style.title()}"
-        return (
-            f"{collected}, последнее пополнение — {summary.last_style.title()} от @{summary.last_target_display_name}"
-        )
+            return f"{collected}, последние {summary.last_style.title()} — твои собственные"
+        return f"{collected}, последние {summary.last_style.title()} от @{summary.last_target_display_name}"
 
     async def _cooldown_reply(self, user: str, delay: int) -> str | None:
         return None

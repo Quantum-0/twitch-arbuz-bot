@@ -277,7 +277,8 @@
                     el("pantsMeLost").innerHTML = channelTable(data.lost, {withMonth: false});
                 })
                 .catch(() => {
-                    el("pantsMeSection").hidden = true;
+                    // Прячем только таблицы: кнопка «Моя коллекция» от /me/channels не зависит
+                    el("pantsMeTables").hidden = true;
                 });
         }
     }
@@ -287,6 +288,8 @@
             .then((data) => {
                 el("pantsCollectionTotal").textContent = data.total;
                 el("pantsCollectionKinds").textContent = data.unique_kinds;
+                el("pantsCollectionViewers").textContent = data.unique_targets;
+                el("pantsCollectionStreamers").textContent = data.streamers_pants;
                 el("pantsCollectionStolen").innerHTML = rankedTable(data.channels_stolen, "Канал", (c) =>
                     channelCell(c, `/pants/${esc(c.login)}`, c.login)
                 );
@@ -299,7 +302,9 @@
             })
             .catch(() => {
                 el("pantsCollectionTotal").textContent = "?";
-                el("pantsCollectionKinds").textContent = "?";
+                for (const id of ["pantsCollectionKinds", "pantsCollectionViewers", "pantsCollectionStreamers"]) {
+                    el(id).textContent = "?";
+                }
                 el("pantsCollectionStolen").innerHTML = `<div class="pants-empty">Не удалось загрузить</div>`;
                 el("pantsCollectionTargets").innerHTML = `<div class="pants-empty">Не удалось загрузить</div>`;
                 el("pantsCollectionEmpty").hidden = false;
