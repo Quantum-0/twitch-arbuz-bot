@@ -38,14 +38,16 @@ async def test_collection_page_renders(front_page: Page, front_server_url: str) 
 
     data = api_mocks.PANTS_COLLECTION
     assert [call.path for call in calls] == [COLLECTION_API]
-    assert (await page.locator("#pantsCollectionTotal").inner_text()).strip() == str(data["total"])
-    assert (await page.locator("#pantsCollectionKinds").inner_text()).strip() == str(data["unique_kinds"])
-    head = (await page.locator(".pants-kinds-head").inner_text()).replace("\n", " ")
-    assert "Собрано уникальных видов трусов" in head
-    assert "Уникальных зрителей, у которых стащены трусы" in head
-    assert "Забрано трусов стримеров на их каналах" in head
-    assert (await page.locator("#pantsCollectionViewers").inner_text()).strip() == str(data["unique_targets"])
-    assert (await page.locator("#pantsCollectionStreamers").inner_text()).strip() == str(data["streamers_pants"])
+    # Четыре показателя — карточки «число + подпись» одним рядом под шапкой
+    stats = page.locator(".pants-stats .pants-stat")
+    assert await stats.evaluate_all(
+        "els => els.map((el) => [el.querySelector('.pants-big-number').id, el.innerText])"
+    ) == [
+        ["pantsCollectionTotal", f"{data['total']}\nпар трусов добыто за всё время"],
+        ["pantsCollectionKinds", f"{data['unique_kinds']}\nуникальных видов трусов"],
+        ["pantsCollectionViewers", f"{data['unique_targets']}\nуникальных зрителей, у которых стащены трусы"],
+        ["pantsCollectionStreamers", f"{data['streamers_pants']}\nпар трусов стримеров забрано на их каналах"],
+    ]
 
     # По плитке на каждый уникальный вид: SVG из int-кодов, подпись — «вид — N шт.»
     tiles = page.locator("#pantsCollectionGrid .pants-tile")
@@ -56,14 +58,15 @@ async def test_collection_page_renders(front_page: Page, front_server_url: str) 
     ]
     assert await page.locator("#pantsCollectionEmpty").is_hidden()
 
+    # Без значка луны у счётчика — владельцу он не нужен
     assert _squash(await page.locator("#pantsCollectionStolen tbody tr").all_inner_texts()) == [
-        "1. mock_streamer 🌙 12",
-        "2. second_channel 🌙 8",
+        "1. mock_streamer 12",
+        "2. second_channel 8",
     ]
     # Правая таблица — у кого чаще всего стащено; имя ведёт в коллекцию жертвы
     assert _squash(await page.locator("#pantsCollectionTargets tbody tr").all_inner_texts()) == [
-        "1. VictimOne 🌙 6",
-        "2. VictimTwo 🌙 2",
+        "1. VictimOne 6",
+        "2. VictimTwo 2",
     ]
     assert await page.locator("#pantsCollectionTargets a").evaluate_all(
         "els => els.map((el) => el.getAttribute('href'))"
@@ -77,10 +80,67 @@ async def test_collection_page_renders(front_page: Page, front_server_url: str) 
     assert "Перейти на твич" in (await button.inner_text()).strip()
     assert await button.get_attribute("href") == "https://twitch.tv/mock_chatter"
     assert await button.get_attribute("target") == "_blank"
-    assert "noopener" in (await button.get_attribute("rel"))
+    rel = await button.get_attribute("rel")
+    assert rel is not None
+    assert "noopener" in rel
     # Глобальные a:link/a:visited перебивали бы цвет класса — текст остаётся белым
     assert await button.evaluate("el => getComputedStyle(el).color") == "rgb(255, 255, 255)"
     assert await page.locator(".pants-back-link").get_attribute("href") == "/pants"
+
+
+BIG_NUMBERS = {
+    **api_mocks.PANTS_COLLECTION,
+    "total": 12345,
+    "unique_kinds": 840,
+    "unique_targets": 1234,
+    "streamers_pants": 987,
+}
+
+
+@pytest.mark.parametrize(("width", "rows"), [(1280, 1), (800, 2), (375, 2)])
+async def test_collection_stats_are_one_row_at_top(
+    front_page: Page, front_server_url: str, width: int, rows: int
+) -> None:
+    """Все четыре показателя — один ряд под шапкой, выше таблиц и сетки (по
+    отдельности — число вверху, три подписи под таблицами — выглядело некрасиво).
+    На узких экранах ряд сворачивается в 2×2; числа не вылезают за карточки."""
+    page = front_page
+    await page.set_viewport_size({"width": width, "height": 900})
+    await _open(page, front_server_url, COLLECTION_PATH, {("GET", COLLECTION_API): (200, BIG_NUMBERS)})
+    await page.wait_for_selector("#pantsCollectionGrid .pants-tile")
+
+    geometry = await page.evaluate(
+        """() => {
+            const rect = (el) => {
+                const b = el.getBoundingClientRect();
+                return {top: Math.round(b.top), bottom: Math.round(b.bottom), left: Math.round(b.left), right: Math.round(b.right)};
+            };
+            const cards = [...document.querySelectorAll(".pants-stats .pants-stat")];
+            return {
+                cards: cards.map((card) => ({card: rect(card), number: rect(card.querySelector(".pants-big-number"))})),
+                stats: rect(document.querySelector(".pants-stats")),
+                page: rect(document.querySelector(".pants-page")),
+                tops: rect(document.querySelector(".pants-tops-grid")),
+                grid: rect(document.querySelector("#pantsCollectionGrid")),
+            };
+        }"""
+    )
+
+    tops = [item["card"]["top"] for item in geometry["cards"]]
+    lefts = [item["card"]["left"] for item in geometry["cards"]]
+    assert len(set(tops)) == rows
+    if rows == 1:
+        assert lefts == sorted(set(lefts))
+    else:
+        assert tops[0] == tops[1] < tops[2] == tops[3]
+        assert lefts[0] == lefts[2] < lefts[1] == lefts[3]
+    for item in geometry["cards"]:
+        assert item["card"]["left"] <= item["number"]["left"], item
+        assert item["number"]["right"] <= item["card"]["right"], item
+
+    assert geometry["stats"]["left"] >= geometry["page"]["left"]
+    assert geometry["stats"]["right"] <= geometry["page"]["right"]
+    assert geometry["stats"]["bottom"] <= geometry["tops"]["top"] < geometry["grid"]["top"]
 
 
 @pytest.mark.parametrize("path", [COLLECTION_PATH, NOT_FOUND_PATH])
@@ -243,7 +303,9 @@ async def test_collection_404_page(front_page: Page, front_server_url: str) -> N
     await art.wait_for(state="visible")
 
     assert "Простите, но такого пользователя нет :с" in (await page.locator(".pants-notfound__title").inner_text())
-    assert "pants_collection_404.webp" in (await art.get_attribute("src"))
+    src = await art.get_attribute("src")
+    assert src is not None
+    assert "pants_collection_404.webp" in src
     assert await art.evaluate("img => img.complete && img.naturalWidth") == 720
     assert await page.locator('a.pants-notfound__big[href="/pants"]').inner_text() == "Вся статистика по трусам"
 

@@ -56,7 +56,7 @@
     }
 
     // Таблицы страницы коллекции: на каких каналах / у кого чаще всего стащено.
-    // firstCell собирает первую колонку (канал с аватаркой или чаттер), счёт — с луной.
+    // firstCell собирает первую колонку (канал с аватаркой или чаттер).
     function rankedTable(rows, firstTitle, firstCell) {
         if (!rows || !rows.length) return `<div class="pants-empty">Пока пусто</div>`;
         const body = rows
@@ -64,7 +64,7 @@
                 (row, i) => `<tr>
                     <td>${i + 1}.</td>
                     <td>${firstCell(row)}</td>
-                    <td class="pants-count">🌙 ${esc(row.count)}</td>
+                    <td class="pants-count">${esc(row.count)}</td>
                 </tr>`
             )
             .join("");

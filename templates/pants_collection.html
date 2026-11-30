@@ -24,7 +24,8 @@
     font-size: 4em; font-weight: 800; text-align: center; margin: 10px 0 2px;
     color: #a86a00;
 }
-.pants-big-number--inline { font-size: 2.4em; margin: 0; vertical-align: -0.1em; }
+.pants-big-number--stat { font-size: 3em; line-height: 1.1; margin: 0 0 6px; font-variant-numeric: tabular-nums; }
+@media (max-width: 600px) { .pants-big-number--stat { font-size: 2.4em; } }
 html[data-theme="dark"] .pants-big-number {
     color: #f7c873; text-shadow: 0 0 18px rgba(247, 200, 115, 0.55), 0 0 42px rgba(247, 200, 115, 0.25);
     animation: pants-glow 2.4s ease-in-out infinite alternate;
@@ -39,7 +40,15 @@ html[data-theme="dark"] .pants-big-number {
     from { text-shadow: 0 0 12px rgba(247, 200, 115, 0.4), 0 0 30px rgba(247, 200, 115, 0.15); }
     to { text-shadow: 0 0 22px rgba(247, 200, 115, 0.7), 0 0 56px rgba(247, 200, 115, 0.35); }
 }
-.pants-big-label { text-align: center; color: var(--color-text-muted); margin-bottom: 26px; }
+/* Четыре показателя в один ряд под шапкой; на узких экранах — 2×2. */
+.pants-stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin: 6px 0 28px; }
+@media (max-width: 960px) { .pants-stats { grid-template-columns: repeat(2, 1fr); } }
+.pants-stat {
+    display: flex; flex-direction: column; justify-content: center; text-align: center;
+    padding: 16px 12px 14px; background: var(--color-bg-secondary);
+    border: 1px solid var(--color-border); border-radius: 10px;
+}
+.pants-stat-label { color: var(--color-text-muted); font-size: 0.9em; line-height: 1.35; }
 .pants-section { margin-bottom: 28px; }
 .pants-section h2 { font-size: 1.1em; margin-bottom: 10px; }
 .pants-tops-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
@@ -55,7 +64,6 @@ html[data-theme="dark"] .pants-big-number {
 .pants-channel-cell { display: flex; align-items: center; gap: 10px; }
 .pants-channel-avatar { width: 26px; height: 26px; border-radius: 50%; object-fit: cover; }
 .pants-empty { padding: 20px; text-align: center; color: var(--color-text-muted); background: var(--color-bg-secondary); border-radius: 10px; }
-.pants-kinds-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px 28px; margin: 0 0 16px; font-size: 1.1em; }
 .pants-grid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 8px; }
 @media (max-width: 720px) { .pants-grid { grid-template-columns: repeat(4, 1fr); } }
 .pants-tile {
@@ -78,8 +86,24 @@ html[data-theme="dark"] .pants-big-number {
         </a>
     </div>
 
-    <div class="pants-big-number" id="pantsCollectionTotal">…</div>
-    <div class="pants-big-label">пар трусов добыто за всё время</div>
+    <div class="pants-stats">
+        <div class="pants-stat">
+            <div class="pants-big-number pants-big-number--stat" id="pantsCollectionTotal">…</div>
+            <div class="pants-stat-label">пар трусов добыто за всё время</div>
+        </div>
+        <div class="pants-stat">
+            <div class="pants-big-number pants-big-number--stat" id="pantsCollectionKinds">…</div>
+            <div class="pants-stat-label">уникальных видов трусов</div>
+        </div>
+        <div class="pants-stat">
+            <div class="pants-big-number pants-big-number--stat" id="pantsCollectionViewers">…</div>
+            <div class="pants-stat-label">уникальных зрителей, у которых стащены трусы</div>
+        </div>
+        <div class="pants-stat">
+            <div class="pants-big-number pants-big-number--stat" id="pantsCollectionStreamers">…</div>
+            <div class="pants-stat-label">пар трусов стримеров забрано на их каналах</div>
+        </div>
+    </div>
 
     <div class="pants-section">
         <div class="pants-tops-grid">
@@ -95,14 +119,7 @@ html[data-theme="dark"] .pants-big-number {
     </div>
 
     <div class="pants-section">
-        <div class="pants-kinds-head">
-            <span>Собрано уникальных видов трусов:
-                <span class="pants-big-number pants-big-number--inline" id="pantsCollectionKinds">…</span></span>
-            <span>Уникальных зрителей, у которых стащены трусы:
-                <span class="pants-big-number pants-big-number--inline" id="pantsCollectionViewers">…</span></span>
-            <span>Забрано трусов стримеров на их каналах:
-                <span class="pants-big-number pants-big-number--inline" id="pantsCollectionStreamers">…</span></span>
-        </div>
+        <h2>Виды трусов в коллекции</h2>
         <div class="pants-grid" id="pantsCollectionGrid"></div>
         <div class="pants-empty" id="pantsCollectionEmpty" hidden>В коллекции пока пусто</div>
     </div>
