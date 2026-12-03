@@ -39,6 +39,8 @@ def service(monkeypatch):
         answer_what_is_playing=AsyncMock(return_value="сейчас на стриме: «Hollow Knight»"),
         search_and_apply=AsyncMock(return_value=ApplyResult(True, "Категория изменена: «ELDEN RING»")),
         apply_steam_game=AsyncMock(return_value=ApplyResult(True, "Категория изменена: «Hollow Knight»")),
+        # !категория без аргументов: живая игра Riot → Steam
+        apply_current_game=AsyncMock(return_value=ApplyResult(True, "Категория изменена: «Hollow Knight»")),
     )
     container = SimpleNamespace(chat_bot=lambda: object(), stream_category=lambda: fake)
     monkeypatch.setattr("container_runtime.get_container", lambda: container)
@@ -52,7 +54,7 @@ def _command(state_manager, send_message_mock) -> CategoryCommand:
 class TestCategoryCommand:
     def test_names(self):
         assert CategoryCommand.command_name == "category"
-        assert CategoryCommand.command_aliases == ["сменитьигру", "категория"]
+        assert CategoryCommand.command_aliases == ["сменитьигру", "категория", "игра", "game", "category", "cat"]
 
     @pytest.mark.usefixtures("service")  # конструктор команды ходит в контейнер за chat_bot
     @pytest.mark.parametrize("enabled", [True, False])
@@ -112,14 +114,16 @@ class TestCategoryCommand:
         service.apply_steam_game.assert_not_awaited()
         send_message_mock.assert_sent("Категория изменена: «ELDEN RING»")  # успех — без обращения
 
-    async def test_mod_without_args_takes_game_from_steam(self, state_manager, send_message_mock, service):
+    async def test_mod_without_args_takes_current_game(self, state_manager, send_message_mock, service):
+        """Без аргументов категория берётся из текущей игры: Riot, затем Steam."""
         streamer = SimpleNamespace(login_name="streamer")
 
         await _command(state_manager, send_message_mock).handle(
             streamer, _msg("!категория", login="mod", badges=("moderator",))
         )
 
-        service.apply_steam_game.assert_awaited_once_with(streamer)
+        service.apply_current_game.assert_awaited_once_with(streamer)
+        service.apply_steam_game.assert_not_awaited()
         service.search_and_apply.assert_not_awaited()
         send_message_mock.assert_sent("Категория изменена: «Hollow Knight»")
 

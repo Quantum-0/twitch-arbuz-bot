@@ -28,6 +28,7 @@ from services.sse_manager import SSEManager
 from services.statistics import StatisticsService
 from twitch.chat.command_manager import CommandsManager
 from twitch.chat.commands import *  # noqa: F403
+from twitch.chat.commands.riot import RIOT_COMMANDS
 from twitch.chat.handlers import GameQuestionHandler, GiveMemesHandler, PantsRaffleHandler, ThanksHandler
 from twitch.chat.handlers.handlers import (
     HelloHandler,
@@ -36,6 +37,7 @@ from twitch.chat.handlers.handlers import (
     PyramidHandler,
     UnlurkHandler,
 )
+from twitch.chat.handlers.riot_questions import RiotLastGameQuestionHandler, RiotMainsQuestionHandler, RiotPartyHandler
 from twitch.chat.handlers.tts import TTSHandler
 from twitch.client.twitch import Twitch
 from twitch.state_manager import StateManager
@@ -105,6 +107,10 @@ class ChatBot:
         self._handler_manager.register(UnlurkHandler)
         # До HelloHandler: иначе «привет, а что за игра?» в адрес бота съедается приветствием.
         self._handler_manager.register(GameQuestionHandler)
+        # Вопросы про Riot-аккаунт — после «что за игра», чтобы «во что играешь» не перехватывалось.
+        self._handler_manager.register(RiotPartyHandler)
+        self._handler_manager.register(RiotMainsQuestionHandler)
+        self._handler_manager.register(RiotLastGameQuestionHandler)
         self._handler_manager.register(HelloHandler)
         self._handler_manager.register(IAmBotHandler)
         self._handler_manager.register(ThanksHandler)
@@ -145,6 +151,8 @@ class ChatBot:
         self._command_manager.register(BanCommand)  # noqa: F405
         self._command_manager.register(UnbanCommand)  # noqa: F405
         self._command_manager.register(CategoryCommand)  # noqa: F405
+        for riot_command in RIOT_COMMANDS:
+            self._command_manager.register(riot_command)
 
         # chat.register_event(ChatEvent.MESSAGE, on_message)
         logger.debug("On_message handler registered")
@@ -247,6 +255,7 @@ class ChatBot:
                     joinedload(User.links),
                     joinedload(User.memealerts),
                     joinedload(User.tts),
+                    joinedload(User.riot),
                 )
                 .filter_by(twitch_id=str(channel_id))
             )

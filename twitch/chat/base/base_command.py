@@ -32,6 +32,13 @@ class Command(ABC):
     def is_enabled(self, streamer_settings: TwitchUserSettings) -> bool:
         raise NotImplementedError
 
+    def is_available_for(self, streamer: User) -> bool:
+        """Доступна ли команда каналу вне зависимости от его настроек (закрытая бета).
+
+        False — команда не выполняется и не попадает в список команд (/cmdlist).
+        """
+        return True
+
     def __init__(
         self,
         sm: StateManager,

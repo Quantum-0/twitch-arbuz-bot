@@ -1,7 +1,9 @@
+import logging
+import re
 import time
 from collections.abc import Callable
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, Any
 
 import sqlalchemy as sa
 from dependency_injector.wiring import Provide, inject
@@ -18,6 +20,7 @@ from schemas.api import (
     AdminBalanceResponseSchema,
     AdminDepositRequestSchema,
     AdminDepositResponseSchema,
+    AdminRiotKeyRequestSchema,
     FlowVizResponseSchema,
     HealthcheckResponseSchema,
 )
@@ -25,15 +28,22 @@ from schemas.enums import BalanceOperationAction, BalanceOperationType
 from services.healthcheck import run_healthchecks
 from services.live_metrics import live_metrics
 from services.mqtt import MQTTClient
+from services.riot import RiotKeyStatus, RiotService
 from services.sse_manager import SSEManager
 from services.statistics import StatisticsService
 from twitch.chat.bot import ChatBot
 from twitch.client.twitch import Twitch
+from utils.misc import mask_secret
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/admin", tags=["Admin API"])
 
 MAX_BALANCE = Decimal("1000.00")
 MAX_DEPOSIT_PER_CALL = Decimal("500.00")
+# development/personal/production ключи начинаются с RGAPI-; остальное не проверяем,
+# чтобы смена формата у Riot не заблокировала карточку /admin.
+RIOT_KEY_RE = re.compile(r"^RGAPI-[A-Za-z0-9-]{16,80}$")
 
 
 @router.get("/balance")
@@ -116,6 +126,79 @@ async def send_message(
         raise HTTPException(status_code=404, detail="User not found")
 
     await chat_bot.send_message(res, message)
+
+
+# --- Ключ Riot Games API на лету (карточка /admin, docs/riot-service.md) ---
+
+
+def _riot_key_payload(status: RiotKeyStatus, **extra: Any) -> dict[str, Any]:
+    """Статус ключа для фронтенда: сам ключ не отдаётся, только маска.
+
+    ``rejected`` — чем Riot отклоняет ключ прямо сейчас (пусто — принимается);
+    ``warning`` — последний ответ 403 за час, если был.
+    """
+    return {
+        "source": status.source,
+        "masked": status.masked,
+        "updated_at": status.updated_at.strftime("%d.%m.%Y %H:%M UTC") if status.updated_at else None,
+        "rejected": list(status.rejected),
+        "warning": status.warning,
+        **extra,
+    }
+
+
+@router.get("/riot/key")
+@inject
+async def get_riot_key(
+    riot: Annotated[RiotService, Depends(Provide[Container.riot])],
+    _: Annotated[None, Security(admin_auth)],
+    __: Annotated[None, Security(user_auth)],
+) -> dict[str, Any]:
+    return _riot_key_payload(await riot.key_status())
+
+
+@router.post("/riot/key")
+@inject
+async def set_riot_key(
+    riot: Annotated[RiotService, Depends(Provide[Container.riot])],
+    _: Annotated[None, Security(admin_auth)],
+    __: Annotated[None, Security(user_auth)],
+    data: AdminRiotKeyRequestSchema,
+) -> dict[str, Any]:
+    """Проверить ключ живым запросом к Riot и сохранить — действует сразу, без перезапуска."""
+    key = data.api_key.strip()
+    if not RIOT_KEY_RE.fullmatch(key):
+        raise HTTPException(status_code=400, detail="Это не похоже на ключ Riot: ожидается «RGAPI-…».")
+    check = await riot.verify_api_key(key)
+    if not check.ok:
+        status = f"{check.status}: " if check.status else ""
+        raise HTTPException(status_code=400, detail=f"Riot отклонил ключ ({status}{check.message or 'нет ответа'}).")
+    try:
+        updated_at = await riot.set_runtime_key(key)
+    except Exception:
+        # В локальных переменных этого фрейма лежит ключ: в GlitchTip он уходит вычищенным (before_send в main.py).
+        logger.exception("Riot: не удалось сохранить ручной ключ")
+        raise HTTPException(status_code=503, detail="Не удалось сохранить ключ: Redis недоступен.") from None
+    return _riot_key_payload(
+        RiotKeyStatus("override", mask_secret(key), updated_at),
+        app_rate_limit=check.app_rate_limit,
+    )
+
+
+@router.delete("/riot/key")
+@inject
+async def delete_riot_key(
+    riot: Annotated[RiotService, Depends(Provide[Container.riot])],
+    _: Annotated[None, Security(admin_auth)],
+    __: Annotated[None, Security(user_auth)],
+) -> dict[str, Any]:
+    """Убрать ручной ключ: сервис снова берёт ключ из окружения."""
+    try:
+        await riot.clear_runtime_key()
+    except Exception:
+        logger.exception("Riot: не удалось удалить ручной ключ")
+        raise HTTPException(status_code=503, detail="Не удалось удалить ключ: Redis недоступен.") from None
+    return _riot_key_payload(await riot.key_status())
 
 
 @router.get("/healthcheck")

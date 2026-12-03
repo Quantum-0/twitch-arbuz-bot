@@ -57,6 +57,24 @@
         ],
     },
 ] %}
+{% if riot_beta %}
+    {# Riot Games: раздел только в закрытой бете, тумблеры заблокированы до привязки аккаунта (docs/riot.md). #}
+    {% set _ = categories.append({
+        "id": "riot",
+        "title": "LoL / Valorant / TFT",
+        "hint": "!ранг (!elo), !тег (!тэг, !tag), !чемпионы (!мейны), !последняя (!ластовая) — данные привязанного Riot-аккаунта (League of Legends, Teamfight Tactics)",
+        "locked": not riot_linked,
+        "toggles": [
+            ("!ранг (!elo)", "enable_riot_rank", settings.enable_riot_rank),
+            ("!тег", "enable_riot_tag", settings.enable_riot_tag),
+            ("!матч", "enable_riot_match", settings.enable_riot_match),
+            ("!катки", "enable_riot_recent", settings.enable_riot_recent),
+            ("!чемпионы", "enable_riot_mains", settings.enable_riot_mains),
+            ("!последняя", "enable_riot_last", settings.enable_riot_last),
+            ("пати-ответы", "enable_riot_party", settings.enable_riot_party),
+        ],
+    }) %}
+{% endif %}
 
 {% block panel_section %}
 <h3>Настройки чат-бота</h3>
@@ -82,14 +100,21 @@
             <div class="command-category-title">
                 <h4>{{ cat.title }}</h4>
                 <small class="command-category-hint">{{ cat.hint }}</small>
+                {% if cat.get("locked") %}
+                    <small class="command-category-hint command-category-locked" id="cmd-category-riot-locked">
+                        Сначала привяжите Riot-аккаунт в <a href="/panel/other">«Других настройках»</a>.
+                    </small>
+                {% endif %}
             </div>
-            <button type="button" class="toggle-all-btn" data-target="cmd-category-{{ cat.id }}-grid">Включить все</button>
+            {% if not cat.get("locked") %}
+                <button type="button" class="toggle-all-btn" data-target="cmd-category-{{ cat.id }}-grid">Включить все</button>
+            {% endif %}
         </div>
         <div class="toggles-grid active command-category-grid" id="cmd-category-{{ cat.id }}-grid">
             {% for label, name, value in cat.toggles %}
                 <div class="toggle-label">
                     <span>Включить {{ label }}</span>
-                    <q0ui-switch {% if value %}checked{% endif %} name="{{ name }}"></q0ui-switch>
+                    <q0ui-switch {% if value %}checked{% endif %} name="{{ name }}" {% if cat.get("locked") %}disabled{% endif %}></q0ui-switch>
                 </div>
             {% endfor %}
         </div>
@@ -120,6 +145,22 @@
                 <p><code>!dice</code> — кубик <code>d6</code> <code>d8</code> <code>d12</code>
                     <code>d20</code> <code>d100</code> или монетка (<code>!монетка</code>).
                     С шансом 5% кубик падает под стол — поднять его можно командой <code>!поднять</code>.</p>
+                {% elif cat.id == "riot" %}
+                <p>Команды показывают данные привязанного Riot-аккаунта. <code>!ранг</code> (<code>!elo</code>) —
+                    официальный ранг LoL и TFT, как в клиенте, без расчётов. <code>!тег</code> (<code>!тэг</code>,
+                    <code>!tag</code>) — Riot ID и ссылка на профиль op.gg. <code>!матч</code> — режим, время и
+                    чемпион прямо сейчас. <code>!катки</code> — сколько и в какие режимы сыграно за последние
+                    6 часов и сколько побед. <code>!чемпионы</code> (<code>!мейны</code>) — топ чемпионов по
+                    мастерству. <code>!последняя</code> (<code>!ластовая</code>) — итог последней катки.</p>
+                <p>На вопросы в чате бот отвечает сам: «с кем играешь?» / «кто в пати?» — перечислит тиммейтов,
+                    привязанных к боту; «кого мейнишь?» / «кем чаще играешь?» — только пока вы в игре;
+                    «как последняя катка прошла?», «как сыграли?», «выиграли ласт?» — итог последней катки.
+                    Не чаще раза в 5 минут, и только если вопрос адресован вам: без тега чужого ника и не ответом
+                    на чужое сообщение.</p>
+                <p>Пока аккаунт привязан, ответ на «что за игра» и <code>!категория</code> без аргументов сначала
+                    смотрят, запущены ли League of Legends или Teamfight Tactics. VALORANT появится после
+                    официального разрешения Riot. Привязка и отвязка — в
+                    <a href="/panel/other">«Других настройках»</a>.</p>
                 {% else %}
                 <p><code>!паста &lt;текст&gt;</code> — стример сохраняет свою пасту (только владелец канала);
                     <code>!паста</code> без аргументов — показать сохранённую;
@@ -130,12 +171,16 @@
                 <p><code>!категория</code> — бот отвечает, во что вы сейчас играете (не чаще раза в 7 минут);
                     он же сам отвечает на вопросы «что за игра» в чате. Если категория — «Общение»,
                     «Games + Demos», «Retro» или «Special Events», игра берётся из привязанного
-                    <a href="/panel/other">Steam</a>. Стример и модераторы могут сменить категорию:
+                    <a href="/panel/other">Steam</a> (а если привязан Riot-аккаунт и вы в игре — League of
+                    Legends или Teamfight Tactics). Стример и модераторы могут сменить категорию:
                     <code>!сменитьигру &lt;игра&gt;</code> (она же <code>!категория &lt;игра&gt;</code>) или
-                    <code>!категория</code> без аргументов — по игре, запущенной в Steam.</p>
+                    <code>!категория</code> без аргументов — по игре, запущенной в Riot или Steam.</p>
                 {% endif %}
             </div>
         </details>
+        {% if cat.id == "riot" %}
+        {% include "riot_disclaimer.html" %}
+        {% endif %}
     </section>
     {% endfor %}
 </div>

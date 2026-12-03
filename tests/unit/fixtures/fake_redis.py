@@ -263,7 +263,7 @@ class FakeRedis:
         all_keys = [*keys, *args] if isinstance(keys, (list, tuple, set)) else [keys, *args]
         return [self.values.get(k) for k in all_keys]
 
-    async def scan_iter(self, match: str | None = None) -> AsyncIterator[str]:
+    async def scan_iter(self, match: str | None = None, count: int | None = None) -> AsyncIterator[str]:  # noqa: ARG002
         keys = [*self.values, *self.lists, *self.hashes, *self.sets]
         for key in keys:
             if match is None or fnmatch.fnmatchcase(key, match):

@@ -52,6 +52,16 @@ class UpdateSettingsForm(BaseModel):
     enable_pants: bool | None = Field(None)
     enable_category: bool | None = Field(None)
 
+    # Riot Games — LoL / TFT / VALORANT (docs/riot.md). Включать можно только
+    # при привязанном аккаунте и в закрытой бете — проверяет update_settings.
+    enable_riot_rank: bool | None = Field(None)
+    enable_riot_tag: bool | None = Field(None)
+    enable_riot_match: bool | None = Field(None)
+    enable_riot_recent: bool | None = Field(None)
+    enable_riot_mains: bool | None = Field(None)
+    enable_riot_last: bool | None = Field(None)
+    enable_riot_party: bool | None = Field(None)
+
     enable_pyramid: bool | None = Field(None)
     enable_pyramid_breaker: bool | None = Field(None)
 
@@ -67,6 +77,12 @@ class UpdateSettingsForm(BaseModel):
     ai_reference_usage_policy: AIReferenceUsagePolicy | None = Field(None)
     ai_reference_allow_on_other_channels: bool | None = Field(None)
     ai_require_own_character: bool | None = Field(None)
+
+
+class RiotLinkRequestSchema(BaseModel):
+    """Тело POST /api/user/riot/link — Riot ID в свободной форме («Имя#ТЕГ» или «Имя ТЕГ»)."""
+
+    riot_id: str = Field(..., min_length=3, max_length=40)
 
 
 class UpdateMemealertsCoinsSchema(BaseModel):
@@ -388,6 +404,17 @@ class AdminDepositResponseSchema(BaseModel):
     twitch_login: str
     deposited: Decimal
     balance: Decimal
+
+
+class AdminRiotKeyRequestSchema(BaseModel):
+    """Тело POST /api/admin/riot/key — ручной ключ Riot Games API.
+
+    Формат проверяет обработчик, а не схема: обработчик ошибок валидации
+    отправляет тело запроса в GlitchTip, и ключ (пусть неверный) не должен
+    туда попадать.
+    """
+
+    api_key: str = Field(..., min_length=1, max_length=200)
 
 
 class HealthcheckServiceSchema(BaseModel):

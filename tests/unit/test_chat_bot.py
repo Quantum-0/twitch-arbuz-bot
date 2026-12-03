@@ -6,6 +6,7 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from pathlib import Path
 from time import time
 from types import SimpleNamespace
 from typing import Any
@@ -15,7 +16,8 @@ from uuid import uuid4
 import pytest
 
 import twitch.chat.bot as bot_module
-from database.models import User
+from config import settings
+from database.models import RiotAccount, User
 from exceptions import ToManyChatUnsubscribesStartupException, UserNotFoundInDatabase
 from schemas.api import StatsType
 from schemas.enums import ChatterRole
@@ -24,6 +26,7 @@ from tests.unit.fixtures.fake_redis import SessionCtx
 from twitch.chat.base.base_command import Command
 from twitch.chat.bot import ChatBot
 from twitch.chat.command_manager import CommandsManager
+from twitch.chat.commands.riot import RiotRankCommand
 from twitch.state_manager import InMemoryStateManager
 from twitch.user_list_manager import ActiveChatter
 
@@ -362,8 +365,8 @@ class TestStartup:
 
         assert bot._chat is fake_chat
         assert bot._twitch is fake_twitch
-        assert len(bot._handler_manager.handlers) == 9
-        assert len(bot._command_manager.commands) == 35
+        assert len(bot._handler_manager.handlers) == 12
+        assert len(bot._command_manager.commands) == 41
         names = {c.command_name for c in bot._command_manager.commands}
         assert {"pants", "dice", "ban", "unban", "links", "steam", "whoami", "category"} <= names
         assert {"pants_change", "my_pants", "pants_collection", "pants_channel_top", "pants_rating"} <= names
@@ -848,3 +851,78 @@ class TestCommandsManager:
         msg = make_event(text="@Alice !echo hi", reply_parent_name="Alice")
         assert await manager.is_candidate(msg) is True
         assert msg.message.text == "@Alice !echo hi"
+
+
+async def _bot_with_rank_command(db_session, test_user, monkeypatch) -> tuple[ChatBot, AsyncMock]:
+    """ChatBot с зарегистрированной ``!ранг``: канал в бете, аккаунт привязан, тумблер включён."""
+    fake = SimpleNamespace(rank_text=AsyncMock(return_value="Ранг: Золото IV, 86 LP"))
+    container = SimpleNamespace(chat_bot=lambda: object(), riot_integration=lambda: fake)
+    monkeypatch.setattr("container_runtime.get_container", lambda: container)
+    monkeypatch.setattr(settings.riot, "beta_users", test_user.login_name)
+
+    async with db_session.begin_nested():
+        db_session.add(RiotAccount(user_id=test_user.id, puuid="p" * 78))
+        test_user.settings.enable_riot_rank = True
+    # Фикстура user уже прогрела user.riot=None (до вставки строки) — в проде объект
+    # пользователя загружается заново на каждое сообщение, здесь прогреваем так же.
+    await db_session.refresh(test_user, ["riot"])
+
+    sent = AsyncMock()
+    bot = make_bot(db_session)
+    # Команды получают отправку из менеджера при регистрации — подменяем до неё.
+    bot._command_manager._send_message = sent  # noqa: SLF001
+    bot._command_manager.register(RiotRankCommand)  # noqa: SLF001
+    monkeypatch.setattr(bot, "_broadcast_message_to_sse", AsyncMock())
+    return bot, sent
+
+
+def _rank_message(test_user) -> ChatMessageWebhookEventSchema:
+    return make_event(text="!ранг", broadcaster_id=123456, broadcaster_login=test_user.login_name)
+
+
+class TestRiotCommandsAnyTime:
+    """Команды Riot (LoL) на время теста работают и при выключенном стриме (docs/riot.md).
+
+    Чат-бот подписан на сообщения канала (EventSub ``channel.chat.message``), пока у
+    стримера включён чат-бот — независимо от того, идёт ли трансляция. Статус стрима
+    конвейер сообщений не запрашивает вовсе.
+    """
+
+    async def test_rank_answered_through_full_pipeline(self, db_session, test_user, monkeypatch):
+        bot, sent = await _bot_with_rank_command(db_session, test_user, monkeypatch)
+
+        # Канал вне эфира: о трансляции боту ничего не известно, приходит только сообщение
+        await bot.on_message(_rank_message(test_user))
+
+        sent.assert_awaited_once()
+        assert sent.await_args.kwargs["message"] == "Ранг: Золото IV, 86 LP"
+        assert sent.await_args.kwargs["chat"].login_name == test_user.login_name
+
+    async def test_riot_message_outside_beta_never_reaches_riot(self, db_session, test_user, monkeypatch):
+        """Вне беты «!ранг» выглядит как Riot-команда, но до Riot и до чата ничего не доходит."""
+        bot, sent = await _bot_with_rank_command(db_session, test_user, monkeypatch)
+
+        def forbidden_integration():
+            raise AssertionError("Riot must not be asked outside beta")
+
+        container = SimpleNamespace(chat_bot=lambda: object(), riot_integration=forbidden_integration)
+        monkeypatch.setattr("container_runtime.get_container", lambda: container)
+        monkeypatch.setattr(settings.riot, "beta_users", "somebody_else")
+
+        await bot.on_message(_rank_message(test_user))
+
+        sent.assert_not_awaited()
+
+    def test_chat_pipeline_never_asks_whether_stream_is_live(self):
+        """Статическая страховка: в конвейере чата нет обращений к статусу стрима.
+
+        Иначе команды (в том числе Riot) замолчали бы вне эфира.
+        """
+        forbidden = ("get_streams", "helix/streams", "is_live", "is_online", "StreamOnline", "GetStreams")
+        offenders = [
+            f"{path}: {needle}"
+            for path in sorted(Path("twitch/chat").rglob("*.py"))
+            for needle in forbidden
+            if needle in path.read_text(encoding="utf-8")
+        ]
+        assert offenders == []

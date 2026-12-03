@@ -21,8 +21,11 @@
   через `/files/{dir}/{file_id}`.
 - **Twitch** — Helix API (клиент бота из env-токенов + per-user токены) и
   EventSub-вебхуки (`POST /api/twitch/*`).
+- **Riot Games API** (`services.riot.RiotService`, `docs/riot-service.md`) —
+  запросы LoL/TFT/VALORANT, кэш в Redis, лимитер; статика Data Dragon —
+  `services.riot_static.py`; фича — `services.riot_integration.py` (docs/riot.md).
 - **Внешние сервисы**: aitunnel (генерация картинок, env `OPENAI_BASE_URL`),
-  внешний TTS API, Memealerts, Heat (wss-апстрим), Slovotron (вебхуки).
+  внешний TTS API, Memealerts, Heat (wss-апстрим), Slovotron (вебхуки), Riot Games.
 
 ## Поток сообщений чата
 

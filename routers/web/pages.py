@@ -24,7 +24,9 @@ from services.achievements import AchievementsService
 from services.bans import BanService
 from services.cache import Cache
 from services.pants import PantsService, is_twitch_login, resolve_collection_owner
+from services.riot_integration import RiotIntegrationService
 from twitch.chat.bot import ChatBot
+from twitch.chat.commands.riot import RIOT_COMMAND_NAMES
 from twitch.client.twitch import Twitch
 from twitch.state_manager import StateManager
 from utils.misc import get_users_count
@@ -162,6 +164,13 @@ async def _panel_context(request: Request, db: AsyncSession, user: User) -> dict
         "slovotron_secret": overlay_secret,
         # Поэтапный rollout Telegram-интеграции: клипы пока только бета-тестерам.
         "tg_clips_beta": user.login_name in TG_CLIPS_BETA_USERS,
+        # Riot Games (docs/riot.md): раздел скрыт вне закрытой беты; команды
+        # заблокированы, пока не привязан аккаунт.
+        "riot_beta": RiotIntegrationService.in_beta(user.login_name),
+        "riot_linked": user.riot is not None,
+        "riot_manual_enabled": settings.riot.manual_link_enabled,
+        "riot_rso_enabled": settings.riot.rso_client_id is not None
+        and bool(settings.riot.rso_client_secret.get_secret_value()),
         # Кнопка «Привязать Telegram» (OIDC) видна только при настроенном client_id/secret.
         "telegram_login_enabled": settings.telegram.login_client_id is not None
         and bool(settings.telegram.login_client_secret.get_secret_value()),
@@ -738,6 +747,9 @@ async def command_list_page(
     if not streamer_user:
         return HTTPException(404, "Streamer not found")
     commands = await chat_bot.get_commands(streamer_user)
+    # Дисклеймер Riot (docs/riot-api.md, 3.2) — только каналам, у которых в списке
+    # есть Riot-команды: они попадают в список лишь участникам закрытой беты.
+    riot_listed = any(name in RIOT_COMMAND_NAMES for name, _, _ in commands)
     # Добавляем временные команды оверлеев (если оверлеи с chat_control подключены).
     temp_cmds = await get_temp_commands(cache, streamer_user.twitch_id)
     for cmd in temp_cmds:
@@ -750,6 +762,7 @@ async def command_list_page(
             "streamer_name": streamer_user.login_name,
             "streamer_pic": streamer_user.profile_image_url,
             "commands": commands,
+            "riot_listed": riot_listed,
         },
     )
 
@@ -933,6 +946,11 @@ async def roadmap_page(
                     "date": "Ноябрь 2026",
                     "text": "Коллекции трусов: страница коллекции с картинками трусов, «Лучшие коллекционеры», "
                     "новая команда !коллекциятрусов и обновлённая !моитрусы.",
+                },
+                {
+                    "date": "Ноябрь 2026",
+                    "text": "Интеграция с Riot Games (закрытая бета): привязка аккаунта, 6 новых команд "
+                    "(ранг, матч, катки, чемпионы), ответы на «с кем играешь?» и «кого мейнишь?».",
                 },
             ],
             "todos": [

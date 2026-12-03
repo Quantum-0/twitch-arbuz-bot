@@ -24,6 +24,21 @@
 
 <div id="depositStatus" class="admin-status"></div>
 
+<h2 style="margin-top: 40px">Riot Games API</h2>
+
+<div id="riotKeyStatus" class="admin-status"></div>
+
+<div class="admin-row">
+    <div class="admin-input-wrap">
+        <input type="password" id="riotKeyInput" placeholder="Новый ключ Riot (RGAPI-…)" maxlength="200" autocomplete="off" spellcheck="false">
+    </div>
+    <button id="riotKeySaveBtn">Сохранить и проверить</button>
+    <button id="riotKeyResetBtn" class="secondary">Вернуть ключ из .env</button>
+</div>
+
+<div id="riotKeyResult" class="admin-status"></div>
+<p class="admin-hint">Ключ проверяется запросом к Riot и применяется сразу, без перезапуска сервера. Development-ключ живёт сутки — вставляйте новый сюда. Полный ключ нигде не отображается.</p>
+
 {% endblock %}
 
 {% block body_scripts %}

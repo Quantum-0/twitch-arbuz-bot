@@ -11,8 +11,10 @@ from playwright.async_api import Page
 
 from tests.front.helpers import APICall, mock_api
 
-# Числа из разметки chatbot-страницы: 25 командных тумблеров + мастер + общие чаты.
-CHATBOT_SWITCHES = 27
+# Числа из разметки chatbot-страницы: 25 командных тумблеров + 7 Riot + мастер + общие чаты.
+CHATBOT_SWITCHES = 34
+# Категории команд: взаимодействия, ссылки, рандомайзеры, другие, Riot.
+CHATBOT_CATEGORIES = 5
 # star 4 + fireworks 3 + xp-error 3 + pair 6 + chibi 1 + slovotron 3 + ai-sticker 2.
 OVERLAY_SLIDERS = 22
 # chat_control ×2, sound, use_twitch_emoji, arbuz, show_names.
@@ -91,14 +93,14 @@ async def test_chatbot_categories_structure(front_page: Page, front_server_url: 
     page = front_page
 
     categories = page.locator(".command-category")
-    assert await categories.count() == 4
+    assert await categories.count() == CHATBOT_CATEGORIES
 
     assert await page.locator("q0ui-switch").count() == CHATBOT_SWITCHES
 
     # У каждой категории — кнопка «Включить все» и справка (свёрнутая по умолчанию).
-    assert await page.locator(".toggle-all-btn").count() == 4
+    assert await page.locator(".toggle-all-btn").count() == CHATBOT_CATEGORIES
     helps = page.locator("details.command-help")
-    assert await helps.count() == 4
+    assert await helps.count() == CHATBOT_CATEGORIES
     for help_details in await helps.all():
         assert await help_details.get_attribute("open") is None
 

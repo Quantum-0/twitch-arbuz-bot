@@ -127,13 +127,16 @@ async def front_page(
     1. Ни один запрос не уходит дальше локального сервера: внешние вызовы
        (twitch/memealerts/ai-tunnel/CDN) перехватываются, фиксируются и
        роняют тест в teardown.
-    2. Ошибки JS (pageerror + console.error) роняют тест в teardown.
+    2. Ошибки JS (pageerror + console.error) роняют тест в teardown — кроме
+       заранее объявленных через helpers.expect_console_error (например,
+       «Failed to load resource» для теста отказа API с 4xx).
     """
     context = await front_browser.new_context()
     page = await context.new_page()
 
     external_calls: list[str] = []
     console_errors: list[str] = []
+    expected_console: list[str] = []
 
     page.on("pageerror", lambda exc: console_errors.append(f"pageerror: {exc}"))
     page.on(
@@ -172,6 +175,7 @@ async def front_page(
 
     # Для самотеста guard'а (test_guard.py): доступ к списку перехваченных.
     page._front_external_calls = external_calls  # type: ignore[attr-defined]  # noqa: SLF001
+    page._front_expected_console = expected_console  # type: ignore[attr-defined]  # noqa: SLF001
 
     yield page
 
@@ -189,8 +193,9 @@ async def front_page(
             "в tests/front/conftest.py (API-хосты туда добавлять нельзя).",
             pytrace=False,
         )
-    if console_errors:
+    unexpected_console = [error for error in console_errors if not any(marker in error for marker in expected_console)]
+    if unexpected_console:
         pytest.fail(
-            f"Тест «{request.node.name}»: ошибки JS-консоли:\n  " + "\n  ".join(console_errors),
+            f"Тест «{request.node.name}»: ошибки JS-консоли:\n  " + "\n  ".join(unexpected_console),
             pytrace=False,
         )

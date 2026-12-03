@@ -216,6 +216,37 @@ class SteamSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="STEAM_", env_file=".env", extra="ignore")
 
 
+class RiotSettings(BaseSettings):
+    """Riot Games API (LoL / TFT / VALORANT) и RSO — docs/riot-service.md, docs/riot-api.md."""
+
+    # Ключ генерируется на https://developer.riotgames.com/ и живёт только в окружении.
+    # Может быть пустым: ключ на лету задаётся карточкой /admin (хранится в Redis).
+    api_key: SecretStr = SecretStr("")
+    # Ключи на игру (у Riot одна заявка = одна игра); пустой — берётся api_key.
+    api_key_lol: SecretStr = SecretStr("")
+    api_key_tft: SecretStr = SecretStr("")
+    api_key_val: SecretStr = SecretStr("")
+    # Riot Sign On — только для production-ключей. Без client_id кнопка входа скрыта.
+    rso_client_id: str | None = None
+    rso_client_secret: SecretStr = SecretStr("")
+    rso_redirect_url: AnyHttpUrl = "https://bot.quantum0.ru/auth/riot/callback"  # type: ignore[assignment]
+    # Ручной ввод Riot ID разрешён на personal-ключе; на production выключить —
+    # там статистика игрока разрешена только через согласие RSO.
+    manual_link_enabled: bool = True
+    # Закрытая бета: логины Twitch через запятую, которым доступны настройки Riot
+    # (на personal-ключе публичное использование запрещено). «*» — открыть всем
+    # (только после получения production-ключа).
+    beta_users: str = ""
+    # Строка верификации домена для файла riot.txt (Riot выдаёт при подаче
+    # production-заявки); после верификации убрать.
+    site_verification: SecretStr = SecretStr("")
+    model_config = SettingsConfigDict(env_prefix="RIOT_", env_file=".env", extra="ignore")
+
+    @property
+    def beta_user_logins(self) -> frozenset[str]:
+        return frozenset(login.strip().lower() for login in self.beta_users.split(",") if login.strip())
+
+
 class SlovotronSettings(BaseSettings):
     """Оверлей Slovotron: секрет для генерации UUIDv3 SSE-каналов."""
 
@@ -260,6 +291,7 @@ class Settings(BaseSettings):
     telegram: TelegramSettings = Field(default_factory=TelegramSettings)
     tts: TTSSettings = Field(default_factory=TTSSettings)
     steam: SteamSettings = Field(default_factory=SteamSettings)
+    riot: RiotSettings = Field(default_factory=RiotSettings)
     slovotron: SlovotronSettings = Field(default_factory=SlovotronSettings)
     monitoring: MonitoringSettings = Field(default_factory=MonitoringSettings)
     model_config = SettingsConfigDict(env_prefix="", env_file=".env", extra="ignore")

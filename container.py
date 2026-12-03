@@ -18,6 +18,10 @@ from services.moderation import ModerationService
 from services.mqtt import MQTTClient
 from services.pants import PantsService
 from services.redis_state_manager import RedisStateManager, init_redis
+from services.riot import RiotService
+from services.riot_integration import RiotIntegrationService
+from services.riot_oauth import RiotLoginService
+from services.riot_static import RiotStaticDataService
 from services.s3 import FileStorage
 from services.server_metrics import ServerMetricsService
 from services.slovotron import SlovotronService
@@ -58,9 +62,11 @@ class Container(containers.DeclarativeContainer):
             "routers.api.user.steam",
             "routers.api.user.telegram",
             "routers.api.user.checks",
+            "routers.api.user.riot",
             "routers.api.slovotron_webhook",
             "routers.web.service_routes",
             "routers.web.memealerts_routes",
+            "routers.web.riot_routes",
             "routers.web.steam_routes",
             "routers.web.telegram_routes",
             "routers.web.pages",
@@ -175,12 +181,28 @@ class Container(containers.DeclarativeContainer):
         statistics=statistics,
     )
     steam_service = providers.Singleton(SteamService)
+    riot = providers.Singleton(
+        RiotService,
+        cache=cache,
+    )
+    riot_static = providers.Singleton(
+        RiotStaticDataService,
+        cache=cache,
+    )
+    riot_integration = providers.Singleton(
+        RiotIntegrationService,
+        db_session_factory=db_session_factory,
+        riot=riot,
+        static=riot_static,
+    )
+    riot_login_service = providers.Singleton(RiotLoginService)
     stream_category = providers.Singleton(
         StreamCategoryService,
         twitch=twitch,
         steam_service=steam_service,
         cache=cache,
         state_manager=state_manager,
+        riot_integration=riot_integration,
     )
     telegram_login_service = providers.Singleton(TelegramLoginService)
     twitch_eventsub_service = providers.Singleton(

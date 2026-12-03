@@ -37,3 +37,13 @@ async def mock_api(page: Page, server_url: str, overrides: dict | None = None) -
 
     await page.route(f"{server_url.rstrip('/')}/api/**", handler)
     return calls
+
+
+def expect_console_error(page: Page, marker: str) -> None:
+    """Разрешить ошибку консоли, содержащую ``marker``.
+
+    Нужна только для тестов, где ошибка ожидаема по замыслу: браузер сам пишет
+    «Failed to load resource: … status of 400», когда API отвечает 4xx.
+    Остальные ошибки консоли по-прежнему роняют тест.
+    """
+    page._front_expected_console.append(marker)  # noqa: SLF001

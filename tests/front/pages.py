@@ -73,6 +73,14 @@ _CHATBOT_TOGGLE_SETTINGS = [
     "enable_links_command",
     "enable_steam_link",
     "enable_category",
+    # Riot Games (templates/panel/chatbot.html, категория «LoL / Valorant / TFT»)
+    "enable_riot_rank",
+    "enable_riot_tag",
+    "enable_riot_match",
+    "enable_riot_recent",
+    "enable_riot_mains",
+    "enable_riot_last",
+    "enable_riot_party",
 ]
 
 
@@ -112,6 +120,7 @@ def make_user(**overrides: Any) -> SimpleNamespace:
         settings=make_settings(),
         telegram=SimpleNamespace(telegram_user_id=None, telegram_username=None),
         links=SimpleNamespace(steam_id=None),
+        riot=None,
     )
     for key, value in overrides.items():
         setattr(user, key, value)
@@ -147,6 +156,9 @@ def _panel(base_url: str) -> dict[str, Any]:
     user = make_user(
         telegram=SimpleNamespace(telegram_user_id=99, telegram_username="mock_tg"),
         links=SimpleNamespace(steam_id="7656119"),
+        riot=SimpleNamespace(
+            riot_id="Eat Me OwO#MEOW", lol_platform="ru", tft_platform="ru", val_shard="eu", linked_via="manual"
+        ),
     )
     return {
         "request": MockRequest(base_url),
@@ -181,6 +193,11 @@ def _panel(base_url: str) -> dict[str, Any]:
         "slovotron_secret": "mock-secret",
         "tg_clips_beta": True,
         "telegram_login_enabled": True,
+        # Riot Games: закрытая бета, аккаунт привязан (категория команд разблокирована)
+        "riot_beta": True,
+        "riot_linked": True,
+        "riot_manual_enabled": True,
+        "riot_rso_enabled": False,
         # Бейджи главной /panel (panel.html).
         "hub": {"chatbot": True, "memealerts": True, "telegram": True},
     }
@@ -211,6 +228,11 @@ def _ai_stickers(base_url: str) -> dict[str, Any]:
 
 
 def _user_only(base_url: str) -> dict[str, Any]:
+    return {"request": MockRequest(base_url), "user": make_user()}
+
+
+def _admin(base_url: str) -> dict[str, Any]:
+    # Доступ к /admin проверяет роут (Basic + логин владельца), шаблону нужен только user.
     return {"request": MockRequest(base_url), "user": make_user()}
 
 
@@ -255,6 +277,8 @@ def _cmdlist(base_url: str) -> dict[str, Any]:
             ("!кусь", "кусить, кус", "Укусить зрителя"),
             ("!обнять", "hug", "Обнять зрителя"),
         ],
+        # Дисклеймер Riot под списком — только каналам, у которых есть Riot-команды.
+        "riot_listed": False,
     }
 
 
@@ -373,6 +397,7 @@ PAGES: tuple[PageSpec, ...] = (
     PageSpec("/flowviz", "flowviz.html", _user_only),
     PageSpec("/balance-history", "balance_history.html", _user_only),
     PageSpec("/bans", "bans.html", _user_only),
+    PageSpec("/admin", "admin.html", _admin),
     PageSpec("/about", "about.html", _user_only),
     PageSpec("/faq", "faq.html", _faq),
     PageSpec("/kinda_roadmap", "roadmap.html", _roadmap),
@@ -404,7 +429,7 @@ PAGE_MARKERS: dict[str, tuple[str, ...]] = {
     "/panel/memealerts": ("q0ui-status-card", "coin-count", "memealerts-reward-btn", "reward-cost", "Название валюты"),
     "/panel/telegram": ("telegram-panel", "tg-link-btn", "tg-stream-notif-toggle"),
     "/panel/overlays": ("overlay-card", "q0ui-slider", "overlay-link", "panel/tts"),
-    "/panel/other": ("enable_shoutout_on_raid", "reset-overlay-secret-btn", "steam-unlink-btn"),
+    "/panel/other": ("enable_shoutout_on_raid", "reset-overlay-secret-btn", "steam-unlink-btn", "riot-link-form"),
     "/panel/tts": ("toggle-switch", "tts.js"),
     "/panel/ai-stickers": ("balance-card", "ai-stickers.js"),
     "/ui-demo": ("q0ui-switch", "q0ui-slider", "ui/index.js"),
@@ -413,6 +438,7 @@ PAGE_MARKERS: dict[str, tuple[str, ...]] = {
     "/flowviz": ("flowviz-stage", "flowviz.js", "карта потоков"),
     "/balance-history": ("balance-current-banner", "balance_history.js"),
     "/bans": ("user-suggest.js",),
+    "/admin": ("riotKeyInput", "riotKeySaveBtn", "riotKeyResetBtn", "admin.js"),
     "/faq": ("Кто такой бот",),
     "/kinda_roadmap": ("Рефакторинг панели",),
     "/cmdlist": ("!кусь",),

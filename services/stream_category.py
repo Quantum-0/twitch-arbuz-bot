@@ -2,8 +2,9 @@
 
 Общая логика хендлера ``GameQuestionHandler`` и команды ``!категория``:
 
-- «что за игра» — категория живого стрима; для «общих» категорий (Общение, Games + Demos…)
-  — игра, запущенная в привязанном Steam (кроме стримерских утилит);
+- «что за игра» — сначала живая игра привязанного Riot-аккаунта (LoL / TFT,
+  docs/riot.md), затем категория живого стрима; для «общих» категорий (Общение,
+  Games + Demos…) — игра, запущенная в привязанном Steam (кроме стримерских утилит);
 - нечёткий поиск категории: Twitch ``search/categories`` + собственное ранжирование
   (выдача Twitch отсортирована по ID, а не по релевантности), запрос на кириллице
   пробуется в нескольких вариантах транслита;
@@ -26,6 +27,8 @@ from twitchAPI.object.api import SearchCategoryResult, Stream
 
 from database.models import User
 from services.cache import Cache
+from services.riot import RiotError
+from services.riot_integration import RiotIntegrationService
 from services.steam import SteamNowPlaying, SteamService
 from services.twitch_token_service import TwitchTokenExpiredError, TwitchTokenRefreshError
 from twitch.client.twitch import SetChannelGameStatus, Twitch
@@ -33,6 +36,10 @@ from twitch.state_manager import SMParam, StateManager
 from utils.translit import has_cyrillic, translit_variants
 
 logger = logging.getLogger(__name__)
+
+# Живая игра Riot стоит впереди Twitch/Steam в «что за игра» и !категория: дольше этого
+# чат её не ждёт — ответ собирается по прежним источникам.
+RIOT_BUDGET_S = 6.0
 
 # ── Нормализация и сравнение названий ────────────────────────────────────────────
 _TRADEMARK_RE = re.compile(r"[™®©℗]")
@@ -512,11 +519,19 @@ def _with_hints(text: str, hints: Sequence[str]) -> str:
 
 
 class StreamCategoryService:
-    def __init__(self, twitch: Twitch, steam_service: SteamService, cache: Cache, state_manager: StateManager):
+    def __init__(
+        self,
+        twitch: Twitch,
+        steam_service: SteamService,
+        cache: Cache,
+        state_manager: StateManager,
+        riot_integration: RiotIntegrationService | None = None,
+    ):
         self._twitch = twitch
         self._steam = steam_service
         self._cache = cache
         self._sm = state_manager
+        self._riot = riot_integration
 
     # ── «Что за игра» ──────────────────────────────────────────────────────
     async def answer_what_is_playing(self, streamer: User) -> str | None:
@@ -526,6 +541,26 @@ class StreamCategoryService:
         """
         if await self.is_on_answer_cooldown(streamer):
             return None
+        answer = await self._riot_playing(streamer)
+        if answer is None:
+            answer = await self._twitch_playing(streamer)
+        if answer is not None:
+            await self._mark_answered(streamer)
+        return answer
+
+    async def _riot_playing(self, streamer: User) -> str | None:
+        """Живая игра привязанного Riot-аккаунта; сбой или медленный Riot не мешают ответить по Twitch."""
+        if self._riot is None:
+            return None
+        try:
+            return await asyncio.wait_for(self._riot.playing_text(streamer), RIOT_BUDGET_S)
+        except RiotError as exc:
+            logger.warning("Riot live game unavailable on channel %s: %r", streamer.login_name, exc)
+        except TimeoutError:
+            logger.warning("Riot live game timed out on channel %s", streamer.login_name)
+        return None
+
+    async def _twitch_playing(self, streamer: User) -> str | None:
         streams = await self._twitch.get_streams([streamer.login_name])
         stream = cast("dict[str, Stream | None]", streams).get(streamer.login_name)
         if stream is None:
@@ -534,11 +569,8 @@ class StreamCategoryService:
             game = await self._steam_game(streamer)
             if game is None:
                 return None
-            answer = f"категория на Twitch — «{stream.game_name}», но в Steam сейчас запущено «{game.name}»"
-        else:
-            answer = f"сейчас на стриме: «{stream.game_name}»"
-        await self._mark_answered(streamer)
-        return answer
+            return f"категория на Twitch — «{stream.game_name}», но в Steam сейчас запущено «{game.name}»"
+        return f"сейчас на стриме: «{stream.game_name}»"
 
     async def is_on_answer_cooldown(self, streamer: User) -> bool:
         last_answer = await self._sm.get_state(
@@ -681,6 +713,20 @@ class StreamCategoryService:
         if search.match is None:
             return ApplyResult(False, _with_hints(f"не нашёл категорию «{query.strip()}» в Twitch", search.hints))
         return await self._apply(streamer, search.match)
+
+    async def apply_current_game(self, streamer: User) -> ApplyResult:
+        """Поставить категорию по игре прямо сейчас: Riot (LoL / TFT), затем Steam."""
+        if self._riot is not None and streamer.riot is not None and RiotIntegrationService.in_beta(streamer.login_name):
+            title = None
+            try:
+                title = await asyncio.wait_for(self._riot.live_title(streamer.riot), RIOT_BUDGET_S)
+            except RiotError as exc:
+                logger.warning("Riot live game unavailable on channel %s: %r", streamer.login_name, exc)
+            except TimeoutError:
+                logger.warning("Riot live game timed out on channel %s", streamer.login_name)
+            if title is not None:
+                return await self.search_and_apply(streamer, title)
+        return await self.apply_steam_game(streamer)
 
     async def apply_steam_game(self, streamer: User) -> ApplyResult:
         """Поставить категорию по игре, запущенной в привязанном Steam."""

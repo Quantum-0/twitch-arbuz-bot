@@ -2,7 +2,7 @@
 
 Зрителям — ответ «что за игра»: тот же, что даёт ``GameQuestionHandler`` на вопрос в чате,
 с тем же КД. Стримеру и модераторам — смена категории канала: по названию или, без аргументов,
-по игре, запущенной в привязанном Steam.
+по живой игре привязанного Riot-аккаунта (LoL / TFT), затем по игре в Steam.
 """
 
 import logging
@@ -46,7 +46,7 @@ class CategoryCommand(Command):
 
         try:
             result = (
-                await service.search_and_apply(streamer, query) if query else await service.apply_steam_game(streamer)
+                await service.search_and_apply(streamer, query) if query else await service.apply_current_game(streamer)
             )
         except Exception:
             # Модератор должен узнать, что команда не сработала, а не ждать ответа молча.

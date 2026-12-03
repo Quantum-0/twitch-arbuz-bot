@@ -9,6 +9,15 @@ from typing import Any
 
 OK_MESSAGE = {"title": "Мок", "message": "Сохранено (мок-режим без бэка)"}
 
+# Статус ключа Riot для карточки /admin (все методы /api/admin/riot/key; сам ключ не отдаётся).
+RIOT_KEY_STATUS: dict[str, Any] = {
+    "source": "env",
+    "masked": "RGAPI-1234…6666",
+    "updated_at": None,
+    "rejected": [],
+    "warning": None,
+}
+
 # Ответы GET /api/user/check/<name>: формат CheckStatusResponseSchema.
 CHECK_RESPONSES: dict[str, dict[str, Any]] = {
     "/api/user/check/sse": {"result": True, "problems": [], "warnings": []},
@@ -196,6 +205,8 @@ def _pants_response(path: str) -> tuple[int, Any] | None:
 def default_for(method: str, path: str) -> tuple[int, dict[str, Any] | list[Any]]:
     """Дефолтный мок-ответ для запроса. Неизвестные ручки — тоже мок, чтобы
     дев-сервер не падал и фронт не ходил дальше нас."""
+    if path == "/api/admin/riot/key":
+        return 200, RIOT_KEY_STATUS
     if method == "GET":
         pants = _pants_response(path)
         if pants is not None:

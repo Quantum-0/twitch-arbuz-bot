@@ -1311,7 +1311,7 @@ section h3 {
     align-items: center;
     position: relative;
 }
-.admin-row input[type=text], .admin-row input[type=number] {
+.admin-row input[type=text], .admin-row input[type=number], .admin-row input[type=password] {
     flex: 1;
     padding: 10px;
     border: 1px solid var(--color-border, #ccc);
@@ -1342,9 +1342,75 @@ section h3 {
     cursor: pointer;
     font: inherit;
 }
+.admin-row button.secondary {
+    background-color: #607d8b;
+}
+.admin-row button:disabled {
+    cursor: wait;
+    opacity: 0.6;
+}
 .admin-status {
     margin-top: 20px;
     font-weight: bold;
+}
+.admin-hint {
+    margin-top: 10px;
+    font-size: 13px;
+    color: var(--color-text-muted, #666);
+}
+
+/* Обязательный дисклеймер Riot Games (docs/riot-api.md, 3.2): внутри секций Riot
+   на /panel/other и /panel/chatbot, под списком команд /cmdlist. */
+.riot-legal {
+    margin: 12px 0 0;
+    font-size: 11px;
+    line-height: 1.35;
+    color: var(--color-text-muted);
+}
+.riot-legal p {
+    margin: 0 0 4px;
+}
+.riot-legal p:last-child {
+    margin-bottom: 0;
+}
+/* Дисклеймер — последний блок страницы (/panel/other, /cmdlist): запас под фиксированный
+   футер, иначе его последняя строка уходит под футер в конце прокрутки. padding-bottom
+   у body на длинных страницах не срабатывает — держим запас на самом блоке. */
+.riot-legal-page-end {
+    padding-bottom: 80px;
+}
+@media (max-width: 600px) {
+    .riot-legal-page-end {
+        padding-bottom: 170px;
+    }
+}
+/* Riot: привязка по Riot ID (panel/other) и подсказка заблокированной категории (panel/chatbot) */
+.riot-link-form {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin: 10px 0;
+}
+.riot-link-form input {
+    flex: 0 1 280px;
+    padding: 10px;
+    border: 1px solid var(--color-border, #ccc);
+    border-radius: 4px;
+    background: var(--color-bg-secondary, #fff);
+    color: var(--color-text, #333);
+    font: inherit;
+}
+.riot-link-form button {
+    padding: 10px 20px;
+    background-color: #4CAF50;
+    color: white;
+    border: none;
+    border-radius: 4px;
+    cursor: pointer;
+    font: inherit;
+}
+.command-category-locked {
+    color: #b8860b;
 }
 
 .references-grid {
@@ -2690,6 +2756,8 @@ q0ui-slider:not(:defined) { min-height: 28px; }
     min-width: 0;
     white-space: nowrap;
     margin-right: 14px;
+    /* Длинная подпись в узкой колонке обрезается, а не наезжает на тумблер. */
+    overflow: hidden;
 }
 
 .command-category-grid .toggle-label > span:first-child::after {

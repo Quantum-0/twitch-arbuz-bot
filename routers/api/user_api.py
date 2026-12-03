@@ -29,6 +29,7 @@ from routers.api.user.eventsub import router as eventsub_overlay_router
 from routers.api.user.likes import router as likes_router
 from routers.api.user.memealerts import router as memealerts_router
 from routers.api.user.overlay import router as overlay_router
+from routers.api.user.riot import router as riot_router
 from routers.api.user.search import router as search_router
 from routers.api.user.staff import router as staff_router
 from routers.api.user.stats import router as stats_router
@@ -48,6 +49,7 @@ from schemas.api import (
 from schemas.enums import FileStorageDir
 from services.memes import MemealertsService
 from services.moderation import ModerationService
+from services.riot_integration import RiotIntegrationService
 from services.s3 import FileStorage
 from services.sse_manager import SSEManager
 from services.stickers import StickersService
@@ -108,6 +110,7 @@ router.include_router(stats_router)
 router.include_router(staff_router)
 router.include_router(steam_router)
 router.include_router(telegram_router)
+router.include_router(riot_router)
 
 
 @router.get(
@@ -164,6 +167,20 @@ async def install_heat(
     return BoolResponseSchema(result=True)
 
 
+def _riot_settings_error(data: UpdateSettingsForm, user: User) -> JSONResponse | None:
+    """Команды Riot — закрытая бета и только при привязанном аккаунте (docs/riot.md)."""
+    if not any(field.startswith("enable_riot_") and getattr(data, field) for field in data.model_fields_set):
+        return None
+    if not RiotIntegrationService.in_beta(user.login_name):
+        return JSONResponse({"title": "Недоступно", "message": "Интеграция Riot пока в закрытом тесте."}, 403)
+    if user.riot is None:
+        return JSONResponse(
+            {"title": "Нужен Riot-аккаунт", "message": "Сначала привяжите Riot-аккаунт в разделе «Другие настройки»."},
+            400,
+        )
+    return None
+
+
 @router.post("/update_settings")
 @inject
 async def update_settings(
@@ -173,6 +190,9 @@ async def update_settings(
     twitch: Annotated[Twitch, Depends(Provide[Container.twitch])],
     user: Annotated[Any, Security(user_auth)],
 ):
+    riot_error = _riot_settings_error(data, user)
+    if riot_error is not None:
+        return riot_error
     for field in data.model_fields_set:
         value = getattr(data, field)
         if value is not None:

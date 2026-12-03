@@ -27,6 +27,14 @@ from .pants_stats import (
 )
 from .pasta import PastaCommand
 from .pat import PatCommand
+from .riot import (
+    RiotLastGameCommand,
+    RiotMainsCommand,
+    RiotMatchCommand,
+    RiotRankCommand,
+    RiotRecentCommand,
+    RiotTagCommand,
+)
 from .scratch import ScratchCommand
 from .steam import SteamCommand
 from .tail import TailCommand
@@ -64,6 +72,12 @@ __all__ = [
     "PantsChannelTopCommand",
     "PantsRatingCommand",
     "PastaCommand",
+    "RiotLastGameCommand",
+    "RiotMainsCommand",
+    "RiotMatchCommand",
+    "RiotRankCommand",
+    "RiotRecentCommand",
+    "RiotTagCommand",
     "PatCommand",
     "ScratchCommand",
     "SteamCommand",

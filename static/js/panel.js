@@ -684,6 +684,51 @@ function initActionButtons() {
         }
     });
 
+    // Riot: привязка по Riot ID и отвязка. Тумблеры команд живут в /panel/chatbot —
+    // после привязки их нужно включить там.
+    byId("riot-link-form")?.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const form = byId("riot-link-form");
+        const input = byId("riot-id-input");
+        const button = form.querySelector("button");
+        // Поиск аккаунта идёт по кластерам Riot и занимает секунды: второй Enter
+        // не должен отправлять параллельный запрос.
+        if (form.dataset.busy) return;
+        form.dataset.busy = "1";
+        if (button) button.disabled = true;
+        try {
+            const { ok, data } = await fetchNotify(
+                "/api/user/riot/link",
+                {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ riot_id: input.value.trim() }),
+                },
+                "Riot",
+            );
+            if (!ok) return;
+            input.value = "";
+            form.setAttribute("hidden", "");
+            byId("riot-rso-link")?.setAttribute("hidden", "");
+            byId("riot-unlink-btn")?.removeAttribute("hidden");
+            const line = byId("riot-status-line");
+            if (line) line.textContent = `Привязан: ${data?.riot_id ?? ""}`;
+        } finally {
+            delete form.dataset.busy;
+            if (button) button.disabled = false;
+        }
+    });
+
+    byId("riot-unlink-btn")?.addEventListener("click", async () => {
+        const { ok } = await fetchNotify("/api/user/riot/unlink", { method: "POST" }, "Riot");
+        if (!ok) return;
+        byId("riot-unlink-btn")?.setAttribute("hidden", "");
+        byId("riot-link-form")?.removeAttribute("hidden");
+        byId("riot-rso-link")?.removeAttribute("hidden");
+        const line = byId("riot-status-line");
+        if (line) line.textContent = "Riot-аккаунт не привязан.";
+    });
+
     document.querySelectorAll("[data-nav]").forEach((btn) => {
         btn.addEventListener("click", () => {
             window.location.href = btn.dataset.nav;
@@ -701,11 +746,16 @@ function initPanel() {
     initHeat();
     initActionButtons();
 
-    // Неудачная привязка Telegram: /panel?tg_link=failed (редирект из callback).
+    // Неудачная привязка через OAuth: /panel?<name>_link=failed (редирект из callback).
     const linkParams = new URLSearchParams(window.location.search);
-    if (linkParams.get("tg_link") === "failed") {
-        showNotification("Telegram", "Не удалось привязать Telegram-аккаунт. Попробуйте позже.", true);
-        linkParams.delete("tg_link");
+    const failedLinks = [
+        ["tg_link", "Telegram", "Не удалось привязать Telegram-аккаунт. Попробуйте позже."],
+        ["riot_link", "Riot", "Не удалось привязать Riot-аккаунт. Попробуйте позже."],
+    ];
+    for (const [param, title, message] of failedLinks) {
+        if (linkParams.get(param) !== "failed") continue;
+        showNotification(title, message, true);
+        linkParams.delete(param);
         const rest = linkParams.toString();
         window.history.replaceState({}, "", window.location.pathname + (rest ? `?${rest}` : ""));
     }
