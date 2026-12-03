@@ -11,8 +11,8 @@ from time import time
 
 from database.models import RiotAccount, TwitchUserSettings, User
 from schemas.twitch import ChatMessageWebhookEventSchema
-from services.riot import RiotAuthError, RiotError, RiotNotConfiguredError
-from services.riot_integration import RiotIntegrationService
+from services.riot import RiotAuthError, RiotError, RiotNotConfiguredError, RiotUnsupportedGameError
+from services.riot_integration import VALORANT_UNSUPPORTED_REPLY, RiotIntegrationService
 from twitch.chat.base.cooldown_command import SimpleCDCommand
 from twitch.state_manager import SMParam
 
@@ -37,6 +37,8 @@ class RiotCommand(SimpleCDCommand):
     rejected_reply = "Riot отклоняет ключ бота — стример, обновите ключ на /admin"
     # Ключа нет вовсе.
     unconfigured_reply = "Riot не настроен на стороне бота — стример, задайте ключ на /admin"
+    # Игра не поддерживается (VALORANT без ключа) — штатный ответ, а не сбой.
+    unsupported_reply = VALORANT_UNSUPPORTED_REPLY
 
     # Имя тумблера в TwitchUserSettings, включающего команду.
     setting: str
@@ -72,6 +74,9 @@ class RiotCommand(SimpleCDCommand):
             return "Riot-аккаунт не привязан :с"
         try:
             return await self._answer(account)
+        except RiotUnsupportedGameError:
+            # Это не сбой Riot: КД сбоя не ставим — следующая команда ответит сразу.
+            return self.unsupported_reply
         except RiotError as exc:
             await self._state_manager.set_state(
                 time(), channel=streamer.login_name, command=self._failure_key, param=SMParam.COOLDOWN

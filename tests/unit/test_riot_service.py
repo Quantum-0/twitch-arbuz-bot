@@ -29,6 +29,7 @@ from services.riot import (
     RiotRateLimitError,
     RiotService,
     RiotUnavailableError,
+    RiotUnsupportedGameError,
     region_for_platform,
 )
 from tests.unit.fixtures.fake_redis import FakeRedis
@@ -227,6 +228,73 @@ class TestKeyResolution:
         http_fake.queue.append(ok(ACCOUNT_BODY))
         await service.get_account(PUUID)
         assert http_fake.requests[0]["headers"]["X-Riot-Token"].startswith("RGAPI-tft0")
+
+
+class TestKeysPerGame:
+    """Ключ у Riot выдаётся на игру: RIOT_API_KEY_LOL / _TFT / _VAL, общего ключа может не быть."""
+
+    LOL_KEY = "RGAPI-lol00000000000000000000000000005"
+
+    @pytest.fixture
+    def lol_key_only(self, monkeypatch, service) -> str:  # noqa: ARG002 — service нужна ради порядка
+        """Общий ключ убран, есть только ключ LoL. ``service`` указан зависимостью: помеченные
+        ``usefixtures`` фикстеры pytest ставит раньше параметров теста, и без этого ``service``
+        вернул бы общий ключ."""
+        monkeypatch.setattr(settings.riot, "api_key", SecretStr(""))
+        monkeypatch.setattr(settings.riot, "api_key_lol", SecretStr(self.LOL_KEY))
+        for name in ("api_key_tft", "api_key_val"):
+            monkeypatch.setattr(settings.riot, name, SecretStr(""))
+        return self.LOL_KEY
+
+    @pytest.mark.usefixtures("lol_key_only")
+    async def test_valorant_without_key_is_unsupported(self, service, http_fake):
+        """Пустой RIOT_API_KEY_VAL — не «не настроено», а «игра не поддерживается»: ни одного запроса."""
+        assert not await service.is_configured(RiotGame.VAL)
+        for request in (
+            service.get_valorant_matchlist(PUUID, "eu"),
+            service.get_valorant_content("eu"),
+            service.get_platform_status(RiotGame.VAL, "eu"),
+        ):
+            with pytest.raises(RiotUnsupportedGameError) as caught:
+                await request
+            assert caught.value.game is RiotGame.VAL
+        assert http_fake.requests == []
+
+    @pytest.mark.usefixtures("lol_key_only")
+    async def test_other_game_without_key_stays_not_configured(self, service, http_fake):
+        with pytest.raises(RiotNotConfiguredError):
+            await service.get_tft_league_entries(PUUID, "ru")
+        assert http_fake.requests == []
+
+    async def test_own_game_is_requested_with_own_key(self, service, http_fake, lol_key_only):
+        http_fake.queue.append(ok([]))
+        assert await service.get_lol_league_entries(PUUID, "ru") == []
+        assert http_fake.requests[0]["headers"] == {"X-Riot-Token": lol_key_only}
+
+    async def test_common_key_still_covers_valorant(self, service, http_fake):
+        """Общий RIOT_API_KEY (или ручной ключ) действует на все игры — заглушка ни при чём."""
+        http_fake.queue.append(ok({"puuid": PUUID, "history": []}))
+        assert await service.get_valorant_matchlist(PUUID, "eu") is not None
+        assert http_fake.requests[0]["headers"] == {"X-Riot-Token": ENV_KEY}
+
+    async def test_placements_use_any_key_and_count_403_per_game(self, service, http_fake, lol_key_only):
+        """Платформы ищутся любым ключом — на игру своего может ещё не быть. Но 403 на TFT и 403
+        на VALORANT не должны вместе «доказывать», что общий для них ключ отклонён."""
+        forbidden = {"status": {"message": "Forbidden", "status_code": 403}}
+        http_fake.queue.extend([FakeResponse(403, forbidden), FakeResponse(403, forbidden)])
+
+        with pytest.raises(RiotForbiddenError):
+            await service.get_account_region(PUUID, RiotGame.TFT)
+        with pytest.raises(RiotForbiddenError):
+            await service.get_active_shard(PUUID)
+        assert [request["headers"] for request in http_fake.requests] == [{"X-Riot-Token": lol_key_only}] * 2
+        assert http_fake.requests[0]["url"].endswith(f"/riot/account/v1/region/by-game/tft/by-puuid/{PUUID}")
+        assert http_fake.requests[1]["url"].endswith(f"/riot/account/v1/active-shards/by-game/val/by-puuid/{PUUID}")
+
+        assert (await service.key_status()).rejected == ()
+        http_fake.queue.append(ok(ACCOUNT_BODY))
+        assert await service.get_account(PUUID) is not None
+        assert http_fake.requests[2]["headers"] == {"X-Riot-Token": lol_key_only}
 
 
 class TestCache:

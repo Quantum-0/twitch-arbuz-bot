@@ -13,8 +13,8 @@ from time import time
 from database.models import RiotAccount, TwitchUserSettings, User
 from schemas.enums import ChatterRole
 from schemas.twitch import ChatMessageWebhookEventSchema
-from services.riot import RiotError
-from services.riot_integration import RiotIntegrationService
+from services.riot import RiotError, RiotUnsupportedGameError
+from services.riot_integration import VALORANT_UNSUPPORTED_REPLY, RiotIntegrationService
 from twitch.chat.handlers.handlers import CommonMessagesHandler, HandlerResult
 from twitch.state_manager import SMParam
 from utils.chat_roles import classify_chatter
@@ -113,6 +113,9 @@ class RiotQuestionHandler(CommonMessagesHandler):
         await self._mark(streamer)
         try:
             answer = await self.answer(account)
+        except RiotUnsupportedGameError:
+            # Игра не поддерживается (VALORANT без ключа) — отвечаем заглушкой, КД остаётся.
+            answer = VALORANT_UNSUPPORTED_REPLY
         except RiotError as exc:
             await self._unmark(streamer)
             logger.info("Riot question %s on channel %s: %r", self.cooldown_key, streamer.login_name, exc)

@@ -36,6 +36,13 @@
    `cache:riot:api_key:override` в зашифрованном виде (Fernet), 30 дней, общий для всех игр;
 2. иначе `RIOT_API_KEY_LOL|TFT|VAL`, а если пусто — `RIOT_API_KEY`.
 
+- Ключей на игру может не быть: у Riot одна заявка — одна игра, поэтому рабочий набор —
+  `RIOT_API_KEY_LOL` и `RIOT_API_KEY_TFT` без общего ключа. Аккаунтные запросы (Riot ID →
+  PUUID, платформы) идут любым доступным ключом — первым из `LOL → TFT → VAL`.
+- VALORANT без ключа — «игра не поддерживается», а не «не настроено»: запрос с `game=VAL`
+  кидает `RiotUnsupportedGameError` ещё до кэша и сети. Personal-ключей для VALORANT Riot
+  не выдаёт; в чате ошибка становится заглушкой (docs/riot.md, «Доступ»).
+
 - Последний прочитанный ручной ключ держится в памяти процесса: если Redis недоступен,
   берётся он, а не ключ из `.env` (иначе сбой Redis молча подменял бы рабочий ключ).
 - Нечитаемая запись в Redis (сменился `FERNET_KEY`) игнорируется — берётся ключ из окружения.
@@ -55,11 +62,13 @@
 ## Запрос
 
 Все методы идут через `_request(game, host, path, params=…, cache_name=…, cache_ttl=…,
-negative_ttl=…, validate=…)`:
+negative_ttl=…, validate=…, scope_game=…)`:
 
-1. взять ключ; нет ключа — `RiotNotConfiguredError`. Проверить кэш.
+1. взять ключ; нет ключа — `RiotNotConfiguredError` (для `game=VAL` — `RiotUnsupportedGameError`).
+   Проверить кэш.
 2. для группы «отпечаток ключа:игра» активна пауза после отклонённого ключа — сразу
-   `RiotAuthError`, без сети;
+   `RiotAuthError`, без сети. Игра в группе — `scope_game`, если задан, иначе `game`: запросы
+   о платформах идут общим ключом, но считаются на свою игру;
 3. `_send`: занять слот в лимитере → GET (таймаут 5 с). Один повтор: при сетевой ошибке и
    5xx — через 0,5 с; при 429 — через `Retry-After`, если ждать недолго;
 4. `_process`: 200 — проверить схему (`validate`) **до** записи в кэш, положить JSON в кэш;
@@ -128,6 +137,7 @@ Redis через `services.cache.Cache`, ключ `cache:riot:<отпечато�
 | Класс | Когда | Что делает вызывающий |
 |---|---|---|
 | `RiotNotConfiguredError` | ключа нет вообще | «Riot не настроен» |
+| `RiotUnsupportedGameError` | у игры нет ключа — только VALORANT | заглушка «Valorant не поддерживается», не сбой |
 | `RiotNotFoundError` | 404 у метода, где это не норма (лига, списки) | «не найдено» |
 | `RiotAuthError` | 401; 403 на двух разных методах группы; активная пауза после них | «ключ не работает», показать в `/admin` |
 | `RiotForbiddenError` | 403 на отдельном методе: недоступен этому типу ключа | «функция пока недоступна» |
@@ -145,13 +155,15 @@ Redis через `services.cache.Cache`, ключ `cache:riot:<отпечато�
   отклонённый ключ относятся ко всему Riot); `get_account_by_riot_id`, `get_account`;
   `get_account_region(puuid, game, hosts)` и `get_active_shard(puuid, game, hosts)` — платформа
   LoL/TFT и шард VALORANT: сначала в кластере `hosts[0]` (где аккаунт нашёлся), потом в остальных.
+  Ключ — любой доступный (на игру своего может ещё не быть), счёт 403 — на игру (`scope_game`).
 - **LoL**: `get_lol_summoner`, `get_lol_league_entries`, `get_lol_live_game`,
   `get_top_masteries`, `get_lol_match_ids` (`cache_ttl` задаёт вызывающий), `get_lol_match`,
   `get_champion_rotations`.
 - **TFT**: `get_tft_summoner`, `get_tft_league_entries`, `get_tft_live_game`,
   `get_tft_match_ids`, `get_tft_match`.
 - **VALORANT** (заготовки, до production-ключа и RSO данные недоступны):
-  `get_valorant_content`, `get_valorant_matchlist`, `get_valorant_match`.
+  `get_valorant_content`, `get_valorant_matchlist`, `get_valorant_match` — без `RIOT_API_KEY_VAL`
+  все кидают `RiotUnsupportedGameError`.
 - **Служебные**: `get_platform_status`, `is_configured`, `key_status`, `set_runtime_key`,
   `clear_runtime_key`, `verify_api_key`, `forget_account`.
 

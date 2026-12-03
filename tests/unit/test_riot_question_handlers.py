@@ -16,7 +16,7 @@ import pytest
 from config import settings
 from database.models import TwitchUserSettings
 from schemas.twitch import ChatMessageWebhookEventSchema
-from services.riot import RiotUnavailableError
+from services.riot import RiotGame, RiotUnavailableError, RiotUnsupportedGameError
 from twitch.chat.commands.riot import (
     RiotLastGameCommand,
     RiotMainsCommand,
@@ -359,6 +359,17 @@ class TestAnswers:
 
         assert result is HandlerResult.SKIPED
         send_message_mock.assert_not_sent()
+
+    async def test_unsupported_game_answers_with_stub(self, state_manager, send_message_mock, service, streamer):
+        """VALORANT без ключа — не сбой: вопрос получает заглушку, КД на канал остаётся."""
+        service.party_text.side_effect = RiotUnsupportedGameError(RiotGame.VAL)
+        handler = _handler(RiotPartyHandler, state_manager, send_message_mock)
+
+        result = await handler.handle(streamer, _msg("с кем играешь?"))
+
+        assert result is HandlerResult.HANDLED
+        send_message_mock.assert_sent("@Viewer, К сожалению, на данный момент Valorant не поддерживается :с")
+        assert await handler.is_on_cooldown(streamer)
 
 
 class TestCooldown:

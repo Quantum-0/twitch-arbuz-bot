@@ -26,7 +26,14 @@ from schemas.riot import (
     RiotTftMatchInfo,
     RiotTftMatchParticipant,
 )
-from services.riot import RiotAuthError, RiotForbiddenError, RiotGame, RiotUnavailableError
+from services.riot import (
+    RiotAuthError,
+    RiotForbiddenError,
+    RiotGame,
+    RiotNotConfiguredError,
+    RiotUnavailableError,
+    RiotUnsupportedGameError,
+)
 from services.riot_integration import (
     LOL_TITLE,
     TFT_TITLE,
@@ -164,6 +171,7 @@ def riot():
         get_tft_match=AsyncMock(return_value=None),
         get_top_masteries=AsyncMock(return_value=[]),
         get_account=AsyncMock(return_value=None),
+        is_configured=AsyncMock(return_value=True),
     )
 
 
@@ -750,6 +758,94 @@ class TestOpggAndMains:
         account.lol_platform = None
         assert await service.mains_text(account) == "В LoL пока не играли"
         riot.get_top_masteries.assert_awaited_once()
+
+
+class TestKeysPerGame:
+    """Ключ у Riot выдаётся на игру (одна заявка — одна игра): игра без ключа не спрашивается."""
+
+    @staticmethod
+    def _keys(*games: RiotGame):
+        """``is_configured`` бота, у которого есть ключи только на эти игры."""
+        return lambda game: game in games
+
+    async def test_game_without_key_is_skipped(self, service, account, riot):
+        """TFT без ключа не спрашивается и не ломает ответ по LoL."""
+        riot.is_configured.side_effect = self._keys(RiotGame.LOL)
+        account.tft_platform = "ru"
+        riot.get_lol_league_entries.return_value = [
+            RiotLeagueEntry(queue_type="RANKED_SOLO_5x5", tier="GOLD", rank="IV", league_points=86)
+        ]
+
+        assert await service.rank_text(account) == "Ранг: Золото IV, 86 LP"
+        assert await service.recent_text(account) == "За последние 6 часов каток не было"
+        assert await service.last_game_text(account) == "Каток пока не было"
+        assert await service.match_text(account) == "Сейчас не в игре"
+        for unused in (riot.get_tft_league_entries, riot.get_tft_match_ids, riot.get_tft_live_game):
+            unused.assert_not_awaited()
+
+    async def test_account_without_any_key_is_not_configured(self, service, account, riot):
+        """Аккаунт играет в LoL, а ключа на LoL нет: команде нечем ответить — это «не настроено»."""
+        riot.is_configured.side_effect = self._keys()
+
+        for answer in (
+            service.rank_text,
+            service.recent_text,
+            service.last_game_text,
+            service.match_text,
+            service.party_text,
+            service.mains_text,
+        ):
+            with pytest.raises(RiotNotConfiguredError):
+                await answer(account)
+        for unused in (riot.get_lol_league_entries, riot.get_top_masteries, riot.get_lol_live_game):
+            unused.assert_not_awaited()
+        # «Что за игра» и категория не падают — ответ соберётся по Twitch и Steam
+        assert await service.live_game(account) is None
+        assert await service.live_title(account) is None
+
+    async def test_valorant_only_account_is_unsupported(self, service, account, riot):
+        """Из игр Riot аккаунт играет только в VALORANT, ключа на него нет: заглушка на любой запрос."""
+        account.lol_platform = None
+        riot.is_configured.side_effect = self._keys()
+
+        for answer in (
+            service.rank_text,
+            service.opgg_text,
+            service.match_text,
+            service.recent_text,
+            service.mains_text,
+            service.last_game_text,
+            service.party_text,
+        ):
+            with pytest.raises(RiotUnsupportedGameError):
+                await answer(account)
+        for unused in (
+            riot.get_lol_league_entries,
+            riot.get_tft_league_entries,
+            riot.get_top_masteries,
+            riot.get_lol_live_game,
+            riot.get_account,
+        ):
+            unused.assert_not_awaited()
+        # «Что за игра» и категория ответят по Twitch — без ошибки
+        assert await service.live_game(account) is None
+        assert await service.live_title(account) is None
+
+    async def test_stub_only_for_valorant_without_key(self, service, account, riot):
+        """Ключ на VALORANT появился, аккаунт играет в LoL или без игр Riot вовсе — заглушки нет."""
+        unranked = "Ранга нет — в этом сезоне без ранговых игр"
+
+        account.lol_platform = None
+        riot.is_configured.return_value = True
+        assert await service.rank_text(account) == unranked
+
+        account.lol_platform = "ru"
+        riot.is_configured.side_effect = self._keys(RiotGame.LOL)
+        assert await service.rank_text(account) == unranked
+
+        account.lol_platform = None
+        account.val_shard = None
+        assert await service.match_text(account) == "Сейчас не в игре"
 
 
 def test_in_beta(monkeypatch):

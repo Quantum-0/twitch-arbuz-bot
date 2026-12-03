@@ -40,6 +40,7 @@ from services.riot import (
     RiotNotConfiguredError,
     RiotRateLimitError,
     RiotService,
+    RiotUnsupportedGameError,
 )
 from services.riot_static import (
     KIND_ACCUSATIVE,
@@ -58,6 +59,9 @@ logger = logging.getLogger(__name__)
 
 LOL_TITLE = "League of Legends"
 TFT_TITLE = "Teamfight Tactics"
+# Ответ в чат на любую команду и вопрос, пока VALORANT не поддерживается: personal-ключей
+# для него Riot не выдаёт, а данные игрока — только после RSO (docs/riot-api.md, 3.4).
+VALORANT_UNSUPPORTED_REPLY = "К сожалению, на данный момент Valorant не поддерживается :с"
 
 # Флаги команд Riot в TwitchUserSettings (сбрасываются при отвязке аккаунта).
 RIOT_FLAGS: tuple[str, ...] = (
@@ -128,6 +132,17 @@ class _Agg:
 class _LastGame:
     started_at: datetime
     text: str
+
+
+@dataclass(frozen=True)
+class _Games:
+    """Игры аккаунта, которые бот может спросить: платформа известна и есть ключ."""
+
+    lol: bool
+    tft: bool
+    # Игра, из-за которой ответить нечем: VALORANT — единственная игра аккаунта и ключа на неё
+    # нет («не поддерживается»); LoL/TFT — когда нет ключа ни на одну игру аккаунта.
+    blocked: RiotGame | None
 
 
 def parse_riot_id(text: str) -> tuple[str, str] | None:
@@ -328,6 +343,45 @@ class RiotIntegrationService:
             logger.debug("Riot request skipped: %r", exc)
             return None
 
+    # ── Игры аккаунта и ключи на них ──────────────────────────────────────────
+
+    async def _games(self, account: RiotAccount) -> _Games:
+        """Какие игры аккаунта бот может спросить.
+
+        Ключ у Riot выдаётся на игру (одна заявка — одна игра), поэтому игра без ключа не
+        спрашивается: ответ собирается по остальным. Платформы при этом известны все — их
+        ищет любой доступный ключ, так что ключ, заданный позже, подхватывается без перепривязки.
+        """
+        lol = account.lol_platform is not None
+        tft = account.tft_platform is not None
+        if lol and not await self._riot.is_configured(RiotGame.LOL):
+            lol = False
+        if tft and not await self._riot.is_configured(RiotGame.TFT):
+            tft = False
+        blocked = None
+        if not (lol or tft):
+            if account.lol_platform is not None:
+                blocked = RiotGame.LOL
+            elif account.tft_platform is not None:
+                blocked = RiotGame.TFT
+            elif account.val_shard is not None and not await self._riot.is_configured(RiotGame.VAL):
+                # В LoL и TFT аккаунт не играет: из игр Riot остаётся только VALORANT.
+                blocked = RiotGame.VAL
+        return _Games(lol, tft, blocked)
+
+    @staticmethod
+    def _require_supported(games: _Games) -> None:
+        """VALORANT без ключа не поддерживается — выполнить команду или вопрос нечем."""
+        if games.blocked is RiotGame.VAL:
+            raise RiotUnsupportedGameError(RiotGame.VAL)
+
+    @classmethod
+    def _require_configured(cls, games: _Games) -> None:
+        """Для команд, которым без ключа нечего показать: нужен ключ хотя бы на одну игру."""
+        cls._require_supported(games)
+        if games.blocked is not None:
+            raise RiotNotConfiguredError("Нет ключа Riot API ни для одной игры аккаунта")
+
     # ── Привязка ──────────────────────────────────────────────────────────────
 
     async def link_by_riot_id(self, db: AsyncSession, user: User, riot_id: str) -> LinkResult:
@@ -490,17 +544,23 @@ class RiotIntegrationService:
     async def live_game(self, account: RiotAccount) -> LiveGame | None:
         """Игра, идущая прямо сейчас: LoL, затем TFT. ``None`` — не в игре.
 
-        Стримера в списке участников находим по PUUID: Riot отдаёт всех игроков обеих
-        команд, порядок не гарантирован.
+        Игры, которые бот спросить не может (нет ключа; одна только VALORANT), — как будто
+        нет: «что за игра» ответит по Twitch. Стримера в списке участников находим по PUUID:
+        Riot отдаёт всех игроков обеих команд, порядок не гарантирован.
         """
-        if account.lol_platform:
-            raw = await self._riot.get_lol_live_game(account.puuid, account.lol_platform)
+        return await self._live_game(account, await self._games(account))
+
+    async def _live_game(self, account: RiotAccount, games: _Games) -> LiveGame | None:
+        lol = account.lol_platform if games.lol else None
+        tft = account.tft_platform if games.tft else None
+        if lol:
+            raw = await self._riot.get_lol_live_game(account.puuid, lol)
             if raw is not None:
                 game = self._lol_game(raw, account.puuid)
                 if game is not None:
                     return game
-        if account.tft_platform:
-            raw = await self._riot.get_tft_live_game(account.puuid, account.tft_platform)
+        if tft:
+            raw = await self._riot.get_tft_live_game(account.puuid, tft)
             if raw is not None:
                 game = await self._tft_game(raw, account.puuid)
                 if game is not None:
@@ -572,7 +632,9 @@ class RiotIntegrationService:
 
     async def party_text(self, account: RiotAccount) -> str | None:
         """«Играем с @a, @b и @c» — только тиммейты, привязанные к боту."""
-        game = await self.live_game(account)
+        games = await self._games(account)
+        self._require_configured(games)
+        game = await self._live_game(account, games)
         if game is None:
             return "Сейчас не в игре"
         if game.game is RiotGame.TFT:
@@ -589,10 +651,12 @@ class RiotIntegrationService:
 
     async def rank_text(self, account: RiotAccount) -> str:
         """Официальный ранг LoL и TFT — ровно как у Riot, без расчётов."""
+        games = await self._games(account)
+        self._require_configured(games)
         lol = tft = ""
-        if account.lol_platform:
+        if games.lol and account.lol_platform:
             lol = lol_rank_text(await self._riot.get_lol_league_entries(account.puuid, account.lol_platform))
-        if account.tft_platform:
+        if games.tft and account.tft_platform:
             tft = tft_rank_text(await self._riot.get_tft_league_entries(account.puuid, account.tft_platform))
         if lol and tft:
             return f"Ранг: LoL — {lol}; TFT — {tft}"
@@ -604,6 +668,8 @@ class RiotIntegrationService:
 
     async def opgg_text(self, account: RiotAccount) -> str:
         """Riot ID и ссылка на профиль op.gg (имя и тег обновляются, если сменились)."""
+        # Ссылка собирается без запросов к данным игры, так что хватит и «игра поддерживается».
+        self._require_supported(await self._games(account))
         account = await self.refresh_riot_id(account)
         if not account.game_name or not account.tag_line:
             return "У аккаунта нет Riot ID — профиль недоступен"
@@ -641,16 +707,20 @@ class RiotIntegrationService:
         return text
 
     async def match_text(self, account: RiotAccount) -> str:
-        game = await self.live_game(account)
+        games = await self._games(account)
+        self._require_configured(games)
+        game = await self._live_game(account, games)
         if game is None:
             return "Сейчас не в игре"
         return await self._live_text(game, with_title=False)
 
     async def recent_text(self, account: RiotAccount) -> str:
         """Статистика за последние 6 часов по режимам."""
+        games = await self._games(account)
+        self._require_configured(games)
         since = (int(time.time()) - RECENT_WINDOW_SECONDS) // RECENT_WINDOW_STEP * RECENT_WINDOW_STEP
         lol = tft = ""
-        if account.lol_platform:
+        if games.lol and account.lol_platform:
             ids = await self._safe(
                 self._riot.get_lol_match_ids(
                     account.puuid, account.lol_platform, count=RECENT_MATCH_LIMIT, start_time=since
@@ -660,7 +730,7 @@ class RiotIntegrationService:
                 *(self._safe(self._riot.get_lol_match(match_id, account.lol_platform)) for match_id in ids or [])
             )
             lol = lol_recent_text([m for m in matches if isinstance(m, RiotMatch)], account.puuid)
-        if account.tft_platform:
+        if games.tft and account.tft_platform:
             ids = await self._safe(
                 self._riot.get_tft_match_ids(
                     account.puuid, account.tft_platform, count=RECENT_MATCH_LIMIT, start_time=since
@@ -679,6 +749,7 @@ class RiotIntegrationService:
         return "За последние 6 часов каток не было"
 
     async def mains_text(self, account: RiotAccount) -> str:
+        self._require_configured(await self._games(account))
         if not account.lol_platform:
             return "В LoL пока не играли"
         masteries = await self._riot.get_top_masteries(account.puuid, account.lol_platform, count=MASTERY_TOP)
@@ -728,12 +799,14 @@ class RiotIntegrationService:
         return None
 
     async def last_game_text(self, account: RiotAccount) -> str:
+        games = await self._games(account)
+        self._require_configured(games)
         candidates: list[_LastGame] = []
-        if account.lol_platform:
+        if games.lol:
             last = await self._last_lol(account)
             if last is not None:
                 candidates.append(last)
-        if account.tft_platform:
+        if games.tft:
             last = await self._last_tft(account)
             if last is not None:
                 candidates.append(last)

@@ -136,6 +136,18 @@ class RiotNotConfiguredError(RiotError):
     """Ключ не задан ни в окружении, ни вручную."""
 
 
+class RiotUnsupportedGameError(RiotError):
+    """Игра не поддерживается: ключа на неё нет, и это штатное состояние, а не сбой настройки.
+
+    Для LoL и TFT отсутствие ключа — ошибка настройки (``RiotNotConfiguredError``), а для
+    VALORANT — норма: personal-ключей для него Riot не выдаёт, данные игрока — только после RSO.
+    """
+
+    def __init__(self, game: RiotGame) -> None:
+        super().__init__(f"Игра не поддерживается: нет ключа ({game.value})")
+        self.game = game
+
+
 class RiotNotFoundError(RiotError):
     """404: аккаунт, матч или текущая игра не найдены."""
 
@@ -578,6 +590,7 @@ class RiotService:
         cache_ttl: int = 0,
         negative_ttl: int | None = None,
         validate: Callable[[Any], Any] | None = None,
+        scope_game: RiotGame | None = None,
     ) -> Any:
         """GET ``https://{host}.api.riotgames.com{path}`` с кэшем и лимитером.
 
@@ -586,9 +599,15 @@ class RiotService:
         :param negative_ttl: срок ошибки 404/403; по умолчанию минута, если ответ кэшируется.
         :param validate: проверка схемы ответа **до** записи в кэш — «кривой» 200 не должен
             держаться в кэше полные TTL.
+        :param scope_game: в чьём счёте держать 403 и паузу отклонённого ключа, когда ключ взят
+            общий (``game=None``). Запрос про игру X не должен вместе с запросом про игру Y
+            «доказывать», что общий ключ отклонён: у ключей заявка на игру своя.
         """
         key = await self._api_key(game)
         if not key:
+            if game is RiotGame.VAL:
+                # Не «не настроено», а «не поддерживается»: для VALORANT это штатное состояние.
+                raise RiotUnsupportedGameError(RiotGame.VAL)
             raise RiotNotConfiguredError("Ключ Riot API не задан")
         fingerprint = self._fingerprint(key)
         cache_key = self._cache_key(fingerprint, cache_name) if cache_name else ""
@@ -598,7 +617,7 @@ class RiotService:
             if cached is not _MISS:
                 return cached
 
-        scope = self._scope(fingerprint, game)
+        scope = self._scope(fingerprint, scope_game if scope_game is not None else game)
         paused = self._auth_paused.get(scope)
         if paused is not None and time.monotonic() < paused[0]:
             raise RiotAuthError(paused[1])
@@ -834,11 +853,17 @@ class RiotService:
         puuid: str,
         hosts: Sequence[str],
         model: type[ModelT],
+        scope_game: RiotGame | None = None,
     ) -> ModelT | None:
         """Платформа/шард аккаунта: искать по кластерам ``hosts``, пока не найдётся.
 
         ``None`` — аккаунт в игру не играл (404 везде). «Нет на этом кластере» кэшируем
         надолго: повторная привязка не должна ходить в Riot по четыре раза за игру.
+
+        Ключ берём любой доступный: платформы нужны все, даже те, на игру которых ключа ещё
+        нет — иначе ключ, появившийся позже, потребовал бы перепривязки аккаунта. Счёт 403
+        при этом ведём на игру (``scope_game``): 403 на чужой игре не останавливает аккаунтные
+        запросы этим же ключом.
         """
         path = {
             "region": f"/riot/account/v1/region/by-game/{game}/by-puuid/{quote(puuid, safe='')}",
@@ -854,6 +879,7 @@ class RiotService:
                     cache_ttl=TTL_REGION,
                     negative_ttl=NEGATIVE_TTL_PLACEMENT,
                     validate=self._validator(model, kind),
+                    scope_game=scope_game,
                 )
             except RiotNotFoundError:
                 continue
@@ -867,7 +893,7 @@ class RiotService:
         hosts: Sequence[str] = (DEFAULT_ACCOUNT_HOST,),
     ) -> RiotAccountRegion | None:
         """Активная платформа LoL/TFT у аккаунта; ``None`` — аккаунт в игру не играл."""
-        region = await self._account_placement("region", game.value, puuid, hosts, RiotAccountRegion)
+        region = await self._account_placement("region", game.value, puuid, hosts, RiotAccountRegion, game)
         return region if region is not None and region.region else None
 
     async def get_active_shard(
@@ -877,7 +903,8 @@ class RiotService:
         hosts: Sequence[str] = (DEFAULT_ACCOUNT_HOST,),
     ) -> RiotActiveShard | None:
         """Активный шард VALORANT/LoR/2XKO у аккаунта; ``None`` — не играло."""
-        shard = await self._account_placement("shard", game, puuid, hosts, RiotActiveShard)
+        scope_game = RiotGame.VAL if game == RiotGame.VAL.value else None
+        shard = await self._account_placement("shard", game, puuid, hosts, RiotActiveShard, scope_game)
         return shard if shard is not None and shard.active_shard else None
 
     # --- LoL ---

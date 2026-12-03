@@ -5,7 +5,7 @@
 
 Проверено по официальным страницам Riot **30.11.2026**. Цитаты даны на языке оригинала,
 чтобы их можно было найти поиском. Всё, что помечено «наблюдение», получено живыми
-запросами на development-ключе; остальное взято из документации.
+запросами на development-ключе или на портале разработчика; остальное взято из документации.
 
 - [1. Ключи](#1-ключи)
 - [2. Как получить ключ](#2-как-получить-ключ)
@@ -48,7 +48,8 @@
   1 second to both the NA and EUW League of Legends endpoints simultaneously».
 
 Для нашего сервиса: закрытая бета на personal-ключе (allowlist логинов), публичный запуск —
-только после production-ключа.
+только после production-ключа. Заявки на personal-ключ поданы на LoL и TFT; риск по TFT —
+в разделе 3.4 («Следствие для personal-ключа»).
 
 ## 2. Как получить ключ
 
@@ -59,11 +60,25 @@
 
 1. Войти на https://developer.riotgames.com/.
 2. «click the Register Product button», выбрать личный проект.
-3. Заполнить подробное описание продукта.
-4. Создать заявку на игру и получить ключ. Верификация сайта не требуется.
+3. Заполнить форму «New Product Application» (поля — с самой формы, наблюдение 30.11.2026):
+   Product Name*, Product Description*, Product Group*, Product URL, Product Game Focus*.
+4. Создать заявку на игру и получить ключ. Верификация сайта не требуется. По документации
+   заявку после отправки смотрит Developer Relations («If everything is in order, we'll approve
+   your product»); срок рассмотрения personal-заявок не указан — по наблюдению LoL-заявка
+   одобрена сразу после отправки.
+
+| Поле | Что указываем |
+|---|---|
+| Product Name* | по продукту на игру: `Quantum0's Bot (League of Legends)`, `Quantum0's Bot (Teamfight Tactics)` |
+| Product Description* | готовый текст из раздела 2.3. Поле обрезает всё после **1500 знаков** |
+| Product Group* | Default Group |
+| Product URL | `https://bot.quantum0.ru` (необязательное) |
+| Product Game Focus* | одна игра: «If your product supports multiple games, you should register your product once for each game» |
 
 Personal-ключи есть для LoL и TFT. Для VALORANT их нет: «personal keys are not offered for
-VALORANT … personal key applications requesting VALORANT access will not be approved».
+VALORANT … personal key applications requesting VALORANT access will not be approved». Заявки
+поданы на LoL и на TFT; про TFT-фичи в списке неодобряемых сценариев и решение по этому поводу —
+раздел 3.4.
 
 ### 2.2 Production-ключ
 
@@ -125,6 +140,46 @@ notes». Один клиент на продукт, игры запрашива�
 - Открыть сайт ревьюеру: страница привязки аккаунта, примеры ответов команд, `/agreement`,
   `/privacy`, дисклеймер.
 
+**Готовое описание для personal-ключа (LoL)** — вставляется в Product Description как есть
+(1470 знаков при лимите 1500). Riot требует поддерживать описание в актуальном виде: «You must
+make sure its description and metadata are kept up to date with the current version of your
+product» ([docs/lol](https://developer.riotgames.com/docs/lol), Developer API Policy →
+Registration) — при изменении Riot-фич правим и этот блок, и описание на портале.
+
+```text
+Quantum0's Bot is a free Twitch chat bot. For League of Legends the streamer links their own Riot account by entering their Riot ID on the site (ACCOUNT-V1 by-riot-id → PUUID); unlinking deletes the data. Viewers then ask in chat about the streamer's own play (showing (self) player stats); no other players can be looked up.
+
+APIs used (for that PUUID only):
+- LEAGUE-V4 entries/by-puuid — !rank: official tier, division, LP, wins/losses. No MMR/ELO is calculated.
+- SPECTATOR-V5 active-games/by-summoner — !match: queue, elapsed time and champions of both teams — only what the streamer sees on screen (opponents only after game start); no nicknames, ranks, runes, spells.
+- CHAMPION-MASTERY-V4 champion-masteries/by-puuid/top — !champions: top champions by mastery.
+- MATCH-V5 matches/by-puuid/ids, matches/{matchId} — !recent (own last-6-hour matches by queue with wins) and !last (queue, win/loss, champion, KDA, duration); custom/practice/tutorial games are never shown.
+"Who are you playing with?" names only teammates who linked their account to the bot.
+
+Stored: only the streamer's PUUID, Riot ID and platform. Rank and match data (incl. other players') is only cached, max 6 hours. Riot disclaimer: in the site's Riot sections.
+Terms: https://bot.quantum0.ru/agreement · Privacy: https://bot.quantum0.ru/privacy
+
+Status: complete, not public — allowlist only (my channel + invited streamers); proof of concept before a production key request. Demo on request.
+```
+
+**Готовое описание для personal-ключа (TFT)** — 1487 знаков. Текущая игра в тексте указана
+намеренно: пока `!матч` и категория канала её показывают, описание обязано совпадать с продуктом.
+
+```text
+Quantum0's Bot is a free Twitch chat bot; this application covers its Teamfight Tactics part (LoL approved separately). The streamer links their own Riot account by entering their Riot ID on the site (ACCOUNT-V1 by-riot-id → PUUID, region/by-game/tft); unlinking deletes the data. Viewers then ask in chat about the streamer's own play — showing (self) player stats. No other players can be looked up.
+
+APIs used (for that PUUID only):
+- TFT-LEAGUE-V1 by-puuid — !rank: official tier, division, LP per ranked queue, exactly as returned. No MMR/ELO is calculated.
+- TFT-MATCH-V1 matches/by-puuid/ids, matches/{matchId} — !recent (own last-6-hour matches: count and top-4 finishes) and !last (queue and placement of the last finished game).
+- SPECTATOR-TFT-V5 active-games/by-puuid — !match: queue name and elapsed time of the streamer's own current game; also drives the Twitch category helper.
+Nothing about opponents or the lobby is shown: no players, comps, units, augments or advice. "Who are you playing with?" names nobody in TFT.
+
+Stored: only the streamer's PUUID, Riot ID and platform. Rank, match and current-game data (incl. other players') is only cached, max 6 hours. Riot disclaimer: in the site's Riot sections.
+Terms: https://bot.quantum0.ru/agreement · Privacy: https://bot.quantum0.ru/privacy
+
+Status: complete, not public — allowlist only (my channel + invited streamers); proof of concept before a production key request (RSO linking planned with it). Demo on request.
+```
+
 ## 3. Требования Riot к продукту
 
 Источники: [General Policies](https://developer.riotgames.com/policies/general) (обновлены
@@ -183,6 +238,19 @@ notes». Один клиент на продукт, игры запрашива�
 | LoL | «Personal sites», «School projects», «Creating a proof of concept for a Production Key request» | Showing (self) player stats; tournaments; training tools со своей историей матчей; LFG; оверлеи со статикой; aggregate stats без конкретных игроков; официальные лестницы | win rates для Augments и Arena-предметов; «any game-session-specific information that would be previously unknown to the player»; приложения, решающие за игрока |
 | TFT | То же | **С RSO:** Showing (self) player stats; tournaments; training tools; LFG; оверлеи со статикой. **Без RSO:** aggregate stats; официальные лестницы | «Scouting - tracking the champions opponents have on their boards»; «dynamic, real-time information»; обход skill test; решения за игрока |
 | VALORANT | «Personal Key Applications are currently not supported» | С opt-in: Showing player stats; «Apps to assist live streaming, such as pulling player stats»; турниры; training tools; LFG. Без opt-in: aggregate stats; официальные лестницы | «Scouting, which is seeing an opponents stats before a match starts»; «Apps that are not public and are designed for personal use only»; оверлеи с real-time данными |
+
+Следствие для personal-ключа: одобренные сценарии personal-ключей — только «Personal sites»,
+«School projects», «Creating a proof of concept for Production Key request»
+([docs/lol](https://developer.riotgames.com/docs/lol#game-policy),
+[docs/tft](https://developer.riotgames.com/docs/tft#game-policy), Game Policy), на портале к ним
+добавлены «bots for streaming sites, boards, voice com servers, etc.». LoL-часть бота подходит:
+«Showing (self) player stats» — одобренный сценарий. Для TFT он указан только как «requiring RSO
+integration», а RSO без production-ключа недоступен (раздел 7); текущая игра TFT — «Apps that
+provide dynamic, real-time information» из списка неодобряемых. **Решение владельца:** заявка на
+TFT подана на personal-ключ с честным описанием всего, включая текущую игру (раздел 2.3) —
+закрытая бета, только собственные данные стримера, ничего о соперниках. Если Riot возразит или
+перед production-заявкой: текущую игру TFT (`!матч`, категория канала) убираем, привязку
+переводим на RSO.
 
 Целостность игры (все игры):
 
@@ -522,4 +590,7 @@ placement». Для `RANKED_TFT_TURBO` вместо них `ratedTier` (ORANGE, 
 - **op.gg**: ссылка вида `https://op.gg/ru/lol/summoners/ru/Eat%20Me%20OwO-MEOW` (платформа `ru`,
   наблюдение — 200). Слаги остальных платформ в таблице `OPGG_PLATFORM_SLUG` не проверялись живьём.
 - **RSO** нельзя проверить до выдачи клиента; сценарий реализован по документации.
-- **Форма заявки** на портале и точные названия статусов в документации не описаны.
+- **Форма заявки**: поля «New Product Application» и лимит описания — в разделе 2.1 (наблюдение);
+  точные названия статусов заявки в документации не описаны.
+- **Personal-заявка LoL** одобрена сразу после отправки, без видимого ревью (наблюдение
+  30.11.2026). Что Riot при этом проверяет, из документации не следует.

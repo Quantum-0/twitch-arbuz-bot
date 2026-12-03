@@ -225,6 +225,7 @@ class RiotSettings(BaseSettings):
     # Ключи на игру (у Riot одна заявка = одна игра); пустой — берётся api_key.
     api_key_lol: SecretStr = SecretStr("")
     api_key_tft: SecretStr = SecretStr("")
+    # Личных ключей на VALORANT Riot не выдаёт: пустой ключ — норма, бот отвечает заглушкой.
     api_key_val: SecretStr = SecretStr("")
     # Riot Sign On — только для production-ключей. Без client_id кнопка входа скрыта.
     rso_client_id: str | None = None

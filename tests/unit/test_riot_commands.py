@@ -13,11 +13,20 @@ import twitch.chat.commands.riot as riot_commands_pkg
 from config import settings
 from database.models import TwitchUserSettings
 from schemas.twitch import ChatMessageWebhookEventSchema
-from services.riot import RiotAuthError, RiotNotConfiguredError, RiotRateLimitError, RiotUnavailableError
+from services.riot import (
+    RiotAuthError,
+    RiotGame,
+    RiotNotConfiguredError,
+    RiotRateLimitError,
+    RiotUnavailableError,
+    RiotUnsupportedGameError,
+)
+from services.riot_integration import VALORANT_UNSUPPORTED_REPLY
 from twitch.chat.base.base_command import Command
 from twitch.chat.command_manager import CommandsManager
 from twitch.chat.commands.riot import (
     RIOT_COMMAND_NAMES,
+    RiotCommand,
     RiotLastGameCommand,
     RiotMainsCommand,
     RiotMatchCommand,
@@ -25,11 +34,13 @@ from twitch.chat.commands.riot import (
     RiotRecentCommand,
     RiotTagCommand,
 )
+from twitch.state_manager import SMParam
 
 ACCOUNT = SimpleNamespace(puuid="puuid-streamer")
 UNAVAILABLE = "Riot сейчас не отвечает — попробуйте чуть позже"
 REJECTED = "Riot отклоняет ключ бота — стример, обновите ключ на /admin"
 UNCONFIGURED = "Riot не настроен на стороне бота — стример, задайте ключ на /admin"
+UNSUPPORTED = "К сожалению, на данный момент Valorant не поддерживается :с"
 
 
 @pytest.fixture(autouse=True)
@@ -121,6 +132,11 @@ class TestDefinitions:
         """RIOT_COMMAND_NAMES — из него /cmdlist понимает, что канал показывает Riot-команды."""
         assert RIOT_COMMAND_NAMES == {spec.name for spec in SPECS}
 
+    def test_stub_text(self):
+        """Текст заглушки — точная формулировка; тот же текст шлют обработчики вопросов."""
+        assert VALORANT_UNSUPPORTED_REPLY == UNSUPPORTED
+        assert RiotCommand.unsupported_reply == UNSUPPORTED
+
     def test_aliases_are_unique(self):
         """Менеджер команд складывает все алиасы в одно множество — коллизий быть не должно."""
         seen: set[str] = set()
@@ -178,6 +194,28 @@ class TestAnswers:
         await command.handle(streamer, _msg("!ранг"))
         send_message_mock.assert_sent("Ранг: Золото IV, 86 LP (34W/49L)")
         assert service.rank_text.await_count == 2
+
+    @pytest.mark.parametrize("spec", SPECS, ids=SPEC_IDS)
+    async def test_unsupported_game_answers_with_stub(self, state_manager, send_message_mock, service, streamer, spec):
+        """VALORANT без ключа — не сбой: любая команда отвечает заглушкой."""
+        getattr(service, spec.method).side_effect = RiotUnsupportedGameError(RiotGame.VAL)
+
+        await _command(spec.command, state_manager, send_message_mock).handle(streamer, _msg("!x"))
+
+        send_message_mock.assert_sent(UNSUPPORTED)
+
+    async def test_unsupported_game_is_not_a_riot_failure(self, state_manager, send_message_mock, service, streamer):
+        """Заглушка — штатный ответ: КД сбоя Riot не ставится."""
+        service.rank_text.side_effect = RiotUnsupportedGameError(RiotGame.VAL)
+        command = _command(RiotRankCommand, state_manager, send_message_mock)
+
+        await command.handle(streamer, _msg("!ранг"))
+
+        send_message_mock.assert_sent(UNSUPPORTED)
+        failure = await state_manager.get_state(
+            channel="streamer", command="riot_rank_riot_failure", param=SMParam.COOLDOWN
+        )
+        assert failure is None
 
     async def test_failure_cooldown_stops_spam(self, state_manager, send_message_mock, service, streamer):
         """Пока Riot лежит, каждый вызов не ходит в Riot и не строчит в чат."""
