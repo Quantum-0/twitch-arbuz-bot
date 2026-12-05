@@ -1,3 +1,4 @@
+import logging
 import time
 from collections.abc import Callable
 from decimal import Decimal
@@ -6,6 +7,7 @@ from typing import Annotated
 import sqlalchemy as sa
 from dependency_injector.wiring import Provide, inject
 from fastapi import APIRouter, Depends, HTTPException, Query, Security
+from redis import asyncio as aioredis
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,21 +18,29 @@ from dependencies import get_db
 from routers.security_helpers import admin_auth, staff_auth, user_auth
 from schemas.api import (
     AdminBalanceResponseSchema,
+    AdminCacheGroupSchema,
+    AdminCacheResetRequestSchema,
+    AdminCacheResetResponseSchema,
+    AdminCacheResetResultSchema,
+    AdminCacheStatsResponseSchema,
     AdminDepositRequestSchema,
     AdminDepositResponseSchema,
     FlowVizResponseSchema,
     HealthcheckResponseSchema,
 )
 from schemas.enums import BalanceOperationAction, BalanceOperationType
+from services import cache_reset
 from services.healthcheck import run_healthchecks
 from services.live_metrics import live_metrics
 from services.mqtt import MQTTClient
+from services.redis_state_manager import RedisStateManager
 from services.sse_manager import SSEManager
 from services.statistics import StatisticsService
 from twitch.chat.bot import ChatBot
 from twitch.client.twitch import Twitch
 
 router = APIRouter(prefix="/admin", tags=["Admin API"])
+logger = logging.getLogger(__name__)
 
 MAX_BALANCE = Decimal("1000.00")
 MAX_DEPOSIT_PER_CALL = Decimal("500.00")
@@ -116,6 +126,89 @@ async def send_message(
         raise HTTPException(status_code=404, detail="User not found")
 
     await chat_bot.send_message(res, message)
+
+
+@router.get("/cache/stats")
+@inject
+async def cache_stats(
+    redis: Annotated[Redis, Depends(Provide[Container.redis])],
+    state_manager: Annotated[RedisStateManager, Depends(Provide[Container.state_manager])],
+    chat_bot: Annotated[ChatBot, Depends(Provide[Container.chat_bot])],
+    _: Annotated[None, Security(admin_auth)],
+    __: Annotated[None, Security(user_auth)],
+    channel: Annotated[str | None, Query(pattern=r"^[a-zA-Z0-9_]{1,64}$")] = None,
+    user: Annotated[str | None, Query(pattern=r"^[a-zA-Z0-9_]{1,64}$")] = None,
+) -> AdminCacheStatsResponseSchema:
+    """Сколько записей лежит в каждой сбрасываемой группе (счётчики на /admin, docs/redis.md).
+
+    ``channel``/``user`` — области стейта: для них считаются группы «по каналу» и
+    «по пользователю». Ничего не меняет.
+    """
+    try:
+        stats = await cache_reset.get_stats(
+            redis,
+            state_manager,
+            chat_bot,
+            channel=channel.lower() if channel else None,
+            user=user.lower() if user else None,
+        )
+    except aioredis.RedisError as e:
+        raise _cache_unavailable(e) from e
+    return AdminCacheStatsResponseSchema(
+        groups=[
+            AdminCacheGroupSchema(
+                id=group.id, title=group.title, count=stats.counts[group.id], needs_scope=group.needs_scope
+            )
+            for group in cache_reset.GROUPS
+        ],
+        other_keys=stats.other,
+        total_keys=stats.total,
+    )
+
+
+@router.post("/cache/reset")
+@inject
+async def cache_reset_selected(
+    redis: Annotated[Redis, Depends(Provide[Container.redis])],
+    state_manager: Annotated[RedisStateManager, Depends(Provide[Container.state_manager])],
+    chat_bot: Annotated[ChatBot, Depends(Provide[Container.chat_bot])],
+    _: Annotated[None, Security(admin_auth)],
+    __: Annotated[None, Security(user_auth)],
+    data: AdminCacheResetRequestSchema,
+) -> AdminCacheResetResponseSchema:
+    """Сбросить выбранные группы кэша/стейта (кнопка на /admin, docs/redis.md).
+
+    Деструктивная операция — двойная авторизация, как у ``add_to_beta_test``.
+    Группе «стейт по каналу»/«по пользователю» нужна своя область: без неё 400,
+    до любого удаления.
+    """
+    channel = data.channel.lower() if data.channel else None
+    user = data.user.lower() if data.user else None
+    missing = cache_reset.missing_scope(data.groups, channel=channel, user=user)
+    if missing:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Для группы «{missing}» укажите логин канала или twitch ID/логин пользователя.",
+        )
+    try:
+        results = await cache_reset.reset(redis, state_manager, chat_bot, data.groups, channel=channel, user=user)
+    except aioredis.RedisError as e:
+        raise _cache_unavailable(e) from e
+    items = [
+        AdminCacheResetResultSchema(id=r.id, title=cache_reset.GROUPS_BY_ID[r.id].title, deleted=r.deleted)
+        for r in results
+    ]
+    return AdminCacheResetResponseSchema(
+        title="Кэш сброшен",
+        message=" · ".join(f"{item.title}: {item.deleted}" for item in items),
+        results=items,
+        total=sum(item.deleted for item in items),
+    )
+
+
+def _cache_unavailable(error: Exception) -> HTTPException:
+    logger.error("Admin cache reset: Redis unavailable: %s", error)
+    return HTTPException(status_code=503, detail="Redis недоступен, попробуйте позже")
 
 
 @router.get("/healthcheck")

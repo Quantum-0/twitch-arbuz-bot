@@ -2,7 +2,7 @@ import asyncio
 import logging
 import random
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from operator import itemgetter
 from time import time
@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database.models import PantsDeny, TwitchUserSettings, User
 from schemas.enums import ChatterRole
 from twitch.chat.base.cooldown_command import SimpleCDCommand
-from twitch.state_manager import SMParam, StateManager
+from twitch.state_manager import SMParam, StateManager, cooldown_ttl
 from twitch.user_list_manager import ActiveChatter
 from twitch.utils import BOT_ALIAS, MOD_ALIAS, extract_targets
 from utils.misc import call_with_delay, run_in_clean_otel_context
@@ -34,6 +34,19 @@ PANTS_FIGHT_MIN_PARTICIPANTS = 7
 PANTS_FIGHT_CHANCE = 0.02
 # Пауза после сценки, чтобы она не склеилась с объявлением победителя
 PANTS_FIGHT_PAUSE_SEC = 2
+
+# Стейт розыгрыша общий для ``!трусы`` и ``!сменитьтрусы``: на канале всегда один розыгрыш.
+RAFFLE_COMMAND_NAME = "pants"
+# От старта до финала и драматическая пауза перед объявлением победителя.
+RAFFLE_FINISH_DELAY_SEC = 60
+RAFFLE_FINAL_PAUSE_SEC = 3
+# Потолок длительности розыгрыша: финал + обе паузы + запас. Отделяет живой
+# розыгрыш от потерянного (get_live_raffle_target).
+RAFFLE_MAX_DURATION_SEC = RAFFLE_FINISH_DELAY_SEC + RAFFLE_FINAL_PAUSE_SEC + PANTS_FIGHT_PAUSE_SEC + 15
+# TTL ключей розыгрыша. Финишёр — фоновая задача процесса: при рестарте или сбое
+# она погибает, а стейт в Redis остаётся. Дольше RAFFLE_MAX_DURATION_SEC он не имеет
+# смысла, дефолтные 24 ч держали бы заблокированный канал до истечения ключей.
+RAFFLE_STATE_TTL_SEC = 5 * 60
 
 
 def pants_achievement_earned(channel_login: str, target: str, winner: str, participants_count: int) -> bool:
@@ -58,7 +71,9 @@ class RaffleContext:
 
     ``target`` — тройка (twitch_id, login, display_name) цели; ``style`` —
     снапшот вида разыгрываемой пары; ``mode``: ``raffle`` — обычный розыгрыш,
-    ``change`` — розыгрыш сменённой пары (``!сменитьтрусы``).
+    ``change`` — розыгрыш сменённой пары (``!сменитьтрусы``); ``started_at`` —
+    ``time()`` старта (по умолчанию — сейчас), по нему ``get_live_raffle_target``
+    отличает живой розыгрыш от потерянного.
     """
 
     target_id: int | None
@@ -66,12 +81,14 @@ class RaffleContext:
     target_name: str
     style: PantsStyle | None
     mode: str = "raffle"
+    started_at: float = field(default_factory=time)
 
     def to_state(self) -> dict[str, Any]:
         return {
             "target": [self.target_id, self.target_login, self.target_name],
             "style": [self.style.color, self.style.adj, self.style.noun] if self.style else None,
             "mode": self.mode,
+            "started_at": self.started_at,
         }
 
     @classmethod
@@ -89,10 +106,43 @@ class RaffleContext:
                 target_name=target[2] if len(target) > 2 else "",
                 style=PantsStyle(*style_raw) if style_raw else None,
                 mode=raw.get("mode", "raffle"),
+                started_at=float(raw.get("started_at") or 0),
             )
         except Exception:
             logger.warning("Pants: malformed raffle context state: %r", raw, exc_info=True)
             return None
+
+
+async def clear_raffle_state(sm: StateManager, channel_login: str) -> None:
+    for param in (SMParam.USER, SMParam.PARTICIPANTS, SMParam.RAFFLE_INFO):
+        await sm.del_state(channel=channel_login, command=RAFFLE_COMMAND_NAME, param=param)
+
+
+async def get_live_raffle_target(sm: StateManager, channel_login: str) -> str | None:
+    """Имя цели идущего розыгрыша или ``None``, если розыгрыша нет либо он потерян.
+
+    Финишёр — фоновая задача процесса: она гибнет при рестарте или падает сама
+    (сбой отправки в финале), а стейт в Redis остаётся и блокирует канал. Живой
+    розыгрыш длится не дольше ``RAFFLE_MAX_DURATION_SEC``, поэтому более старый
+    стейт — как и записанный без времени старта (прошлая версия кода) — считаем
+    потерянным и чистим.
+    """
+    target = await sm.get_state(channel=channel_login, command=RAFFLE_COMMAND_NAME, param=SMParam.USER)
+    if not target:
+        return None
+    ctx = RaffleContext.from_state(
+        await sm.get_state(channel=channel_login, command=RAFFLE_COMMAND_NAME, param=SMParam.RAFFLE_INFO)
+    )
+    if ctx is not None and ctx.started_at and time() - ctx.started_at <= RAFFLE_MAX_DURATION_SEC:
+        return target
+    logger.warning(
+        "Pants: lost raffle on channel %s (target %s, started %s), clearing state",
+        channel_login,
+        target,
+        ctx.started_at if ctx is not None else None,
+    )
+    await clear_raffle_state(sm, channel_login)
+    return None
 
 
 def _participants_phrase(count: int) -> str:
@@ -150,11 +200,10 @@ class PantsRaffleMixin:
 
     @property
     def _raffle_command_name(self) -> str:
-        return PantsCommand.command_name
+        return RAFFLE_COMMAND_NAME
 
     async def _clear_raffle_state(self, channel_login: str) -> None:
-        for param in (SMParam.USER, SMParam.PARTICIPANTS, SMParam.RAFFLE_INFO):
-            await self._state_manager.del_state(channel=channel_login, command=self._raffle_command_name, param=param)
+        await clear_raffle_state(self._state_manager, channel_login)
 
     async def start_raffle(self, channel: User, target: ActiveChatter, style: PantsStyle | None, mode: str) -> None:
         """Поставить стейт розыгрыша и запустить 60-секундный таймер финала.
@@ -168,20 +217,28 @@ class PantsRaffleMixin:
             target_name=target.name,
             style=style,
             mode=mode,
+            started_at=time(),
         )
-        await self._state_manager.set_state(
-            channel=channel.login_name, command=self._raffle_command_name, param=SMParam.USER, value=target.name
+        # Флаг-замок (USER) ставим последним: читатель, увидевший его, всегда
+        # застанет на месте и контекст — иначе get_live_raffle_target принял бы
+        # только что начатый розыгрыш за потерянный
+        for param, value in (
+            (SMParam.PARTICIPANTS, []),
+            (SMParam.RAFFLE_INFO, ctx.to_state()),
+            (SMParam.USER, target.name),
+        ):
+            await self._state_manager.set_state(
+                value,
+                channel=channel.login_name,
+                command=RAFFLE_COMMAND_NAME,
+                param=param,
+                ttl=RAFFLE_STATE_TTL_SEC,
+            )
+        asyncio.create_task(
+            call_with_delay(
+                RAFFLE_FINISH_DELAY_SEC, run_in_clean_otel_context(self.finish_raffle(channel, target.name))
+            )
         )
-        await self._state_manager.set_state(
-            channel=channel.login_name, command=self._raffle_command_name, param=SMParam.PARTICIPANTS, value=[]
-        )
-        await self._state_manager.set_state(
-            channel=channel.login_name,
-            command=self._raffle_command_name,
-            param=SMParam.RAFFLE_INFO,
-            value=ctx.to_state(),
-        )
-        asyncio.create_task(call_with_delay(60, run_in_clean_otel_context(self.finish_raffle(channel, target.name))))
 
     async def _raffle_intact(self, channel: User, target: str, winner_entry: list[Any]) -> bool:
         """Розыгрыш не отменён и не заменён: имя цели то же и победитель всё ещё
@@ -264,7 +321,7 @@ class PantsRaffleMixin:
             )
             await self.send_response(chat=channel, message=msg)
 
-        await asyncio.sleep(3)
+        await asyncio.sleep(RAFFLE_FINAL_PAUSE_SEC)
 
         with tracer.start_as_current_span("Pants Raffle: Announce Winner"):
             # Жертва могла отменить розыгрыш «-» во время драматической паузы:
@@ -340,7 +397,7 @@ class PantsRaffleMixin:
 
 
 class PantsCommand(PantsRaffleMixin, SimpleCDCommand):
-    command_name = "pants"
+    command_name = RAFFLE_COMMAND_NAME
     command_aliases = ["трусы", "pants"]
     command_description = "Запустить розыгрыш трусов"
 
@@ -451,10 +508,9 @@ class PantsCommand(PantsRaffleMixin, SimpleCDCommand):
     async def _handle(self, streamer: User, user: str, message: str) -> str | None:
         logger.info("Handle pants raffle")
 
-        # Проверка — идёт ли уже розыгрыш
-        pants_user = await self._state_manager.get_state(
-            channel=streamer.login_name, command=self.command_name, param=SMParam.USER
-        )
+        # Проверка — идёт ли уже розыгрыш (потерянный после рестарта/сбоя
+        # финишёра чистится прямо здесь и пускает новый)
+        pants_user = await get_live_raffle_target(self._state_manager, streamer.login_name)
         if pants_user:
             logger.info("Cancel, because raffle is active on channel")
             return f"Невозможно начать новый розыгрыш трусов, пока не разыграли трусы @{pants_user}"
@@ -521,6 +577,7 @@ class PantsCommand(PantsRaffleMixin, SimpleCDCommand):
             command=self.command_name,
             user=_target_key(target_ids, target),
             param=SMParam.TARGET_COOLDOWN,
+            ttl=cooldown_ttl(self.cooldown_timer_per_target),
         )
         if style is not None:
             return (

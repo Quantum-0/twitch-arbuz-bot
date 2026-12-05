@@ -11,6 +11,7 @@ import pytest
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
+import services.redis_state_manager as rsm
 from services.redis_state_manager import RedisStateManager, init_redis
 from tests.unit.fixtures.fake_redis import FakePubSub, FakeRedis
 from twitch.state_manager import COMMON_CHANNEL, COMMON_COMMAND, COMMON_USER, SMParam
@@ -346,6 +347,142 @@ class TestKeyListener:
         # После выхода из lifespan слушатель остановлен и отписан
         assert ps.closed
         assert ps.unsubscribe_calls
+
+
+LURK_KEY = "sm:other:lurk:5:default"
+
+
+class TestResetState:
+    """Админский сброс стейта (/admin, docs/redis.md): ключи канала / пользователя / все
+    удаляются вместе с записями индексных множеств — сразу, без keyspace-событий."""
+
+    @staticmethod
+    async def seed(sm: RedisStateManager) -> None:
+        await sm.set_state("v1", channel="chan", user=5, command="cmd", param=SMParam.USER)
+        await sm.set_state("v2", channel="chan", user=7, command="cmd2", param=SMParam.TARGET_COOLDOWN)
+        await sm.set_state("v3", channel="other", user=9, command="cmd")
+        await sm.set_state("v4", channel="other", user=5, command="lurk")
+
+    @staticmethod
+    async def keys(source) -> set[str]:
+        return {key async for key in source}
+
+    async def test_iter_all_skips_foreign_keys(self, fake, sm):
+        await self.seed(sm)
+        fake.values["statistics:bucket:x"] = "1"
+
+        assert await self.keys(sm.iter_state_keys()) == {KEY, KEY2, KEY3, LURK_KEY}
+
+    async def test_iter_by_channel(self, sm):
+        await self.seed(sm)
+
+        assert await self.keys(sm.iter_state_keys(channel="chan")) == {KEY, KEY2}
+
+    async def test_iter_channel_prefix_does_not_capture_longer_login(self, sm):
+        await sm.set_state("v", channel="chan2", user=5, command="cmd")
+
+        assert await self.keys(sm.iter_state_keys(channel="chan")) == set()
+
+    async def test_iter_by_user_across_channels_including_common(self, sm):
+        """Пользователь — twitch-id или логин; стейт с ним живёт и в псевдоканале COMMON."""
+        await self.seed(sm)
+        await sm.set_state("v", channel=COMMON_CHANNEL, user=5, command="banana", param=SMParam.PREVIOUS_VALUE)
+        await sm.set_state("v", channel="chan", user="somename", command="lurk")
+
+        by_id = await self.keys(sm.iter_state_keys(user=5))
+        assert by_id == {KEY, LURK_KEY, "sm:COMMON:banana:5:previous_value"}
+        assert await self.keys(sm.iter_state_keys(user="somename")) == {"sm:chan:lurk:somename:default"}
+
+    async def test_reset_channel_cleans_indexes_and_keeps_other_channels(self, fake, sm):
+        await self.seed(sm)
+
+        assert await sm.reset_state(channel="chan") == 2
+
+        assert KEY not in fake.values
+        assert KEY2 not in fake.values
+        assert KEY3 in fake.values
+        assert LURK_KEY in fake.values
+        assert await fake.smembers("idx:channel:chan") == set()
+        assert await fake.smembers("idx:command:cmd") == {KEY3}
+        assert await fake.smembers("idx:user:5") == {LURK_KEY}
+        assert await fake.smembers("idx:param:user") == set()
+        assert await fake.smembers("idx:command:lurk") == {LURK_KEY}
+
+    async def test_reset_user_keeps_neighbours(self, fake, sm):
+        await self.seed(sm)
+
+        assert await sm.reset_state(user=5) == 2
+
+        assert KEY not in fake.values
+        assert LURK_KEY not in fake.values
+        assert KEY2 in fake.values
+        assert KEY3 in fake.values
+        assert await fake.smembers("idx:user:5") == set()
+        assert await fake.smembers("idx:channel:chan") == {KEY2}
+        assert await fake.smembers("idx:channel:other") == {KEY3}
+
+    async def test_reset_user_by_login(self, fake, sm):
+        await sm.set_state("v", channel="chan", user="somename", command="lurk")
+
+        assert await sm.reset_state(user="somename") == 1
+
+        assert fake.values == {}
+
+    async def test_reset_all_drops_state_and_indexes_only(self, fake, sm):
+        await self.seed(sm)
+        # «Битая» ссылка в индексе: ключ давно удалён, событие слушатель пропустил
+        fake.sets.setdefault("idx:command:ghost", set()).add("sm:chan:ghost:1:default")
+        fake.values["statistics:bucket:x"] = "1"
+        fake.values["cache:twitch:rewards:123"] = "[]"
+
+        assert await sm.reset_state() == 4
+
+        assert [key for key in fake.values if key.startswith("sm:")] == []
+        assert [key for key in fake.sets if key.startswith("idx:")] == []
+        assert "statistics:bucket:x" in fake.values
+        assert "cache:twitch:rewards:123" in fake.values
+
+    async def test_reset_deletes_every_key_across_batches(self, fake, sm, monkeypatch):
+        """Ключей больше одной порции — удаляются все, а не только первая порция."""
+        monkeypatch.setattr(rsm, "_RESET_BATCH_SIZE", 2)
+        for i in range(5):
+            await sm.set_state("v", channel="chan", user=i, command="cmd")
+
+        assert await sm.reset_state(channel="chan") == 5
+
+        assert [key for key in fake.values if key.startswith("sm:")] == []
+        assert await fake.smembers("idx:channel:chan") == set()
+        assert await fake.smembers("idx:command:cmd") == set()
+        assert await fake.smembers("idx:param:default") == set()
+
+    async def test_reset_nothing(self, fake, sm):
+        assert await sm.reset_state() == 0
+        assert await sm.reset_state(channel="ghost") == 0
+        assert await sm.reset_state(user=42) == 0
+        assert fake.sets == {}
+
+    async def test_reset_propagates_redis_error(self, monkeypatch):
+        """В отличие от get/set/del сброс не глушит ошибки: админ должен видеть неудачу."""
+
+        class DownRedis(FakeRedis):
+            async def scan_iter(self, match=None, count=None):  # noqa: ARG002
+                raise RedisError("connection lost")
+                yield  # unreachable: превращает метод в асинхронный генератор
+
+        with pytest.raises(RedisError):
+            await RedisStateManager(DownRedis()).reset_state()
+
+        broken = FakeRedis()
+        sm2 = RedisStateManager(broken)
+        await sm2.set_state("v", channel="chan", user=5, command="cmd")
+
+        def boom(*args: Any, **kwargs: Any) -> Any:
+            raise RedisError("connection lost")
+
+        monkeypatch.setattr(broken, "pipeline", boom)
+
+        with pytest.raises(RedisError):
+            await sm2.reset_state()
 
 
 class TestInitRedis:

@@ -37,6 +37,17 @@ COMMON_CHANNEL: CHANNEL_TYPE = "COMMON"
 COMMON_USER: USER_TYPE = -1
 COMMON_COMMAND: COMMAND_TYPE = "ALL_COMMANDS"
 
+# Запас к TTL ключей кулдаунов. Значение такого ключа — timestamp, кулдаун
+# проверяется сравнением времени, поэтому ключу достаточно пережить сам кулдаун:
+# без явного TTL он живёт дефолтные 24 ч (container.py), и в стейте копятся
+# тысячи мёртвых ключей секундных кулдаунов.
+COOLDOWN_TTL_MARGIN_SEC = 60
+
+
+def cooldown_ttl(cooldown_sec: int | float | None) -> int | None:
+    """TTL ключа кулдауна: длительность КД + запас; None — КД нет (ключ и не пишется)."""
+    return int(cooldown_sec) + COOLDOWN_TTL_MARGIN_SEC if cooldown_sec else None
+
 
 class StateManager(ABC):
     @abstractmethod
@@ -64,8 +75,8 @@ class StateManager(ABC):
         """Записать стейт.
 
         ``ttl`` — срок жизни ключа в секундах (Redis); None — дефолтный TTL
-        менеджера. Нужен для значений дольше дефолта (например, 6-часовой КД
-        смены трусов при default_ttl=4ч).
+        менеджера (24 ч, container.py). Для ключей кулдаунов — ``cooldown_ttl()``:
+        их значение имеет смысл только пока действует кулдаун.
         """
         raise NotImplementedError
 

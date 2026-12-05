@@ -100,6 +100,43 @@ FLOWVIZ_RESPONSE: dict[str, Any] = {
 }
 
 
+# GET /api/admin/cache/stats: счётчики групп сброса кэша (AdminCacheStatsResponseSchema,
+# реестр групп — services/cache_reset.py). У групп с областью без канала/пользователя
+# count = null — на странице это «—».
+CACHE_STATS_RESPONSE: dict[str, Any] = {
+    "groups": [
+        {"id": "state_all", "title": "Стейт команд — всё", "count": 1234, "needs_scope": False},
+        {"id": "state_channel", "title": "Стейт команд — по каналу", "count": None, "needs_scope": True},
+        {"id": "state_user", "title": "Стейт команд — по пользователю", "count": None, "needs_scope": True},
+        {"id": "user_list", "title": "Активные зрители (UserListManager)", "count": 37, "needs_scope": False},
+        {"id": "twitch_api", "title": "Ответы API Twitch и Steam", "count": 5, "needs_scope": False},
+        {"id": "web_cache", "title": "Кэш страниц", "count": 2, "needs_scope": False},
+        {"id": "rate_limits", "title": "Рейт-лимиты и кулдауны", "count": 0, "needs_scope": False},
+        {"id": "eventsub_markers", "title": "Маркеры EventSub", "count": 9, "needs_scope": False},
+    ],
+    "other_keys": 210,
+    "total_keys": 1497,
+}
+
+# POST /api/admin/cache/reset: форма ответа (AdminCacheResetResponseSchema).
+CACHE_RESET_RESPONSE: dict[str, Any] = {
+    "title": "Кэш сброшен",
+    "message": "Стейт команд — всё: 1234 · Активные зрители (UserListManager): 37",
+    "results": [
+        {"id": "state_all", "title": "Стейт команд — всё", "deleted": 1234},
+        {"id": "user_list", "title": "Активные зрители (UserListManager)", "deleted": 37},
+    ],
+    "total": 1271,
+}
+
+# Ручки с одним фиксированным ответом независимо от параметров: (метод, путь) → тело.
+EXACT_RESPONSES: dict[tuple[str, str], dict[str, Any]] = {
+    ("GET", "/api/admin/flowviz"): FLOWVIZ_RESPONSE,
+    ("GET", "/api/admin/cache/stats"): CACHE_STATS_RESPONSE,
+    ("POST", "/api/admin/cache/reset"): CACHE_RESET_RESPONSE,
+}
+
+
 # Рейтинги трусов (/pants, /pants/<канал>): правдоподобные данные страниц.
 PANTS_TOP = {
     "items": [
@@ -206,6 +243,9 @@ def _pants_response(path: str) -> tuple[int, Any] | None:
 def default_for(method: str, path: str) -> tuple[int, dict[str, Any] | list[Any]]:
     """Дефолтный мок-ответ для запроса. Неизвестные ручки — тоже мок, чтобы
     дев-сервер не падал и фронт не ходил дальше нас."""
+    exact = EXACT_RESPONSES.get((method, path))
+    if exact is not None:
+        return 200, exact
     if method == "GET":
         pants = _pants_response(path)
         if pants is not None:
@@ -222,7 +262,5 @@ def default_for(method: str, path: str) -> tuple[int, dict[str, Any] | list[Any]
             return 200, {"server_alerts": 0, "pending_references": 0}
         if path == "/api/user/streamers":
             return 200, []
-        if path == "/api/admin/flowviz":
-            return 200, FLOWVIZ_RESPONSE
         return 200, {"result": True, "problems": [], "warnings": []}
     return 200, OK_MESSAGE

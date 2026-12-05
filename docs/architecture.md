@@ -9,8 +9,9 @@
   иначе live-метрики `/flowviz` станут per-worker).
 - **PostgreSQL** — asyncpg + SQLAlchemy 2.x async, миграции Alembic.
 - **Redis** — универсальный кэш (`services.cache.Cache`, префикс `cache:`), стейт
-  чат-бота (`services.redis_state_manager.StateManager`, ключи `sm:*`), бакеты
+  чат-бота (`services.redis_state_manager.RedisStateManager`, ключи `sm:*`), бакеты
   статистики (`statistics:bucket:*`), кулдауны/дедупы. Два клиента: обычный и binary.
+  Какие ключи для чего и сколько живут, сброс по группам из `/admin` — `docs/redis.md`.
 - **MQTT/EMQX** (`services.mqtt.MQTTClient`, aiomqtt) — развязка компонентов:
   вебхуки EventSub публикуются в топики, обработчики подписаны; через топики
   `telegram/*` общение с TG-микросервисом.

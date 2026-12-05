@@ -25,7 +25,7 @@ from twitch.chat.base.base_command import Command
 from twitch.chat.bot import ChatBot
 from twitch.chat.command_manager import CommandsManager
 from twitch.state_manager import InMemoryStateManager
-from twitch.user_list_manager import ActiveChatter
+from twitch.user_list_manager import ActiveChatter, UserListManager
 
 
 def make_event(
@@ -612,6 +612,15 @@ class TestUserListDelegation:
         monkeypatch.setattr("twitch.chat.bot.random.choice", lambda seq: seq[-1])
         assert await bot.get_random_active_user("chan") == "Bob"
 
+    async def test_count_and_reset_active_users(self, bot):
+        """Сброс кэша на /admin чистит UserListManager через бот-обёртки, не лезя в приватное."""
+        bot._user_list_manager = UserListManager()
+        await bot._user_list_manager.handle("chan", make_event(chatter_id=1, chatter_login="a"))
+
+        assert bot.count_active_users() == 1
+        assert bot.reset_active_users() == 1
+        assert bot.count_active_users() == 0
+
 
 class TestUserListManager:
     """Реальный UserListManager: хранит и имя, и twitch-id активного чаттера."""
@@ -638,6 +647,24 @@ class TestUserListManager:
         names = [entry.name for entry in ulm.get_active_entries("chan")]
         assert names == ["New", "Old"]  # свежие первыми
         assert [entry.name for entry in ulm.get_active_entries("chan", timeout=-1)] == []
+
+    async def test_reset_forgets_every_channel(self):
+        """Админский сброс (/admin, docs/redis.md): список пуст, пока чат снова не написали."""
+        ulm = UserListManager()
+        assert ulm.count() == 0
+        assert ulm.reset() == 0
+
+        await ulm.handle("chan", make_event(chatter_id=1, chatter_login="a"))
+        await ulm.handle("other", make_event(chatter_id=2, chatter_login="b"))
+
+        assert ulm.count() == 2
+        assert ulm.reset() == 2
+        assert ulm.count() == 0
+        assert ulm.get_active_entries("chan") == []
+        assert ulm.is_user_active("chan", "A") is False
+
+        await ulm.handle("chan", make_event(chatter_id=1, chatter_login="a"))
+        assert ulm.count() == 1
 
 
 class TestUpdateBotChannels:

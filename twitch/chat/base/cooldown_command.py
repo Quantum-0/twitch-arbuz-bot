@@ -8,7 +8,7 @@ from opentelemetry import trace
 from database.models import User
 from schemas.twitch import ChatMessageWebhookEventSchema
 from twitch.chat.base.base_command import Command
-from twitch.state_manager import SMParam
+from twitch.state_manager import SMParam, cooldown_ttl
 
 logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
@@ -78,7 +78,8 @@ class SimpleCDCommand(Command):
             await self.send_response(chat=streamer, message=response)
             return
 
-        # Ключи КД, поставленные этим вызовом: команда обязана отработать их ответом
+        # Ключи КД, поставленные этим вызовом: команда обязана отработать их ответом.
+        # TTL — по длительности КД: значение ключа имеет смысл, пока КД действует
         armed: list[dict[str, Any]] = []
         if self.cooldown_timer_per_chat:
             await self._state_manager.set_state(
@@ -86,6 +87,7 @@ class SimpleCDCommand(Command):
                 channel=streamer.login_name,
                 command=self.command_name,
                 param=SMParam.COOLDOWN,
+                ttl=cooldown_ttl(self.cooldown_timer_per_chat),
             )
             armed.append({"channel": streamer.login_name, "command": self.command_name, "param": SMParam.COOLDOWN})
         if self.cooldown_timer_per_user:
@@ -95,6 +97,7 @@ class SimpleCDCommand(Command):
                 user=user_id,
                 command=self.command_name,
                 param=SMParam.COOLDOWN,
+                ttl=cooldown_ttl(self.cooldown_timer_per_user),
             )
             armed.append(
                 {

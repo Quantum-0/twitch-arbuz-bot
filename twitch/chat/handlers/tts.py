@@ -24,7 +24,7 @@ from services.bans import BanService
 from services.moderation import ModerationService
 from services.sse_manager import SSEManager
 from twitch.chat.handlers.handlers import CommonMessagesHandler, HandlerResult
-from twitch.state_manager import SMParam
+from twitch.state_manager import SMParam, cooldown_ttl
 from utils.chat_roles import classify_chatter
 from utils.enums import SSEChannel
 from utils.tts import clean_tts_text, clean_tts_username, get_tts_settings, truncate_tts
@@ -214,6 +214,7 @@ class TTSHandler(CommonMessagesHandler):
                 command=_TTS_CD_COMMAND,
                 param=SMParam.COOLDOWN,
                 value=now,
+                ttl=cooldown_ttl(per_user),
             )
         if per_channel:
             await self._state_manager.set_state(
@@ -221,6 +222,7 @@ class TTSHandler(CommonMessagesHandler):
                 command=_TTS_CD_COMMAND,
                 param=SMParam.COOLDOWN,
                 value=now,
+                ttl=cooldown_ttl(per_channel),
             )
         return None
 

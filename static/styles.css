@@ -1388,6 +1388,69 @@ section h3 {
     font-weight: bold;
 }
 
+/* Сброс кэша Redis (/admin): список групп с счётчиками и красная кнопка */
+.admin-cache-groups {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 16px;
+}
+.admin-cache-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    padding: 10px 12px;
+    border: 1px solid var(--color-border, #ccc);
+    border-radius: 6px;
+    background: var(--color-bg-secondary, #fff);
+    cursor: pointer;
+}
+.admin-cache-item input[type=checkbox] {
+    flex: none;
+    margin-top: 4px;
+}
+.admin-cache-text {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+.admin-cache-title {
+    font-weight: bold;
+}
+.admin-cache-scope-hint,
+.admin-cache-desc,
+.admin-cache-note {
+    font-size: 0.9em;
+    opacity: 0.75;
+}
+.admin-cache-scope-hint {
+    font-weight: normal;
+}
+.admin-cache-count {
+    flex: none;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+/* Глобальный button центрирует и красит зелёным: кнопка сброса — слева и красная */
+.admin-cache-btn {
+    display: inline-block;
+    margin: 20px 0 0;
+    padding: 10px 20px;
+    border: none;
+    border-radius: 4px;
+    font: inherit;
+}
+.admin-cache-btn:disabled {
+    cursor: wait;
+    opacity: 0.6;
+}
+.admin-cache-note {
+    margin-top: 10px;
+    /* Последний блок страницы: запас под зафиксированный внизу футер сайта */
+    padding-bottom: 56px;
+}
+
 .references-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));

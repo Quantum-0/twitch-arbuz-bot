@@ -20,6 +20,7 @@ from dependencies import get_db
 from routers.security_helpers import admin_auth, staff_auth, user_auth, user_auth_optional
 from routers.web.overlays import get_temp_commands
 from schemas.enums import ChatterRole, TTSTrigger
+from services import cache_reset
 from services.achievements import AchievementsService
 from services.bans import BanService
 from services.cache import Cache
@@ -585,6 +586,8 @@ async def admin_page(
         {
             "request": request,
             "user": user,
+            # Группы сброса кэша Redis: строки списка рендерятся из реестра (docs/redis.md)
+            "cache_groups": cache_reset.GROUPS,
         },
     )
 

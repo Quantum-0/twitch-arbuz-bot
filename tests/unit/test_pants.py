@@ -3,6 +3,7 @@
 """Юнит-тесты розыгрыша трусов: PantsCommand (старт/кулдауны/finish_raffle) + PantsRaffleHandler."""
 
 import asyncio
+import json
 import uuid
 from time import time
 from types import SimpleNamespace
@@ -13,11 +14,28 @@ import pytest
 from database.models import PantsDeny, TwitchUserSettings
 from schemas.enums import ChatterRole
 from schemas.twitch import ChatMessageWebhookEventSchema
-from tests.unit.fixtures.fake_redis import SessionCtx
-from twitch.chat.commands.pants import PantsCommand, RaffleContext, _participants_phrase
+from services.redis_state_manager import RedisStateManager
+from tests.unit.fixtures.fake_redis import FakeRedis, SessionCtx
+from twitch.chat.commands.pants import (
+    RAFFLE_FINISH_DELAY_SEC,
+    RAFFLE_MAX_DURATION_SEC,
+    RAFFLE_STATE_TTL_SEC,
+    PantsCommand,
+    RaffleContext,
+    _participants_phrase,
+    get_live_raffle_target,
+)
 from twitch.chat.handlers.handlers import HandlerResult
 from twitch.chat.handlers.pants_raffle import PantsRaffleHandler
-from twitch.state_manager import InMemoryStateManager, SMParam
+from twitch.state_manager import (
+    COMMON_CHANNEL,
+    COMMON_COMMAND,
+    COMMON_USER,
+    COOLDOWN_TTL_MARGIN_SEC,
+    PARAM_TYPE,
+    InMemoryStateManager,
+    SMParam,
+)
 from twitch.user_list_manager import ActiveChatter
 from utils.pants import PantsStyle
 
@@ -219,22 +237,210 @@ async def get_target_cd(sm, target: str) -> float | None:
 
 
 async def set_raffle(sm, target: str, participants: list[list], ctx: RaffleContext | None = None) -> None:
-    """Поставить стейт идущего розыгрыша (как это делает start_raffle)."""
-    await sm.set_state(target, channel=CHANNEL, command="pants", param=SMParam.USER)
+    """Поставить стейт идущего розыгрыша (как это делает start_raffle).
+
+    ``ctx=None`` — живой розыгрыш, начатый только что: без контекста с временем
+    старта стейт считается потерянным (get_live_raffle_target).
+    """
     await sm.set_state(participants, channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS)
-    if ctx is not None:
-        await sm.set_state(ctx.to_state(), channel=CHANNEL, command="pants", param=SMParam.RAFFLE_INFO)
+    await sm.set_state(
+        (ctx or RaffleContext(None, None, target, None)).to_state(),
+        channel=CHANNEL,
+        command="pants",
+        param=SMParam.RAFFLE_INFO,
+    )
+    await sm.set_state(target, channel=CHANNEL, command="pants", param=SMParam.USER)
 
 
-class TestHandleStart:
-    async def test_active_raffle_blocks_new_one(self, make_command, sm, send_message_mock, streamer):
+def lost_ctx(target: str = "User2", *, age: float | None = None) -> RaffleContext:
+    """Контекст розыгрыша, который начат дольше RAFFLE_MAX_DURATION_SEC назад."""
+    started = time() - (RAFFLE_MAX_DURATION_SEC + 1 if age is None else age)
+    return RaffleContext(102, target.lower(), target, None, started_at=started)
+
+
+class TestLostRaffle:
+    """Финишёр — фоновая задача процесса: при рестарте она гибнет, а стейт в Redis
+    остаётся. Розыгрыш старше RAFFLE_MAX_DURATION_SEC (или без времени старта —
+    его писала прошлая версия кода) считается потерянным и чистится при первом
+    же обращении, а не блокирует канал до истечения ключей."""
+
+    @staticmethod
+    async def raffle_state(sm) -> tuple:
+        state = []
+        for param in (SMParam.USER, SMParam.PARTICIPANTS, SMParam.RAFFLE_INFO):
+            state.append(await sm.get_state(channel=CHANNEL, command="pants", param=param))
+        return tuple(state)
+
+    async def test_live_raffle_still_blocks_new_one(self, make_command, sm, send_message_mock, streamer):
         cmd, _, _ = make_command()
-        await sm.set_state("Lucky", channel=CHANNEL, command="pants", param=SMParam.USER)
+        await set_raffle(sm, "Lucky", [part("A", 201)])
+        info_before = await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.RAFFLE_INFO)
 
         response = await cmd._handle(streamer, "Chatter", "!трусы")
 
         assert response == "Невозможно начать новый розыгрыш трусов, пока не разыграли трусы @Lucky"
+        assert await self.raffle_state(sm) == ("Lucky", [part("A", 201)], info_before)
         assert send_message_mock.calls == []
+
+    async def test_lost_raffle_is_cleared_and_new_one_starts(
+        self, make_command, sm, send_message_mock, streamer, no_background_tasks
+    ):
+        """Рестарт посреди розыгрыша: следующий !трусы не упирается в мёртвый флаг."""
+        cmd, _, _ = make_command()
+        await set_raffle(sm, "User2", [part("A", 201)], lost_ctx())
+
+        response = await cmd._handle(streamer, "Chatter", "!трусы @User1")
+
+        assert "розыгрыш трусов @User1" in response
+        user, participants, info = await self.raffle_state(sm)
+        assert user == "User1"
+        assert participants == []  # участники потерянного розыгрыша не подтекли
+        assert info["target"] == [101, "user1", "User1"]
+        await asyncio.sleep(0)  # даём созданной задаче fake_delay выполниться
+        assert no_background_tasks == [RAFFLE_FINISH_DELAY_SEC]
+
+    @pytest.mark.parametrize(("age_delta", "live"), [(-1, True), (1, False)])
+    async def test_age_boundary(self, sm, age_delta, live):
+        """Граница: розыгрыш ровно в пределах потолка длительности — ещё живой."""
+        await set_raffle(sm, "User2", [], lost_ctx(age=RAFFLE_MAX_DURATION_SEC + age_delta))
+
+        target = await get_live_raffle_target(sm, CHANNEL)
+
+        assert target == ("User2" if live else None)
+        state = await self.raffle_state(sm)
+        if live:
+            assert state[0] == "User2"
+        else:
+            assert state == (None, None, None)
+
+    async def test_legacy_state_without_start_time_is_lost(self, make_command, sm, streamer):
+        """Розыгрыш, начатый версией без started_at: процесс с его финишёром уже перезапущен."""
+        cmd, _, _ = make_command()
+        legacy = RaffleContext.from_state({"target": [102, "user2", "User2"], "style": None, "mode": "raffle"})
+        await set_raffle(sm, "User2", [], legacy)
+
+        response = await cmd._handle(streamer, "Chatter", "!трусы @User3")
+
+        assert "розыгрыш трусов @User3" in response
+
+    async def test_flag_without_context_is_lost(self, sm):
+        await sm.set_state("User2", channel=CHANNEL, command="pants", param=SMParam.USER)
+
+        assert await get_live_raffle_target(sm, CHANNEL) is None
+        assert await self.raffle_state(sm) == (None, None, None)
+
+    async def test_no_raffle_writes_nothing(self, sm):
+        assert await get_live_raffle_target(sm, CHANNEL) is None
+        assert await self.raffle_state(sm) == (None, None, None)
+
+    @staticmethod
+    def make_handler(sm, send_message_mock, db_session) -> PantsRaffleHandler:
+        return PantsRaffleHandler(sm, send_message_mock, lambda: SessionCtx(db_session))
+
+    async def test_plus_to_lost_raffle_ignored(self, sm, send_message_mock, db_session, streamer):
+        """«+» больше не принимается и не отвечает «уже целых 5 человек» в никуда."""
+        handler = self.make_handler(sm, send_message_mock, db_session)
+        await set_raffle(sm, "User2", [part(n, 200 + i) for i, n in enumerate("ABCD")], lost_ctx())
+
+        result = await handler.handle(streamer, make_event("+", chatter_name="E", chatter_login="e"))
+
+        assert result is HandlerResult.SKIPED
+        assert send_message_mock.calls == []
+        assert await self.raffle_state(sm) == (None, None, None)
+
+    async def test_minus_to_lost_raffle_ignored(self, sm, send_message_mock, db_session, streamer):
+        handler = self.make_handler(sm, send_message_mock, db_session)
+        await set_raffle(sm, "User2", [], lost_ctx())
+
+        result = await handler.handle(streamer, make_event("-", chatter_name="User2", chatter_login="user2"))
+
+        assert result is HandlerResult.SKIPED
+        assert send_message_mock.calls == []
+        assert await self.raffle_state(sm) == (None, None, None)
+
+
+class TestRaffleStateTtl:
+    """Стейт розыгрыша живёт минуты, а не дефолтные сутки (container.py): финишёр
+    может погибнуть вместе с процессом, и ключи не должны переживать его надолго."""
+
+    @staticmethod
+    def key(param: SMParam, channel: str = "Streamer") -> str:
+        return f"sm:{channel}:pants:-1:{param}"
+
+    @pytest.fixture
+    def make_redis_command(self, send_message_mock, db_session, monkeypatch) -> tuple[PantsCommand, FakeRedis]:
+        bot = FakeChatBot([("User1", 101), ("User2", 102), ("User3", 103)])
+        holder = SimpleNamespace(chat_bot=lambda: bot, pants=lambda: FakePantsService(), achievements=lambda: None)
+        monkeypatch.setattr("container_runtime.get_container", lambda: holder)
+        fake = FakeRedis()
+        return PantsCommand(RedisStateManager(fake), send_message_mock, lambda: SessionCtx(db_session)), fake
+
+    @staticmethod
+    def target() -> ActiveChatter:
+        return ActiveChatter(name="User2", twitch_id=102, login="user2", ts=time(), role=ChatterRole.CHATTER)
+
+    async def test_start_sets_short_ttl_on_all_state_keys(self, make_redis_command, streamer, no_background_tasks):
+        cmd, fake = make_redis_command
+
+        await cmd.start_raffle(streamer, self.target(), None, mode="raffle")
+        await asyncio.sleep(0)  # даём созданной задаче fake_delay выполниться
+
+        for param in (SMParam.USER, SMParam.PARTICIPANTS, SMParam.RAFFLE_INFO):
+            assert fake.ttls[self.key(param)] == RAFFLE_STATE_TTL_SEC, param
+        assert no_background_tasks == [RAFFLE_FINISH_DELAY_SEC]
+        assert RAFFLE_STATE_TTL_SEC > RAFFLE_MAX_DURATION_SEC
+
+    async def test_lock_flag_is_written_last(self, send_message_mock, streamer, monkeypatch):
+        """Флаг-замок ставится после контекста: прочитавший его всегда застанет контекст
+        на месте и не примет только что начатый розыгрыш за потерянный."""
+        monkeypatch.setattr("container_runtime.get_container", lambda: SimpleNamespace(chat_bot=lambda: object()))
+
+        class OrderRecorder(InMemoryStateManager):
+            def __init__(self) -> None:
+                super().__init__()
+                self.order: list[SMParam] = []
+
+            async def set_state(  # type: ignore[override]
+                self,
+                value,
+                *,
+                channel: str = COMMON_CHANNEL,
+                user=COMMON_USER,
+                command: str = COMMON_COMMAND,
+                param=PARAM_TYPE.DEFAULT,
+                ttl: int | None = None,
+            ):
+                self.order.append(param)
+                await super().set_state(value, channel=channel, user=user, command=command, param=param, ttl=ttl)
+
+        recorder = OrderRecorder()
+        await PantsCommand(recorder, send_message_mock, None).start_raffle(streamer, self.target(), None, mode="raffle")
+        await asyncio.sleep(0)
+
+        assert recorder.order == [SMParam.PARTICIPANTS, SMParam.RAFFLE_INFO, SMParam.USER]
+
+    async def test_plus_keeps_short_ttl(self, make_redis_command, send_message_mock, db_session, streamer):
+        cmd, fake = make_redis_command
+        await cmd.start_raffle(streamer, self.target(), None, mode="raffle")
+        handler = PantsRaffleHandler(cmd._state_manager, send_message_mock, lambda: SessionCtx(db_session))
+
+        result = await handler.handle(
+            streamer, make_event("+", chatter_name="Alice", chatter_login="alice", chatter_id=201)
+        )
+
+        assert result is HandlerResult.HANDLED
+        assert json.loads(fake.values[self.key(SMParam.PARTICIPANTS)][1:]) == [part("Alice", 201)]
+        assert fake.ttls[self.key(SMParam.PARTICIPANTS)] == RAFFLE_STATE_TTL_SEC
+
+    async def test_target_cooldown_ttl_matches_cooldown(self, make_redis_command, streamer):
+        cmd, fake = make_redis_command
+
+        await cmd._handle(streamer, "Chatter", "!трусы @User2")
+
+        assert (
+            fake.ttls["sm:Streamer:pants:102:target_cooldown"]
+            == cmd.cooldown_timer_per_target + COOLDOWN_TTL_MARGIN_SEC
+        )
 
     async def test_explicit_target_success(self, make_command, sm, send_message_mock, streamer, no_background_tasks):
         cmd, _, pants = make_command()

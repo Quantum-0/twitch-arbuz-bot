@@ -9,12 +9,16 @@ from database.models import User
 from schemas.enums import ChatbotDefaultTargetBehaviour
 from schemas.twitch import ChatMessageWebhookEventSchema
 from twitch.chat.base.base_command import Command
-from twitch.state_manager import SMParam
+from twitch.state_manager import SMParam, cooldown_ttl
 from twitch.utils import extract_targets
 from utils.chat_roles import KNOWN_BOTS, THIS_BOT_NAME
 
 logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
+
+# LAST_APPLY (время последнего применения команды к цели) читается только внутри
+# такого окна после записи — дольше держать ключ незачем (см. HugCommand)
+LAST_APPLY_WINDOW_SEC = 20
 
 
 class SimpleTargetCommand(Command, ABC):
@@ -87,6 +91,7 @@ class SimpleTargetCommand(Command, ABC):
                     command=self.command_name,
                     param=SMParam.CALL_COUNT,
                     value=command_calls_count + 1,
+                    ttl=cooldown_ttl(self.cooldown_timer),
                 )
         else:
             if self.cooldown_timer:
@@ -96,6 +101,7 @@ class SimpleTargetCommand(Command, ABC):
                     command=self.command_name,
                     param=SMParam.COOLDOWN,
                     value=time(),
+                    ttl=cooldown_ttl(self.cooldown_timer),
                 )
                 if self.cooldown_count > 1:
                     await self._state_manager.set_state(
@@ -104,6 +110,7 @@ class SimpleTargetCommand(Command, ABC):
                         command=self.command_name,
                         param=SMParam.CALL_COUNT,
                         value=1,
+                        ttl=cooldown_ttl(self.cooldown_timer),
                     )
 
         if len(targets) == 1 and user.lower() == targets[0][1:].lower():
@@ -137,6 +144,7 @@ class SimpleTargetCommand(Command, ABC):
                 command=self.command_name,
                 param=SMParam.LAST_APPLY,
                 value=time(),
+                ttl=cooldown_ttl(LAST_APPLY_WINDOW_SEC),
             )
 
     @abstractmethod

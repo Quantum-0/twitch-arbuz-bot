@@ -390,6 +390,61 @@ class AdminDepositResponseSchema(BaseModel):
     balance: Decimal
 
 
+class AdminCacheGroupId(StrEnum):
+    """Группы сброса кэша Redis на /admin (реестр — services/cache_reset.py, docs/redis.md)."""
+
+    STATE_ALL = "state_all"
+    STATE_CHANNEL = "state_channel"
+    STATE_USER = "state_user"
+    USER_LIST = "user_list"
+    TWITCH_API = "twitch_api"
+    WEB_CACHE = "web_cache"
+    RATE_LIMITS = "rate_limits"
+    EVENTSUB_MARKERS = "eventsub_markers"
+
+
+class AdminCacheGroupSchema(BaseModel):
+    """Группа сброса в ответе /api/admin/cache/stats."""
+
+    id: AdminCacheGroupId
+    title: str
+    count: int | None = Field(None, description="Записей в группе прямо сейчас; None — не задана область сброса")
+    needs_scope: bool = Field(False, description="Нужна область сброса: канал или пользователь")
+
+
+class AdminCacheStatsResponseSchema(BaseModel):
+    """Ответ /api/admin/cache/stats: сколько лежит в каждой сбрасываемой группе."""
+
+    groups: list[AdminCacheGroupSchema]
+    other_keys: int = Field(..., description="Ключей вне групп — не сбрасываются")
+    total_keys: int = Field(..., description="Все ключи Redis: группы и несбрасываемые")
+
+
+class AdminCacheResetRequestSchema(BaseModel):
+    """Тело POST /api/admin/cache/reset: группы и область для стейта по каналу/пользователю."""
+
+    groups: list[AdminCacheGroupId] = Field(..., min_length=1)
+    channel: str | None = Field(None, pattern=r"^[a-zA-Z0-9_]{1,64}$")
+    user: str | None = Field(None, pattern=r"^[a-zA-Z0-9_]{1,64}$")
+
+
+class AdminCacheResetResultSchema(BaseModel):
+    """Итог сброса одной группы."""
+
+    id: AdminCacheGroupId
+    title: str
+    deleted: int
+
+
+class AdminCacheResetResponseSchema(BaseModel):
+    """Ответ /api/admin/cache/reset; ``title``/``message`` — текст уведомления на /admin."""
+
+    title: str
+    message: str
+    results: list[AdminCacheResetResultSchema]
+    total: int
+
+
 class HealthcheckServiceSchema(BaseModel):
     """Статус одного сервиса в ответе /api/admin/healthcheck."""
 

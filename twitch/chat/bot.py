@@ -472,6 +472,14 @@ class ChatBot:
     async def get_commands(self, user: User) -> list[tuple[str, str, str]]:
         return await self._command_manager.get_commands_of_user(user)
 
+    def count_active_users(self) -> int:
+        """Число записей активных чаттеров по всем каналам (UserListManager, память процесса)."""
+        return self._user_list_manager.count()
+
+    def reset_active_users(self) -> int:
+        """Забыть активных чаттеров на всех каналах (админский сброс, docs/redis.md)."""
+        return self._user_list_manager.reset()
+
     async def get_last_active_users(self, user: User | str) -> list[tuple[str, str]]:
         result = []
         dt = time()

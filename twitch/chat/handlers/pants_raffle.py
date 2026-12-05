@@ -6,7 +6,12 @@ import sqlalchemy as sa
 from database.models import PantsDeny, TwitchUserSettings, User
 from schemas.twitch import ChatMessageWebhookEventSchema
 from twitch.chat.command_manager import text_without_reply_prefix
-from twitch.chat.commands import PantsCommand
+from twitch.chat.commands.pants import (
+    RAFFLE_STATE_TTL_SEC,
+    PantsCommand,
+    clear_raffle_state,
+    get_live_raffle_target,
+)
 from twitch.chat.handlers.handlers import CommonMessagesHandler, HandlerResult
 from twitch.state_manager import SMParam
 
@@ -33,9 +38,8 @@ class PantsRaffleHandler(CommonMessagesHandler):
             return HandlerResult.SKIPED
 
         logger.info(f"Handled `{message.message.text.strip()}`")
-        target = await self._state_manager.get_state(
-            channel=streamer.login_name, command=PantsCommand.command_name, param=SMParam.USER
-        )
+        # Потерянный розыгрыш (рестарт/сбой убили финишёр) чистится здесь же
+        target = await get_live_raffle_target(self._state_manager, streamer.login_name)
         if target is None:
             logger.info("Raffle was not ran on the channel")
             return HandlerResult.SKIPED
@@ -70,6 +74,7 @@ class PantsRaffleHandler(CommonMessagesHandler):
             channel=streamer.login_name,
             command=PantsCommand.command_name,
             param=SMParam.PARTICIPANTS,
+            ttl=RAFFLE_STATE_TTL_SEC,
         )
         logger.info("Added to raffle!")
 
@@ -89,8 +94,5 @@ class PantsRaffleHandler(CommonMessagesHandler):
             chat=streamer,
             message=f"@{message.chatter_user_name} не хочет отдавать свои трусы, поэтому розыгрыш отменяется. Простите, ребят :<",
         )
-        for param in (SMParam.USER, SMParam.PARTICIPANTS, SMParam.RAFFLE_INFO):
-            await self._state_manager.del_state(
-                channel=streamer.login_name, command=PantsCommand.command_name, param=param
-            )
+        await clear_raffle_state(self._state_manager, streamer.login_name)
         return HandlerResult.HANDLED

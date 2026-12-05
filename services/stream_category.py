@@ -29,7 +29,7 @@ from services.cache import Cache
 from services.steam import SteamNowPlaying, SteamService
 from services.twitch_token_service import TwitchTokenExpiredError, TwitchTokenRefreshError
 from twitch.client.twitch import SetChannelGameStatus, Twitch
-from twitch.state_manager import SMParam, StateManager
+from twitch.state_manager import SMParam, StateManager, cooldown_ttl
 from utils.translit import has_cyrillic, translit_variants
 
 logger = logging.getLogger(__name__)
@@ -547,7 +547,13 @@ class StreamCategoryService:
         return last_answer is not None and time() - last_answer < ANSWER_COOLDOWN_SECONDS
 
     async def _mark_answered(self, streamer: User) -> None:
-        await self._sm.set_state(time(), channel=streamer.login_name, command=_COOLDOWN_KEY, param=SMParam.COOLDOWN)
+        await self._sm.set_state(
+            time(),
+            channel=streamer.login_name,
+            command=_COOLDOWN_KEY,
+            param=SMParam.COOLDOWN,
+            ttl=cooldown_ttl(ANSWER_COOLDOWN_SECONDS),
+        )
 
     async def _steam_game(self, streamer: User) -> SteamNowPlaying | None:
         """Игра, запущенная в привязанном Steam стримера — только игра, не утилита."""

@@ -6,8 +6,8 @@ from opentelemetry import trace
 from database.models import TwitchUserSettings, User
 from schemas.twitch import ChatMessageWebhookEventSchema
 from twitch.chat.base.base_command import Command
-from twitch.chat.commands.pants import PantsRaffleMixin
-from twitch.state_manager import SMParam
+from twitch.chat.commands.pants import PantsRaffleMixin, get_live_raffle_target
+from twitch.state_manager import SMParam, cooldown_ttl
 
 logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
@@ -49,7 +49,11 @@ class PantsChangeCommand(PantsRaffleMixin, Command):
         if last_channel_call and time() - last_channel_call < PANTS_CHANGE_CHAT_COOLDOWN_SEC:
             return
         await self._state_manager.set_state(
-            value=time(), channel=streamer.login_name, command=self.command_name, param=SMParam.COOLDOWN
+            value=time(),
+            channel=streamer.login_name,
+            command=self.command_name,
+            param=SMParam.COOLDOWN,
+            ttl=cooldown_ttl(PANTS_CHANGE_CHAT_COOLDOWN_SEC),
         )
 
         last_user_call = await self._state_manager.get_state(
@@ -65,10 +69,9 @@ class PantsChangeCommand(PantsRaffleMixin, Command):
     async def _handle(self, streamer: User, user: str, message: str) -> str | None:
         logger.info("Handle pants change")
 
-        # Пока идёт розыгрыш — новый не стартуем
-        pants_user = await self._state_manager.get_state(
-            channel=streamer.login_name, command=self._raffle_command_name, param=SMParam.USER
-        )
+        # Пока идёт розыгрыш — новый не стартуем (потерянный после рестарта/сбоя
+        # финишёра чистится внутри проверки и пропускает смену)
+        pants_user = await get_live_raffle_target(self._state_manager, streamer.login_name)
         if pants_user:
             return f"Невозможно поменять трусы, пока не разыграли трусы @{pants_user}"
 
@@ -86,16 +89,16 @@ class PantsChangeCommand(PantsRaffleMixin, Command):
             logger.warning("Pants: change_style failed", exc_info=True)
             return "Что-то сломалось в стиралке, и трусы не поменялись :с Попробуй ещё раз чуть позже!"
 
-        # Смена состоялась — только теперь штрафуем 6-часовым КД.
-        # ttl обязателен: дефолтный TTL стейт-менеджера (4ч) короче КД —
-        # без него ключ истёк бы раньше и штраф превратился бы в 4 часа
+        # Смена состоялась — только теперь штрафуем 6-часовым КД. ttl обязателен:
+        # ключ должен пережить КД (дефолтный TTL стейта и без этого длиннее, но
+        # явный срок не даёт привязаться к дефолту, если его уменьшат)
         await self._state_manager.set_state(
             value=time(),
             channel=streamer.login_name,
             command=self.command_name,
             user=target.twitch_id,
             param=SMParam.COOLDOWN,
-            ttl=PANTS_CHANGE_COOLDOWN_SEC + 300,
+            ttl=cooldown_ttl(PANTS_CHANGE_COOLDOWN_SEC),
         )
 
         if old_style is None:

@@ -45,6 +45,19 @@ class UserListManager:
                     break
         self._last_cleanup = dt
 
+    def count(self) -> int:
+        """Число записей активных чаттеров по всем каналам."""
+        return sum(len(q) for q in self._last_messages.values())
+
+    def reset(self) -> int:
+        """Забыть активных чаттеров на всех каналах (админский сброс, docs/redis.md).
+
+        Список заново наполняется сообщениями чата. Возвращает число забытых записей.
+        """
+        forgotten = self.count()
+        self._last_messages.clear()
+        return forgotten
+
     @tracer.start_as_current_span("ChatBot: Handle User List")
     async def handle(self, channel: str, message: ChatMessageWebhookEventSchema):
         entry = ActiveChatter(

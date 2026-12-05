@@ -16,8 +16,19 @@ import pytest
 from database.models import TwitchUserSettings
 from tests.unit.test_pants import make_event
 from twitch.chat.base.cooldown_command import SimpleCDCommand
+from twitch.chat.base.saving_result_command import SavingResultCommand
+from twitch.chat.base.target_command import LAST_APPLY_WINDOW_SEC, SimpleTargetCommand
 from twitch.chat.commands.lurk import LurkCommand
-from twitch.state_manager import InMemoryStateManager, SMParam
+from twitch.state_manager import (
+    COMMON_CHANNEL,
+    COMMON_COMMAND,
+    COMMON_USER,
+    COOLDOWN_TTL_MARGIN_SEC,
+    PARAM_TYPE,
+    InMemoryStateManager,
+    SMParam,
+    cooldown_ttl,
+)
 
 CHANNEL = "streamer"
 
@@ -226,3 +237,171 @@ class TestLurkRegression:
         assert len(send_message_mock.messages) == 2
         assert send_message_mock.messages[1] is None
         assert (await cooldowns(sm, "lurk", 5))[1] is not None
+
+
+MARGIN = COOLDOWN_TTL_MARGIN_SEC
+
+
+class TtlRecorder(InMemoryStateManager):
+    """InMemoryStateManager без TTL — запоминаем, с каким ttl команду просили записать."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.writes: list[tuple[PARAM_TYPE, int | None]] = []
+
+    async def set_state(  # type: ignore[override]
+        self,
+        value,
+        *,
+        channel: str = COMMON_CHANNEL,
+        user=COMMON_USER,
+        command: str = COMMON_COMMAND,
+        param=PARAM_TYPE.DEFAULT,
+        ttl: int | None = None,
+    ):
+        self.writes.append((param, ttl))
+        await super().set_state(value, channel=channel, user=user, command=command, param=param, ttl=ttl)
+
+
+@pytest.fixture
+def recorder() -> TtlRecorder:
+    return TtlRecorder()
+
+
+class OnlyUserCooldownCommand(FakeCDCommand):
+    cooldown_timer_per_chat = None
+
+
+class FakeTargetCommand(SimpleTargetCommand):
+    command_name = "fake_target"
+    command_aliases = ["fake_target"]
+    command_description = "Тестовая команда"
+
+    need_target = True
+    cooldown_timer = 30
+    cooldown_count = 2
+
+    def is_enabled(self, streamer_settings: TwitchUserSettings) -> bool:
+        return True
+
+    async def _no_target_reply(self, user: str) -> str | None:
+        return None
+
+    async def _cooldown_reply(self, user: str, delay: int) -> str | None:
+        return None
+
+    async def _self_call_reply(self, user: str) -> str | None:
+        return None
+
+    async def _bot_call_reply(self, user: str, target: str) -> str | None:
+        return None
+
+    async def _handle(self, streamer, user: str, message: str, targets: list[str]) -> str:
+        return f"@{user} → {targets[0]}"
+
+
+class FakeSavingCommand(SavingResultCommand):
+    command_name = "fake_saving"
+    command_aliases = ["fake_saving"]
+    command_description = "Тестовая команда"
+
+    cooldown_timer = 10
+    refresh_result_timer = 60
+
+    def is_enabled(self, streamer_settings: TwitchUserSettings) -> bool:
+        return True
+
+    async def result_generator(self, old_value: str | None, *, user_id: int, **kwargs: Any) -> str:
+        return "42"
+
+    async def _cooldown_reply(self, user: str, delay: int) -> str | None:
+        return None
+
+    async def _handle_new(self, streamer, user: str, text: str, new_value: str) -> str:
+        return new_value
+
+    async def _handle_old(self, streamer, user: str, text: str, old_value: str, seconds_spend: str) -> str:
+        return old_value
+
+    async def _target_selected(self, user: str, targets: list[str]) -> str | None:
+        return None
+
+
+class TestCooldownTtl:
+    """Ключ кулдауна живёт ровно столько, сколько действует кулдаун (плюс запас), а не
+    дефолтные сутки стейт-менеджера: значение ключа — timestamp, дольше кулдауна оно
+    не нужно, а мёртвые ключи копились в Redis (docs/chatbot.md, «Стейт»)."""
+
+    @pytest.fixture(autouse=True)
+    def chat_bot_with_target_helpers(self, monkeypatch):
+        # Таргет-команды берут у ChatBot хелперы выбора цели (частичные вызовы строятся до парсинга)
+        async def nothing(*args: Any, **kwargs: Any) -> None:
+            return None
+
+        chat_bot = SimpleNamespace(
+            get_random_active_user=nothing,
+            get_random_active_bot=nothing,
+            get_random_active_mod=nothing,
+            _user_list_manager=SimpleNamespace(get_active_users=lambda *args, **kwargs: []),
+        )
+        monkeypatch.setattr("container_runtime.get_container", lambda: SimpleNamespace(chat_bot=lambda: chat_bot))
+
+    def test_helper(self):
+        assert cooldown_ttl(3) == 3 + MARGIN
+        assert cooldown_ttl(6 * 60 * 60) == 6 * 60 * 60 + MARGIN
+        assert cooldown_ttl(None) is None
+        assert cooldown_ttl(0) is None
+
+    async def test_per_chat_and_per_user_cooldowns(self, recorder, send_message_mock, streamer):
+        await FakeCDCommand(recorder, send_message_mock).handle(streamer, event())
+
+        assert send_message_mock.messages == ["ответ"]
+        assert recorder.writes == [(SMParam.COOLDOWN, 60 + MARGIN), (SMParam.COOLDOWN, 300 + MARGIN)]
+
+    async def test_disabled_cooldown_writes_no_key(self, recorder, send_message_mock, streamer):
+        await OnlyUserCooldownCommand(recorder, send_message_mock).handle(streamer, event())
+
+        assert recorder.writes == [(SMParam.COOLDOWN, 300 + MARGIN)]
+
+    async def test_lurk_state_keeps_default_ttl(self, recorder, send_message_mock, streamer):
+        """Не-кулдаунный стейт (лурк) пишется как раньше — с дефолтным TTL менеджера."""
+        await LurkCommand(recorder, send_message_mock, None).handle(
+            streamer, make_event("!лурк", chatter_id=5, chatter_login="cat", chatter_name="Cat")
+        )
+
+        assert (SMParam.DEFAULT, None) in recorder.writes
+        assert (SMParam.COOLDOWN, 30 + MARGIN) in recorder.writes
+
+    async def test_target_command_cooldown_count_and_last_apply(self, recorder, send_message_mock, streamer):
+        """Кулдаун, счётчик вызовов в его окне и LAST_APPLY (его читает !обнять в окне 20 с)."""
+        cmd = FakeTargetCommand(recorder, send_message_mock)
+
+        await cmd.handle(streamer, make_event("!fake_target @bob", chatter_id=1, chatter_login="a", chatter_name="A"))
+
+        assert send_message_mock.messages == ["@A → @bob"]
+        assert recorder.writes == [
+            (SMParam.COOLDOWN, 30 + MARGIN),
+            (SMParam.CALL_COUNT, 30 + MARGIN),
+            (SMParam.LAST_APPLY, LAST_APPLY_WINDOW_SEC + MARGIN),
+        ]
+
+        await cmd.handle(streamer, make_event("!fake_target @bob", chatter_id=1, chatter_login="a", chatter_name="A"))
+
+        assert send_message_mock.messages[-1] == "@A → @bob"  # второй вызов в окне — разрешён (cooldown_count = 2)
+        assert recorder.writes[-2:] == [
+            (SMParam.CALL_COUNT, 30 + MARGIN),
+            (SMParam.LAST_APPLY, LAST_APPLY_WINDOW_SEC + MARGIN),
+        ]
+
+    async def test_saving_result_command_only_cooldown_gets_ttl(self, recorder, send_message_mock, streamer):
+        """Запоминаемый результат живёт по дефолту: он и база дельты, и «было/стало» вне окна обновления."""
+        await FakeSavingCommand(recorder, send_message_mock).handle(
+            streamer, make_event("!fake_saving", chatter_id=1, chatter_login="a", chatter_name="A")
+        )
+
+        assert send_message_mock.messages == ["42"]
+        assert recorder.writes == [
+            (SMParam.COOLDOWN, 10 + MARGIN),
+            (SMParam.PREVIOUS_VALUE, None),
+            (SMParam.PREVIOUS_VALUE_TIME, None),
+        ]

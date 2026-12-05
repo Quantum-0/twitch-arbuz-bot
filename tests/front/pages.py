@@ -20,6 +20,7 @@ from fastapi.templating import Jinja2Templates
 from jinja2 import StrictUndefined
 
 from routers.web.pages import TTS_ROLE_ICONS, TTS_ROLE_LABELS, TTS_TRIGGER_KEYS
+from services import cache_reset
 from tests.front import api_mocks
 from utils.template_globals import register_template_globals
 
@@ -382,6 +383,15 @@ def _pants_collection_404(base_url: str) -> dict[str, Any]:
     }
 
 
+def _admin(base_url: str) -> dict[str, Any]:
+    """Админ-панель: строки «Сброс кэша Redis» рендерятся из реестра групп."""
+    return {
+        "request": MockRequest(base_url),
+        "user": make_user(login_name="quantum075"),
+        "cache_groups": cache_reset.GROUPS,
+    }
+
+
 @dataclass(frozen=True)
 class PageSpec:
     url_path: str
@@ -422,6 +432,7 @@ PAGES: tuple[PageSpec, ...] = (
     PageSpec("/pants/collection/mock_chatter", "pants_collection.html", _pants_collection),
     PageSpec("/pants/collection/nobody", "pants_collection_404.html", _pants_collection_404),
     PageSpec("/pants/mock_streamer", "pants.html", _pants_channel),
+    PageSpec("/admin", "admin.html", _admin),
 )
 
 PAGES_BY_PATH: dict[str, PageSpec] = {spec.url_path: spec for spec in PAGES}
@@ -468,6 +479,18 @@ PAGE_MARKERS: dict[str, tuple[str, ...]] = {
     "/faq": ("Кто такой бот",),
     "/kinda_roadmap": ("Рефакторинг панели",),
     "/cmdlist": ("!кусь",),
+    "/admin": (
+        "Сброс кэша и стейта Redis",
+        "cacheResetBtn",
+        "cacheResetChannel",
+        "cacheResetUser",
+        # строки списка — из реестра групп services/cache_reset.py
+        "Стейт команд — по каналу",
+        "Активные зрители (UserListManager)",
+        "Маркеры EventSub",
+        "cacheCount-state_all",
+        "js/admin.js",
+    ),
     "/pants": (
         "pants-big-number",
         "pants.js",

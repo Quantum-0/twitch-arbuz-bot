@@ -25,22 +25,41 @@ from twitch.state_manager import (
 
 logger = logging.getLogger(__name__)
 
+# Шаг SCAN: полный обход keyspace за минимум roundtrip'ов
+_SCAN_COUNT = 1000
+# Порция удаления в админском сбросе стейта (reset_state): без одного гигантского
+# DEL и без всего стейта в памяти разом
+_RESET_BATCH_SIZE = 500
+
+
+def _sm_key_parts(key: str) -> tuple[str, str, str, str] | None:
+    """(channel, command, user, param) из имени sm:-ключа; None — имя другого формата."""
+    parts = key.split(":")
+    if len(parts) != 5 or parts[0] != "sm":
+        return None
+    return parts[1], parts[2], parts[3], parts[4]
+
+
+def _queue_index_cleanup(pipe: aioredis.client.Pipeline, sm_key: str) -> None:
+    """Добавить в pipeline удаление sm:-ключа из всех четырёх индексных множеств."""
+    parts = _sm_key_parts(sm_key)
+    if parts is None:
+        return
+    channel, command, user, param = parts
+    pipe.srem(f"idx:channel:{channel}", sm_key)
+    pipe.srem(f"idx:command:{command}", sm_key)
+    pipe.srem(f"idx:user:{user}", sm_key)
+    pipe.srem(f"idx:param:{param}", sm_key)
+
 
 async def _cleanup_expired_sm_key(client: aioredis.Redis, expired_key: str) -> None:
     """Удалить истёкший sm:*-ключ из индексных множеств Redis."""
-    parts = expired_key.split(":")
-    if len(parts) != 5:
-        return
-    sm, channel, command, user, param = parts
-    if sm != "sm":
+    if _sm_key_parts(expired_key) is None:
         return
 
     async with client.pipeline(transaction=True) as pipe:
         logger.info("Got removed key: %s", expired_key)
-        pipe.srem(f"idx:channel:{channel}", expired_key)
-        pipe.srem(f"idx:command:{command}", expired_key)
-        pipe.srem(f"idx:user:{user}", expired_key)
-        pipe.srem(f"idx:param:{param}", expired_key)
+        _queue_index_cleanup(pipe, expired_key)
         await pipe.execute()
 
 
@@ -221,6 +240,52 @@ class RedisStateManager(StateManager):
         except aioredis.RedisError as e:
             logger.error(f"Redis недоступен! Ошибка: {e}")
             return 0
+
+    async def iter_state_keys(self, *, channel: str | None = None, user: USER_TYPE | None = None) -> AsyncIterator[str]:
+        """sm:-ключи области: канала, пользователя (по всем каналам, включая COMMON) или все."""
+        match = f"sm:{channel}:*" if channel else "sm:*:*:*:*"
+        user_part = None if user is None else str(user)
+        async for key in self._r.scan_iter(match=match, count=_SCAN_COUNT):
+            if user_part is None:
+                yield key
+            else:
+                parts = _sm_key_parts(key)
+                if parts is not None and parts[2] == user_part:
+                    yield key
+
+    async def reset_state(self, *, channel: str | None = None, user: USER_TYPE | None = None) -> int:
+        """Админский сброс стейта (docs/redis.md): удалить sm:-ключи канала / пользователя /
+        все и сразу вычистить их из индексных множеств — не дожидаясь, пока
+        keyspace-listener разберёт события удаления.
+
+        В отличие от get/set/del ошибки Redis не глушит: админ должен видеть неудачу.
+        """
+        removed = 0
+        batch: list[str] = []
+        async for key in self.iter_state_keys(channel=channel, user=user):
+            batch.append(key)
+            if len(batch) >= _RESET_BATCH_SIZE:
+                await self._forget_keys(batch)
+                removed += len(batch)
+                batch = []
+        await self._forget_keys(batch)
+        removed += len(batch)
+        if channel is None and user is None:
+            # Все sm:-ключи удалены — в idx:* могли остаться только ссылки на
+            # уже несуществующие ключи
+            index_keys = [key async for key in self._r.scan_iter(match="idx:*", count=_SCAN_COUNT)]
+            for start in range(0, len(index_keys), _RESET_BATCH_SIZE):
+                await self._r.delete(*index_keys[start : start + _RESET_BATCH_SIZE])
+        return removed
+
+    async def _forget_keys(self, keys: list[str]) -> None:
+        if not keys:
+            return
+        async with self._r.pipeline(transaction=False) as pipe:
+            pipe.delete(*keys)
+            for key in keys:
+                _queue_index_cleanup(pipe, key)
+            await pipe.execute()
 
     @tracer.start_as_current_span("SM: Get All State")
     async def get_all_from_channel(

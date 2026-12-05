@@ -11,7 +11,8 @@ import pytest
 
 from services.pants import CurrentPants, MySummary, TopEntry
 from tests.unit.fixtures.fake_redis import SessionCtx
-from tests.unit.test_pants import FakeChatBot, make_event
+from tests.unit.test_pants import FakeChatBot, lost_ctx, make_event, part, set_raffle
+from twitch.chat.commands.pants import RAFFLE_FINISH_DELAY_SEC
 from twitch.chat.commands.pants_change import PantsChangeCommand
 from twitch.chat.commands.pants_stats import (
     MyPantsCommand,
@@ -133,7 +134,7 @@ class TestPantsChange:
     async def test_rejection_does_not_arm_cooldown(self, make_change_command, sm, streamer):
         """Отказ «идёт розыгрыш» не вешает 6-часовой КД: следом смена проходит."""
         cmd, pants = make_change_command()
-        await sm.set_state("User2", channel=CHANNEL, command="pants", param=SMParam.USER)
+        await set_raffle(sm, "User2", [])
 
         rejected = await cmd._handle(streamer, "Chatter", "!сменитьтрусы")
         assert "Невозможно поменять трусы" in rejected
@@ -177,11 +178,26 @@ class TestPantsChange:
 
     async def test_blocked_while_raffle_active(self, make_change_command, sm, streamer):
         cmd, _ = make_change_command()
-        await sm.set_state("User2", channel=CHANNEL, command="pants", param=SMParam.USER)
+        await set_raffle(sm, "User2", [])
 
         response = await cmd._handle(streamer, "Chatter", "!сменитьтрусы")
 
         assert "Невозможно поменять трусы" in response
+
+    async def test_lost_raffle_does_not_block_change(self, make_change_command, sm, streamer, no_background_tasks):
+        """Розыгрыш, чей финишёр погиб вместе с процессом, не мешает смене:
+        стейт чистится и старая пара уходит в новый розыгрыш."""
+        cmd, pants = make_change_command()
+        pants.change_result = (OLD_STYLE, NEW_STYLE)
+        await set_raffle(sm, "User2", [part("A", 201)], lost_ctx())
+
+        response = await cmd._handle(streamer, "Chatter", "!сменитьтрусы")
+
+        assert f"снимает свои {OLD_STYLE.title()}" in response
+        assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.USER) == "Chatter"
+        assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS) == []
+        await asyncio.sleep(0)  # даём созданной задаче fake_delay выполниться
+        assert no_background_tasks == [RAFFLE_FINISH_DELAY_SEC]
 
     async def test_chatter_not_active(self, make_change_command, sm, streamer):
         cmd, _ = make_change_command(active=[])

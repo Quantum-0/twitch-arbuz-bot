@@ -9,7 +9,7 @@ from opentelemetry import trace
 from database.models import User
 from schemas.twitch import ChatMessageWebhookEventSchema
 from twitch.chat.base.base_command import Command
-from twitch.state_manager import SMParam
+from twitch.state_manager import SMParam, cooldown_ttl
 from twitch.utils import extract_targets
 
 logger = logging.getLogger(__name__)
@@ -84,6 +84,7 @@ class SavingResultCommand(Command):
                 command=self.command_name,
                 param=SMParam.COOLDOWN,
                 value=time(),
+                ttl=cooldown_ttl(self.cooldown_timer),
             )
 
         if self.refresh_result_timer and last_result_time and time() - last_result_time < self.refresh_result_timer:

@@ -19,7 +19,7 @@ from schemas.twitch import ChatMessageWebhookEventSchema
 from services.bans import MAX_BAN_DURATION, BanService, looks_like_duration, parse_ban_duration
 from twitch.chat.base.base_command import Command
 from twitch.client.twitch import Twitch
-from twitch.state_manager import SMParam, StateManager
+from twitch.state_manager import SMParam, StateManager, cooldown_ttl
 from utils.chat_roles import is_streamer_or_moderator
 
 logger = logging.getLogger(__name__)
@@ -118,6 +118,7 @@ class BanCommand(Command):
             command=self.command_name,
             param=SMParam.COOLDOWN,
             value=time(),
+            ttl=cooldown_ttl(self.cooldown_timer_per_user),
         )
 
         parts = message.message.text.split()

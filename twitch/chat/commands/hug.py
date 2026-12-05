@@ -2,7 +2,7 @@ import random
 from time import time
 
 from database.models import TwitchUserSettings, User
-from twitch.chat.base.target_command import SimpleTargetCommand
+from twitch.chat.base.target_command import LAST_APPLY_WINDOW_SEC, SimpleTargetCommand
 from twitch.state_manager import SMParam
 from twitch.utils import delay_to_seconds, join_targets
 
@@ -30,7 +30,7 @@ class HugCommand(SimpleTargetCommand):
                 command=self.command_name,
                 param=SMParam.LAST_APPLY,
             )
-            if last_hug_target and time() - last_hug_target < 20:
+            if last_hug_target and time() - last_hug_target < LAST_APPLY_WINDOW_SEC:
                 join_to_hugs_str = "присоединяется к обнимашкам и "
         variants = [
             f"@{user} {join_to_hugs_str}обнимает {target}",

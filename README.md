@@ -46,6 +46,8 @@ MQTT/EMQX, APScheduler, Jinja2 + Vanilla JS. Менеджер зависимос
   [docs/consent.md](docs/consent.md).
 - **Мониторинг** — статистика сервиса `/stats`, карта потоков `/flowviz`,
   метрики хоста `/server` — [docs/monitoring.md](docs/monitoring.md).
+- **Redis** — какие ключи для чего и сколько живут, сброс кэша и стейта по группам
+  из `/admin` — [docs/redis.md](docs/redis.md).
 
 Устройство приложения (компоненты, жизненный цикл, фоновые джобы) —
 [docs/architecture.md](docs/architecture.md); прод-сервер и бэкапы —

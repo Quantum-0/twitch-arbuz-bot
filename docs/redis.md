@@ -1,0 +1,107 @@
+# Redis: что лежит, сроки жизни и сброс из админки
+
+Один инстанс (`settings.redis.url`), два клиента в `container.py`: `redis`
+(`decode_responses=True`) и `binary_redis` (pickle для `Cache.as_cached`). Персистентности
+нет (`redis.conf`: `save ""`, `appendonly no`) — перезапуск Redis оставляет пустой инстанс,
+приложение это переживает. Всё, что обязано жить дольше, лежит в PostgreSQL.
+
+## Стейт чат-бота
+
+`RedisStateManager` (`services/redis_state_manager.py`): ключи
+`sm:{channel}:{command}:{user}:{param}` и индексные множества
+`idx:{channel|command|user|param}:{значение}` (для выборок по части измерений). Индексы
+без TTL — их чистит keyspace-listener по событиям `expired`/`del` (подписка на
+`__keyevent@0__:*`, то есть на базу с индексом 0).
+
+TTL ключа — по фактическому сроку жизни значения, а не «дефолтные сутки»:
+
+| Что | TTL | Где задаётся |
+|---|---|---|
+| Кулдауны команд, TTS, «что за игра», КД целей `!трусы`, `LAST_APPLY` | длительность КД + 60 с | `cooldown_ttl()` в `twitch/state_manager.py` |
+| Стейт розыгрыша трусов (`user`, `participants`, `raffle_info`) | 5 мин | `RAFFLE_STATE_TTL_SEC` в `twitch/chat/commands/pants.py` |
+| Остальное: лурк, «упавший кубик», запоминаемые результаты | 24 ч (дефолт менеджера) | `container.py:state_manager` |
+
+Кулдаун проверяется сравнением timestamp, поэтому ключу достаточно пережить сам кулдаун.
+Время старта розыгрыша хранится в `raffle_info` (`started_at`): розыгрыш старше
+`RAFFLE_MAX_DURATION_SEC` считается потерянным (рестарт или сбой убил фоновую задачу
+финишёра) и чистится при первом же обращении — `get_live_raffle_target`.
+
+## Кэш и служебные ключи
+
+| Ключ | TTL | Что |
+|---|---|---|
+| `cache:as_cached:{функция}:{hash}` | 2 мин | ответы функций через `Cache.as_cached` (профиль: стрим, число фолловеров) |
+| `cache:twitch:rewards:{twitch_id}` | 10 мин | награды канала |
+| `cache:online_streams` | 5 мин | множество логинов онлайн-стримов |
+| `cache:steam:app_is_utility:{app_id}` | 30 дней | признак «стримерская утилита» в Steam |
+| `cache:bans:u:{twitch_id}` | до 60 с | баны пользователя (сбрасывается при изменении) |
+| `cache:overlay_cmds:{channel_id}:{name}` | 15 мин | временные команды оверлеев |
+| `cache:landing:users_count` | 1 ч | счётчик пользователей для JSON-LD |
+| `cache:eventsub:overlay:{twitch_id}` / `:users` | 10 мин / 24 ч | heartbeat оверлея / реестр каналов с подписками |
+| `cache:eventsub:reward:{alive,sub}:{twitch_id}` / `:users` | 3 мин, 30 мин / 24 ч | heartbeat, отметка «подписка есть», реестр каналов |
+| `cache:reward_redemption:{id}` | 1 ч | дедуп обработки выкупа награды |
+| `cache:revocation_notified:{twitch_id}` | 24 ч | дедуп уведомления об отзыве подписки |
+| `cache:reward_autofulfill_notified:{id}:{reward}` | 24 ч | дедуп уведомления о выключенном автополнении |
+| `cache:shoutout:cd:{twitch_id}` / `:target:{twitch_id}` | 2 мин / 1 ч | лимиты шаутаутов Twitch |
+| `cache:follow_admin_check:{user.id}` | 30 мин | троттл фоновой проверки фоллоу |
+| `cache:telegram:restart_notify_cd:{user.id}` | окно рестарта стрима | защита от дубля уведомления |
+| `rate_limit:{ключ}` | окно лимита (30–600 с) | счётчики `Cache.check_rate_limit` |
+| `twitch:app_access_token` | 5 мин | токен приложения |
+| `twitch:refresh:{user.id}`, `ma:refresh:{user.id}` | 60 с | локи обновления токенов |
+| `sse:grace:{twitch_id}:{channel}` | 15 с | окно переподключения SSE-клиента |
+
+## Что сбрасывать нельзя
+
+Это данные, а не кэш; ни одна группа сброса их не трогает:
+
+- `statistics:bucket:*`, `statistics:channels:*` — несброшенная статистика (выгружается
+  в PostgreSQL каждые 10 минут, TTL 2 ч);
+- `server_metrics:buffer` / `:prev` / `:last` — буфер и счётчики метрик хоста
+  (агрегация раз в 6 часов);
+- `pg_stats:prev` — прошлый снимок счётчиков PostgreSQL (дельты метрик).
+
+## Сброс из админки (`/admin`)
+
+Секция «Сброс кэша и стейта Redis»: отмечаются группы, для стейта по каналу или
+пользователю указывается область, кнопка «Сбросить выбранное» с `confirm()`. Рядом с
+каждой группой — число записей прямо сейчас.
+
+Реестр групп — `GROUPS` в `services/cache_reset.py` (он же рендерит список на странице):
+
+| id | Группа | Что удаляется |
+|---|---|---|
+| `state_all` | Стейт команд — всё | все `sm:*` и `idx:*` |
+| `state_channel` | Стейт команд — по каналу | `sm:{логин}:*` |
+| `state_user` | Стейт команд — по пользователю | `sm:*:*:{twitch_id или логин}:*` по всем каналам, включая `COMMON` |
+| `user_list` | Активные зрители | `UserListManager` — память процесса, не Redis |
+| `twitch_api` | Ответы API Twitch и Steam | `cache:as_cached:*`, `cache:twitch:*`, `cache:online_streams`, `twitch:app_access_token`, `cache:steam:*` |
+| `web_cache` | Кэш страниц | `cache:bans:*`, `cache:overlay_cmds:*`, `cache:landing:*` |
+| `rate_limits` | Рейт-лимиты и кулдауны | `rate_limit:*`, `cache:shoutout:*`, `cache:follow_admin_check:*`, `cache:telegram:restart_notify_cd:*` |
+| `eventsub_markers` | Маркеры EventSub | `cache:eventsub:*`, `cache:reward_redemption:*`, `cache:revocation_notified:*`, `cache:reward_autofulfill_notified:*` |
+
+Правила:
+
+- Ключ вне всех групп считается данными и не сбрасывается никогда. Новый вид ключей —
+  определите его в группу (или осознанно оставьте несбрасываемым) и добавьте строку
+  в таблицу выше.
+- Реестры `cache:eventsub:overlay:users` и `cache:eventsub:reward:users` исключены из
+  `eventsub_markers`: без них фоновые джобы не найдут подписки, которые сами не удалятся.
+- Стейт удаляется вместе с записями индексных множеств сразу
+  (`RedisStateManager.reset_state`), не дожидаясь keyspace-событий; остальные группы —
+  `SCAN` + удаление батчами по 500, без `KEYS`.
+- Сброс стейта снимает все кулдауны разом и забывает идущие розыгрыши, лурк и
+  запоминаемые результаты — это ожидаемый эффект.
+
+Ручки (`routers/api/admin_api.py`, доступ — HTTP Basic админки **и** сессия):
+
+- `GET /api/admin/cache/stats?channel=&user=` — число записей в каждой группе, число
+  несбрасываемых ключей и всего ключей; у групп с областью без канала/пользователя
+  `count: null`.
+- `POST /api/admin/cache/reset` — тело `{"groups": [...], "channel": "...", "user": "..."}`;
+  группе без её области — 400 до любого удаления; Redis недоступен — 503.
+
+## Тесты
+
+`tests/unit/test_redis_state_manager.py` (сброс стейта и чистка индексов),
+`test_cache_reset.py` (классификация ключей, счётчики, сброс), `test_admin_cache_api.py`
+(ручки), `tests/front/test_admin_page.py` (страница).

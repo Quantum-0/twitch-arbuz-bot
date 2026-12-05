@@ -24,9 +24,36 @@
 
 <div id="depositStatus" class="admin-status"></div>
 
+<h2 style="margin-top: 40px">Сброс кэша и стейта Redis</h2>
+
+<div class="admin-row">
+    <input type="text" id="cacheResetChannel" placeholder="Канал: логин Twitch" maxlength="64" autocomplete="off">
+    <input type="text" id="cacheResetUser" placeholder="Пользователь: twitch ID или логин" maxlength="64" autocomplete="off">
+</div>
+
+<div id="cacheResetGroups" class="admin-cache-groups">
+    {% for group in cache_groups %}
+    <label class="admin-cache-item">
+        <input type="checkbox" value="{{ group.id }}" data-title="{{ group.title }}" data-scope="{{ group.state_scope or '' }}">
+        <span class="admin-cache-text">
+            <span class="admin-cache-title">{{ group.title }}{% if group.needs_scope %} <span class="admin-cache-scope-hint">— нужна область выше</span>{% endif %}</span>
+            <span class="admin-cache-desc">{{ group.description }}</span>
+        </span>
+        <span class="admin-cache-count" id="cacheCount-{{ group.id }}">…</span>
+    </label>
+    {% endfor %}
+</div>
+
+<button id="cacheResetBtn" class="btn-danger admin-cache-btn">Сбросить выбранное</button>
+
+<div class="admin-cache-note">
+    Статистика, метрики хоста и локи на обновление токенов — это данные, а не кэш: они не сбрасываются.
+    <span id="cacheResetStats"></span>
+</div>
+
 {% endblock %}
 
 {% block body_scripts %}
-<script src="/static/js/user-suggest.js"></script>
-<script src="/static/js/admin.js"></script>
+<script src="{{ static_url('js/user-suggest.js') }}"></script>
+<script src="{{ static_url('js/admin.js') }}"></script>
 {% endblock %}
