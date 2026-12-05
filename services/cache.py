@@ -124,6 +124,22 @@ class Cache:
             if not no_error:
                 raise
 
+    async def delete_by_pattern(self, pattern: str, no_error: bool = True) -> int:
+        """Удалить все ключи ``cache:{pattern}`` (glob-маска Redis). Вернуть число удалённых.
+
+        SCAN + DELETE пакетами: KEYS заблокировал бы Redis на всё время выборки.
+        """
+        try:
+            deleted = 0
+            async for key in self._r.scan_iter(match=f"cache:{pattern}", count=1000):
+                deleted += int(await self._r.delete(key))
+            return deleted
+        except Exception:
+            logger.error("Error deleting by pattern from redis", exc_info=True)
+            if not no_error:
+                raise
+        return 0
+
     async def check_rate_limit(self, key: str, limit: int, window_s: int) -> bool:
         key = "rate_limit:" + key
         try:

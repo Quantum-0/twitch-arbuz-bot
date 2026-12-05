@@ -30,4 +30,49 @@
         <img src="https://shared.fastly.steamstatic.com/community_assets/images/steamworks_docs/russian/sits_large_border.png"/>
     </a>
 </div>
+
+{% if riot_beta or riot_linked %}
+<div style="margin-top: 20px;" id="riot-block">
+    <h4>Riot Games — LoL / Valorant / TFT</h4>
+    {% if not riot_beta %}
+    <p><small>Интеграция в закрытом тесте — команды Riot на канале выключены. Привязанный аккаунт можно отвязать.</small></p>
+    {% else %}
+    <p><small>Привязка аккаунта включает команды <code>!ранг</code>, <code>!тег</code>, <code>!матч</code>, <code>!катки</code> и ответы на «с кем играешь?» — тумблеры в разделе <a href="/panel/chatbot#cmd-category-riot">«Чат-бот»</a>.</small></p>
+    {% endif %}
+    <p id="riot-status-line">
+        {% if riot_linked %}
+            Привязан: <b id="riot-riot-id">{{ user.riot.riot_id }}</b>
+            {%- if user.riot.lol_platform %} · LoL ({{ user.riot.lol_platform|upper }}){% endif -%}
+            {%- if user.riot.tft_platform %} · TFT ({{ user.riot.tft_platform|upper }}){% endif -%}
+        {% else %}
+            Riot-аккаунт не привязан.
+        {% endif %}
+    </p>
+
+    {% if riot_rso_enabled and riot_beta %}
+        <a href="/auth/riot" id="riot-rso-link" {% if riot_linked %}hidden{% endif %}>
+            <button type="button" class="install-btn">Войти через Riot</button>
+        </a>
+    {% endif %}
+
+    {% if riot_manual_enabled and riot_beta %}
+        <form id="riot-link-form" class="riot-link-form" {% if riot_linked %}hidden{% endif %}>
+            <input type="text" id="riot-id-input" name="riot_id" placeholder="Riot ID: Имя#ТЕГ" maxlength="40" autocomplete="off" required>
+            <button type="submit" class="install-btn">Привязать по Riot ID</button>
+        </form>
+    {% endif %}
+
+    <button class="btn-danger" id="riot-unlink-btn" type="button" {% if not riot_linked %}hidden{% endif %}>
+        Отвязать Riot
+    </button>
+
+    <p><small>Привязка делает ваши игровые данные (ранг, история матчей; для ответа «с кем играешь?» — ваш Twitch-логин как тиммейта стримера) публичными в чате каналов, где работает бот. Хранятся только Riot ID и идентификатор аккаунта; отвязка удаляет их. Официальный ранг показывается как есть, без расчётов.</small></p>
+
+    {% if riot_beta %}
+    <div class="riot-legal-page-end">
+        {% include "riot_disclaimer.html" %}
+    </div>
+    {% endif %}
+</div>
+{% endif %}
 {% endblock %}

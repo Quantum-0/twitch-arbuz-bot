@@ -7,5 +7,8 @@ Disallow: /login
 Disallow: /login-callback
 Disallow: /files/
 Disallow: /dock/
+# Riot Sign On и файл верификации домена — служебные, не для индексации и sitemap.
+Disallow: /auth/riot*
+Disallow: /riot.txt
 
 Sitemap: https://bot.quantum0.ru/sitemap.xml

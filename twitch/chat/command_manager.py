@@ -74,7 +74,7 @@ class CommandsManager:
             )
             return
         for cmd in self.commands:
-            if not cmd.is_enabled(user_settings):
+            if not cmd.is_enabled(user_settings) or not cmd.is_available_for(streamer):
                 continue
             # Обработка реплаев
             message.message.text = text_without_reply_prefix(message)
@@ -93,7 +93,7 @@ class CommandsManager:
         user_settings: TwitchUserSettings = user.settings
         result = []
         for cmd in self.commands:
-            if cmd.is_enabled(user_settings):
+            if cmd.is_enabled(user_settings) and cmd.is_available_for(user):
                 result.append(
                     (
                         cmd.command_name,

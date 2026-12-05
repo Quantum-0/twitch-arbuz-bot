@@ -19,6 +19,15 @@ REWARDS: list[dict[str, Any]] = [
     {"id": "44444444-4444-4444-8444-444444444444", "title": "Цунами", "cost": 20000, "is_enabled": True},
 ]
 
+# Статус ключа Riot для карточки /admin (все методы /api/admin/riot/key; сам ключ не отдаётся).
+RIOT_KEY_STATUS: dict[str, Any] = {
+    "source": "env",
+    "masked": "RGAPI-1234…6666",
+    "updated_at": None,
+    "rejected": [],
+    "warning": None,
+}
+
 # Ответы GET /api/user/check/<name>: формат CheckStatusResponseSchema.
 CHECK_RESPONSES: dict[str, dict[str, Any]] = {
     "/api/user/check/sse": {"result": True, "problems": [], "warnings": []},
@@ -134,6 +143,9 @@ EXACT_RESPONSES: dict[tuple[str, str], dict[str, Any]] = {
     ("GET", "/api/admin/flowviz"): FLOWVIZ_RESPONSE,
     ("GET", "/api/admin/cache/stats"): CACHE_STATS_RESPONSE,
     ("POST", "/api/admin/cache/reset"): CACHE_RESET_RESPONSE,
+    ("GET", "/api/admin/riot/key"): RIOT_KEY_STATUS,
+    ("POST", "/api/admin/riot/key"): RIOT_KEY_STATUS,
+    ("DELETE", "/api/admin/riot/key"): RIOT_KEY_STATUS,
 }
 
 

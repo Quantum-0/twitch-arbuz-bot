@@ -123,6 +123,7 @@ async def user_auth(
             joinedload(User.links),
             joinedload(User.tts),
             joinedload(User.telegram),
+            joinedload(User.riot),
         )
     )
     user: User | None = result.scalar_one_or_none()  # type: ignore
@@ -182,6 +183,7 @@ async def user_auth_optional(
             joinedload(User.links),
             joinedload(User.tts),
             joinedload(User.telegram),
+            joinedload(User.riot),
         )
     )
     user: User | None = result.scalar_one_or_none()  # type: ignore

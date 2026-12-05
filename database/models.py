@@ -133,6 +133,12 @@ class User(Base):
         back_populates="user",
         cascade="all, delete",
     )
+    riot: Mapped["RiotAccount | None"] = relationship(
+        "RiotAccount",
+        uselist=False,
+        back_populates="user",
+        cascade="all, delete",
+    )
     likes_given: Mapped[list["UserLike"]] = relationship(
         "UserLike",
         foreign_keys="UserLike.from_user_id",
@@ -265,6 +271,17 @@ class TwitchUserSettings(Base):
     )
 
     enable_category: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
+
+    # Riot Games — LoL / TFT / VALORANT (docs/riot.md). Работают только при
+    # привязанном аккаунте (User.riot). Колонка enable_riot выше — другая фича,
+    # к этим командам отношения не имеет.
+    enable_riot_rank: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
+    enable_riot_tag: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
+    enable_riot_match: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
+    enable_riot_recent: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
+    enable_riot_mains: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
+    enable_riot_last: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
+    enable_riot_party: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
 
     personal_pasta: Mapped[str] = mapped_column(String, default=None, nullable=True)
 
@@ -1009,6 +1026,44 @@ class TelegramSettings(Base):
     telegram_username: Mapped[str | None] = mapped_column(String, nullable=True, default=None)
 
     user: Mapped["User"] = relationship("User", back_populates="telegram")
+
+
+class RiotAccount(Base):
+    """Привязанный Riot-аккаунт стримера (docs/riot.md).
+
+    Хранятся только идентификаторы: PUUID (ровно 78 символов) и Riot ID. Игровые
+    данные (ранг, матчи, текущая игра) не сохраняются — только кэш RiotService
+    в Redis. Строка удаляется при отвязке и вместе с пользователем.
+    """
+
+    __tablename__ = "riot_accounts"
+
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("twitch_bot_users.id", ondelete="CASCADE"), primary_key=True
+    )
+    # Один Riot-аккаунт — один пользователь сайта.
+    puuid: Mapped[str] = mapped_column(String(78), unique=True, nullable=False)
+    game_name: Mapped[str | None] = mapped_column(String, nullable=True, default=None)
+    tag_line: Mapped[str | None] = mapped_column(String, nullable=True, default=None)
+    # Региональный кластер (europe/americas/asia/sea) — где аккаунт нашёлся по Riot ID.
+    region: Mapped[str] = mapped_column(String, nullable=False, default="europe", server_default="europe")
+    # Платформы, где аккаунт играл (region/by-game и active-shards): без них нельзя
+    # звать платформенные эндпоинты — None = в игру не играл.
+    lol_platform: Mapped[str | None] = mapped_column(String(16), nullable=True, default=None)
+    tft_platform: Mapped[str | None] = mapped_column(String(16), nullable=True, default=None)
+    val_shard: Mapped[str | None] = mapped_column(String(16), nullable=True, default=None)
+    # manual — по Riot ID (personal-ключ), rso — через Riot Sign On.
+    linked_via: Mapped[str] = mapped_column(String(8), nullable=False, default="manual", server_default="manual")
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
+
+    user: Mapped["User"] = relationship("User", back_populates="riot")
+
+    @property
+    def riot_id(self) -> str:
+        """«GameName#TAG»; если имени нет — только PUUID."""
+        if self.game_name and self.tag_line:
+            return f"{self.game_name}#{self.tag_line}"
+        return self.game_name or self.tag_line or self.puuid
 
 
 @event.listens_for(User, "after_insert")

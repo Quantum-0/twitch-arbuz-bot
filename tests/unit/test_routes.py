@@ -200,6 +200,139 @@ async def test_panel_ai_stickers_and_tts_pages(client, user_auth_mock):
     assert resp.status_code == 200
 
 
+# ── Riot: закрытая бета на уровне страниц (docs/riot.md, «Что видит канал вне беты») ──
+
+RIOT_PAGE_MARKERS = (
+    "riot-legal",
+    "isn't endorsed by Riot Games",
+    "не одобрен Riot Games",
+    "riot-block",
+    "riot-id-input",
+    "Войти через Riot",
+    "cmd-category-riot",
+)
+LEGAL = 'class="riot-legal"'
+RIOT_ALIASES = ("!ранг", "!тег", "!матч", "!катки", "!чемпионы", "!последняя")
+RIOT_FLAGS = (
+    "enable_riot_rank",
+    "enable_riot_tag",
+    "enable_riot_match",
+    "enable_riot_recent",
+    "enable_riot_mains",
+    "enable_riot_last",
+)
+
+
+def _override(value):
+    """Override зависимости без параметров (callable с параметром FastAPI зовёт как factory)."""
+
+    def override():
+        return value
+
+    return override
+
+
+@pytest.mark.asyncio
+async def test_pages_hide_riot_outside_beta(client, user_auth_mock, monkeypatch):
+    """Логин вне RIOT_BETA_USERS: ни дисклеймера, ни блока привязки, ни категории команд."""
+    monkeypatch.setattr(settings.riot, "beta_users", "somebody_else")
+    for path in ("/panel", "/panel/other", "/panel/chatbot", "/kinda_roadmap", "/about"):
+        resp = await client.get(path)
+        assert resp.status_code == 200, path
+        for marker in RIOT_PAGE_MARKERS:
+            assert marker not in resp.text, f"{path}: {marker}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("beta_users", ["somebody_else", "*"])
+async def test_regular_pages_never_carry_disclaimer(client, monkeypatch, beta_users):
+    """Дисклеймер Riot живёт только в секциях Riot — обычные страницы чисты даже при открытой бете."""
+    monkeypatch.setattr(settings.riot, "beta_users", beta_users)
+    for path in ("/", "/faq", "/kinda_roadmap", "/about"):
+        resp = await client.get(path)
+        assert resp.status_code == 200, path
+        assert LEGAL not in resp.text, path
+        assert "не одобрен Riot Games" not in resp.text, path
+
+
+@pytest.mark.asyncio
+async def test_beta_user_sees_disclaimer_in_riot_sections(client, user_auth_mock, test_user, monkeypatch):
+    """Бета-тестер: дисклеймер ровно по одному в секции Riot обеих страниц панели."""
+    monkeypatch.setattr(settings.riot, "beta_users", test_user.login_name)
+
+    other = await client.get("/panel/other")
+    assert 'id="riot-block"' in other.text
+    assert 'id="riot-id-input"' in other.text
+    assert other.text.count(LEGAL) == 1
+
+    chatbot = await client.get("/panel/chatbot")
+    assert 'id="cmd-category-riot"' in chatbot.text
+    assert chatbot.text.count(LEGAL) == 1
+
+    for path in ("/kinda_roadmap", "/about"):
+        assert LEGAL not in (await client.get(path)).text, path
+
+
+@pytest.mark.asyncio
+async def test_cmdlist_omits_riot_commands_outside_beta(client, user_auth_mock, test_user, db_session, monkeypatch):
+    """Вне беты Riot-команд нет и в /cmdlist — даже с включёнными тумблерами."""
+    import inspect
+    from types import SimpleNamespace
+
+    from main import app
+    from routers.security_helpers import user_auth_optional
+    from routers.web.pages import command_list_page
+    from twitch.chat.command_manager import CommandsManager
+    from twitch.chat.commands.riot import RIOT_COMMANDS
+    from twitch.state_manager import InMemoryStateManager
+
+    monkeypatch.setattr("container_runtime.get_container", lambda: SimpleNamespace(chat_bot=lambda: object()))
+    async with db_session.begin_nested():
+        for flag in RIOT_FLAGS:
+            setattr(test_user.settings, flag, True)
+
+    async def send(chat, message):  # noqa: ARG001
+        pass
+
+    manager = CommandsManager(InMemoryStateManager(), send, None)
+    for command in RIOT_COMMANDS:
+        manager.register(command)
+
+    sig = inspect.signature(command_list_page)
+    overrides = {
+        sig.parameters["chat_bot"].annotation.__metadata__[0].dependency: SimpleNamespace(
+            get_commands=manager.get_commands_of_user
+        ),
+        sig.parameters["cache"].annotation.__metadata__[0].dependency: SimpleNamespace(_r=None),
+    }
+    for dependency, value in overrides.items():
+        app.dependency_overrides[dependency] = _override(value)
+    try:
+        monkeypatch.setattr(settings.riot, "beta_users", "somebody_else")
+        resp = await client.get("/cmdlist", params={"streamer": test_user.login_name})
+        assert resp.status_code == 200, resp.text[:300]
+        assert test_user.login_name in resp.text
+        for alias in RIOT_ALIASES:
+            assert alias not in resp.text, alias
+        assert LEGAL not in resp.text
+
+        monkeypatch.setattr(settings.riot, "beta_users", test_user.login_name)
+        resp = await client.get("/cmdlist", params={"streamer": test_user.login_name})
+        for alias in RIOT_ALIASES:
+            assert alias in resp.text, alias
+        # Дисклеймер — про содержание страницы (Riot-команды канала), под таблицей команд
+        assert resp.text.count(LEGAL) == 1
+        assert resp.text.index("</table>") < resp.text.index(LEGAL)
+
+        # Он не зависит от того, кто смотрит: аноним на той же странице видит его тоже
+        app.dependency_overrides.pop(user_auth_optional, None)
+        resp = await client.get("/cmdlist", params={"streamer": test_user.login_name})
+        assert resp.text.count(LEGAL) == 1
+    finally:
+        for dependency in overrides:
+            app.dependency_overrides.pop(dependency, None)
+
+
 @pytest.mark.asyncio
 async def test_todo(client, user_auth_mock):
     resp = await client.get("/kinda_roadmap")

@@ -101,6 +101,6 @@ async def test_user(db_session):
     # SELECT'ом), а меню пользователя читает её на каждой странице.
     await db_session.refresh(
         user,
-        attribute_names=["settings", "memealerts", "links", "tts", "telegram", "balance"],
+        attribute_names=["settings", "memealerts", "links", "tts", "telegram", "riot", "balance"],
     )
     return user

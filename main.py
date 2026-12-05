@@ -35,11 +35,14 @@ from routers.routers import api_router, router_for_robots, user_router
 from schemas.api import StatsType
 from services.live_metrics import install_httpx_twitch_counter, live_metrics
 from utils.logging_conf import LOGGING_CONFIG
+from utils.misc import scrub_sentry_event
 
 if settings.app.sentry_dsn:
     sentry_sdk.init(
         dsn=str(settings.app.sentry_dsn),
         integrations=[StarletteIntegration(), FastApiIntegration()],
+        # Ключ Riot API не должен уходить в GlitchTip ни локальными переменными, ни телом запроса.
+        before_send=scrub_sentry_event,
     )
 else:
     logging.getLogger(__name__).warning("Sentry DSN is not defined!")

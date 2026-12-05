@@ -69,6 +69,12 @@
     </tbody>
 </table>
 
+{% if riot_listed %}
+<div class="riot-legal-page-end" style="margin-top: 16px;">
+    {% include "riot_disclaimer.html" %}
+</div>
+{% endif %}
+
 {% if commands|length == 0 %}
 <p style="margin-top: 20px;">Нет доступных команд.</p>
 {% endif %}

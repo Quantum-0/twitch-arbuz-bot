@@ -127,7 +127,9 @@ async def front_page(
     1. Ни один запрос не уходит дальше локального сервера: внешние вызовы
        (twitch/memealerts/ai-tunnel/CDN) перехватываются, фиксируются и
        роняют тест в teardown.
-    2. Ошибки JS (pageerror + console.error) роняют тест в teardown.
+    2. Ошибки JS (pageerror + console.error) роняют тест в teardown — кроме
+       заранее объявленных через helpers.expect_console_error (например,
+       «Failed to load resource» для теста отказа API с 4xx).
     """
     context = await front_browser.new_context()
     page = await context.new_page()

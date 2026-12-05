@@ -40,6 +40,13 @@
   и JWKS идёт через релей twibot-tg (`services/telegram_oidc.py`, `docs/telegram.md`).
 - **Memealerts OAuth**: `/memealerts/auth` → `/memealerts/callback`
   (см. `docs/memecoins.md`).
+- **Riot Sign On (RSO)**: `/auth/riot` → `/auth/riot/callback` — привязка Riot-аккаунта
+  (Authorization Code + PKCE, state в сессии). Работает только при заданных
+  `RIOT_RSO_CLIENT_ID/SECRET`: клиент выдаёт Riot после одобрения production-заявки.
+  Токены не хранятся — код сразу меняется на PUUID через `/riot/account/v1/accounts/me`.
+  До RSO привязка — по Riot ID: `POST /api/user/riot/link`, отвязка
+  `POST /api/user/riot/unlink` (`routers/api/user/riot.py`, `services/riot_oauth.py`,
+  `docs/riot.md`).
 
 Ключевые файлы: `routers/web/service_routes.py`, `routers/security_helpers.py`,
 `services/twitch_token_service.py`, `database/models.py` (User, EncryptedString).
