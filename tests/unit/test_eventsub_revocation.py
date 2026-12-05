@@ -99,6 +99,62 @@ async def test_reward_revocation_touches_nothing() -> None:
 
 
 @pytest.mark.asyncio
+async def test_channel_wide_reward_revocation_recreates_overlay_subscription(monkeypatch) -> None:
+    """Подписка «на все награды» оверлея — не фича стримера: без TG-уведомления и отключений;
+    пока оверлей открыт, её пересоздаёт services/reward_eventsub.py."""
+    cache = SimpleNamespace(delete=AsyncMock())
+    service = build_service(cache=cache)
+    service._twitch = SimpleNamespace()
+    service._ssem = SimpleNamespace()
+    on_revoked = AsyncMock()
+    monkeypatch.setattr("services.eventsub_service.reward_eventsub.on_revoked", on_revoked)
+    service._process_revocation = AsyncMock()
+
+    await service.handle_revocation(
+        build_revocation(
+            "channel.channel_points_custom_reward_redemption.add",
+            {"broadcaster_user_id": "654179372"},
+        )
+    )
+    await asyncio.sleep(0)
+
+    on_revoked.assert_awaited_once_with(cache, service._twitch, service._ssem, "654179372")
+    service._process_revocation.assert_not_awaited()
+    service.notify_revocation.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_per_reward_revocation_does_not_touch_overlay_subscription(monkeypatch) -> None:
+    """Подписка на отдельную награду (TTS/стикеры/мемкоины) — прежний путь обработки."""
+    cache = SimpleNamespace(delete=AsyncMock())
+    service = build_service(cache=cache)
+    on_revoked = AsyncMock()
+    monkeypatch.setattr("services.eventsub_service.reward_eventsub.on_revoked", on_revoked)
+
+    await service.handle_revocation(
+        build_revocation(
+            "channel.channel_points_custom_reward_redemption.add",
+            {"broadcaster_user_id": "654179372", "reward_id": "aaaabbbb-cccc-dddd-eeee-ffff00001111"},
+        )
+    )
+    await asyncio.sleep(0)
+
+    on_revoked.assert_not_awaited()
+    service.notify_revocation.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_channel_wide_revocation_without_broadcaster_is_ignored(monkeypatch) -> None:
+    on_revoked = AsyncMock()
+    monkeypatch.setattr("services.eventsub_service.reward_eventsub.on_revoked", on_revoked)
+    service = build_service(cache=SimpleNamespace(delete=AsyncMock()))
+
+    await service.handle_revocation(build_revocation("channel.channel_points_custom_reward_redemption.add", {}))
+
+    on_revoked.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_follow_revocation_clears_overlay_redis_key() -> None:
     cache = SimpleNamespace(delete=AsyncMock())
     service = build_service(cache=cache)

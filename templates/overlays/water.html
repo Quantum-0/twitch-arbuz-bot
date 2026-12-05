@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <title>Water Overlay</title>
+    <style>
+        html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; }
+        canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+    </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+    // ── Настройки из ссылки (панель /panel/overlays) ──────────────────────
+    const CHANNEL_ID = {{ channel_id }};
+    const REWARD_ID = {{ reward_id | tojson }};
+    const OVERLAY_SECRET = {{ secret | tojson }};
+    const WATER_COLOR = {{ color | tojson }};
+    const WATER_X = {{ x | tojson }};
+    const WATER_Y = {{ y | tojson }};
+    // Канал reward: выкупы всех наград канала; оверлей берёт только свою награду.
+    const SSE_URL = `{{ request.base_url }}sse/${CHANNEL_ID}/reward?secret=${encodeURIComponent(OVERLAY_SECRET)}`;
+</script>
+<script src="/static/js/water.js"></script>
+</body>
+</html>

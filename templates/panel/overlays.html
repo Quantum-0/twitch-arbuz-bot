@@ -45,10 +45,8 @@
         <button class="overlay-toggle-settings" type="button">Настройки</button>
         <div class="overlay-settings">
             <div class="overlay-control">
-                <q0ui-slider label="Положение по горизонтали" min="0" max="1" step="0.01" value="0.5" data-param="pos"></q0ui-slider>
-            </div>
-            <div class="overlay-control">
-                <q0ui-slider label="Длина ниточки" min="0" max="1" step="0.01" value="0.39" data-param="length"></q0ui-slider>
+                <q0ui-point-picker label="Положение и длина ниточки" x="0.5" y="0.39" line="top"
+                                   data-param-x="pos" data-param-y="length"></q0ui-point-picker>
             </div>
             <div class="overlay-control">
                 <q0ui-slider label="Размер" min="8" max="256" step="1" value="16" data-param="size"></q0ui-slider>
@@ -388,6 +386,52 @@
             <div class="overlay-control overlay-control-switch-row">
                 Регистрация команд чата
                 <q0ui-switch data-param="chat_control" checked></q0ui-switch>
+            </div>
+        </div>
+        <p>Скопируй ссылку и вставь в OBS, растянув на всю сцену:</p>
+        <div class="overlay-link"></div>
+    </div>
+    {% endif %}
+
+    {% if water_enabled_for(user) %}
+    <div class="overlay-card" data-base="{{ request.base_url }}overlay/water" data-secret="always"
+         data-required-param="reward_id" data-required-hint="Сначала выберите награду — ссылка появится здесь">
+        <h2>💧 Вода</h2>
+        <p>При покупке награды Hydrate (стандартная от твича) — экран заливается водой.</p>
+        <button class="overlay-toggle-settings" type="button">Настройки</button>
+        <div class="overlay-settings">
+            <div class="overlay-control">
+                Награда
+                <div class="reward-picker">
+                    <select class="reward-select" data-param="reward_id" aria-label="Награда для оверлея"
+                            data-occupied="{{ water_occupied | tojson | forceescape }}">
+                        <option value="">— выберите награду —</option>
+                        {% for reward in water_rewards %}
+                        <option value="{{ reward.id }}"{% if reward.id in water_occupied %} disabled{% endif %}>
+                            {{ reward.title }} — {{ reward.cost }}
+                            {%- if not reward.is_enabled %} (выключена){% endif %}
+                            {%- if reward.id in water_occupied %} (занята: {{ water_occupied[reward.id] }}){% endif %}
+                        </option>
+                        {% endfor %}
+                    </select>
+                    <button class="reward-refresh-btn" type="button" title="Обновить список наград" aria-label="Обновить список наград">
+                        <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor"
+                             stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M13.65 6.35A6 6 0 0 0 3.4 4.9"/>
+                            <path d="M3.2 1.6v3.5h3.5"/>
+                            <path d="M2.35 9.65A6 6 0 0 0 12.6 11.1"/>
+                            <path d="M12.8 14.4v-3.5H9.3"/>
+                        </svg>
+                    </button>
+                </div>
+            </div>
+            <div class="overlay-control">
+                Цвет воды
+                <input type="color" value="#1a94cc" data-param="color">
+            </div>
+            <div class="overlay-control">
+                Откуда льётся
+                <q0ui-point-picker x="0.5" y="0" snap data-param-x="x" data-param-y="y"></q0ui-point-picker>
             </div>
         </div>
         <p>Скопируй ссылку и вставь в OBS, растянув на всю сцену:</p>

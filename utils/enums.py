@@ -14,6 +14,13 @@ class SSEChannel(StrEnum):
     SLOVOTRON = "slovotron"
     TTS = "tts"
     TWITCH_EVENTS = "twitch-events"
+    # Выкупы всех наград канала для приватного оверлея «Вода» (docs/overlays.md).
+    REWARD = "reward"
+
+
+# Тип EventSub-подписки на выкуп наград. Без reward_id в условии подписка покрывает
+# все награды канала (services/reward_eventsub.py).
+REWARD_REDEMPTION_SUB_TYPE = "channel.channel_points_custom_reward_redemption.add"
 
 
 class MQTTTopic(StrEnum):

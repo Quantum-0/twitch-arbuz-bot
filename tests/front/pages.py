@@ -197,6 +197,26 @@ def _tts(base_url: str) -> dict[str, Any]:
     }
 
 
+def _panel_overlays_water(rewards: list[dict[str, Any]]) -> Callable[[str], dict[str, Any]]:
+    """/panel/overlays от имени владельца приватного оверлея «Вода» (quantum075).
+
+    В проде контекст карточки собирает ``pages._water_context``: награды — из
+    Redis-кэша ручки /api/user/rewards, ``water_occupied`` — награды, занятые
+    другими фичами бота (для оверлея выбирать нельзя).
+    """
+
+    def context(base_url: str) -> dict[str, Any]:
+        panel = _panel(base_url)
+        panel["user"].login_name = "quantum075"
+        return {
+            **panel,
+            "water_rewards": rewards,
+            "water_occupied": {api_mocks.REWARDS[2]["id"]: "мемкоины"},
+        }
+
+    return context
+
+
 def _ai_stickers(base_url: str) -> dict[str, Any]:
     return {
         "request": MockRequest(base_url),
@@ -212,6 +232,20 @@ def _ai_stickers(base_url: str) -> dict[str, Any]:
 
 def _user_only(base_url: str) -> dict[str, Any]:
     return {"request": MockRequest(base_url), "user": make_user()}
+
+
+def _overlay_water(base_url: str) -> dict[str, Any]:
+    """Страница приватного оверлея «Вода»: параметры из ссылки, которую собирает
+    карточка в /panel/overlays (каркас базового шаблона не используется)."""
+    return {
+        "request": MockRequest(base_url),
+        "channel_id": 42,
+        "reward_id": api_mocks.REWARDS[0]["id"],
+        "secret": "mock-secret",
+        "color": "1a94cc",
+        "x": 0.5,
+        "y": 0,
+    }
 
 
 def _ui_demo(base_url: str) -> dict[str, Any]:
@@ -364,9 +398,15 @@ PAGES: tuple[PageSpec, ...] = (
     PageSpec("/panel/memealerts", "panel/memealerts.html", _panel),
     PageSpec("/panel/telegram", "panel/telegram.html", _panel),
     PageSpec("/panel/overlays", "panel/overlays.html", _panel),
+    # Оверлей «Вода» видит только quantum075. Три награды из серверного рендера
+    # — первые три из api_mocks.REWARDS (четвёртую фронт получает только от API).
+    PageSpec("/panel/overlays-water", "panel/overlays.html", _panel_overlays_water(api_mocks.REWARDS[:3])),
+    # Холодный кэш наград: карточка без вариантов, список дотягивает сам фронт.
+    PageSpec("/panel/overlays-water-cold", "panel/overlays.html", _panel_overlays_water([])),
     PageSpec("/panel/other", "panel/other.html", _panel),
     PageSpec("/panel/tts", "tts.html", _tts),
     PageSpec("/panel/ai-stickers", "ai_stickers.html", _ai_stickers),
+    PageSpec("/overlay/water", "overlays/water.html", _overlay_water),
     PageSpec("/ui-demo", "ui-demo.html", _ui_demo),
     PageSpec("/streamers", "streamers.html", _streamers),
     PageSpec("/stats", "stats.html", _user_only),
@@ -403,10 +443,22 @@ PAGE_MARKERS: dict[str, tuple[str, ...]] = {
     "/panel/chatbot": ("q0ui-switch", "command-category", "toggle-all-btn", "command-help", "cmd-category-links-grid"),
     "/panel/memealerts": ("q0ui-status-card", "coin-count", "memealerts-reward-btn", "reward-cost", "Название валюты"),
     "/panel/telegram": ("telegram-panel", "tg-link-btn", "tg-stream-notif-toggle"),
-    "/panel/overlays": ("overlay-card", "q0ui-slider", "overlay-link", "panel/tts"),
+    "/panel/overlays": ("overlay-card", "q0ui-slider", "q0ui-point-picker", "overlay-link", "panel/tts"),
+    "/panel/overlays-water": (
+        "overlay/water",
+        "reward-select",
+        "reward-refresh-btn",
+        "q0ui-point-picker",
+        "Вылить воду",
+        "Наводнение — 10000 (выключена)",
+        "Озвучить текст — 300 (занята: мемкоины)",
+        "data-required-param",
+    ),
+    "/panel/overlays-water-cold": ("overlay/water", "reward-select", "reward-refresh-btn", "Сначала выберите награду"),
     "/panel/other": ("enable_shoutout_on_raid", "reset-overlay-secret-btn", "steam-unlink-btn"),
     "/panel/tts": ("toggle-switch", "tts.js"),
     "/panel/ai-stickers": ("balance-card", "ai-stickers.js"),
+    "/overlay/water": ("static/js/water.js", "sse/${CHANNEL_ID}/reward", "background: transparent"),
     "/ui-demo": ("q0ui-switch", "q0ui-slider", "ui/index.js"),
     "/streamers": ("streamerCardTemplate",),
     "/stats": ("chart", "stats.js"),

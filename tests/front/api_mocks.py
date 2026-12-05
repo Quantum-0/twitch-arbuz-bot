@@ -9,6 +9,16 @@ from typing import Any
 
 OK_MESSAGE = {"title": "Мок", "message": "Сохранено (мок-режим без бэка)"}
 
+# GET /api/user/rewards: награды канала (формат services/twitch_rewards.py;
+# id из этого списка использует карточка оверлея «Вода» в pages.py).
+REWARDS: list[dict[str, Any]] = [
+    {"id": "11111111-1111-4111-8111-111111111111", "title": "Вылить воду", "cost": 5000, "is_enabled": True},
+    {"id": "22222222-2222-4222-8222-222222222222", "title": "Наводнение", "cost": 10000, "is_enabled": False},
+    {"id": "33333333-3333-4333-8333-333333333333", "title": "Озвучить текст", "cost": 300, "is_enabled": True},
+    # Награда, которой нет в серверном рендере карточки, — появляется после обновления списка.
+    {"id": "44444444-4444-4444-8444-444444444444", "title": "Цунами", "cost": 20000, "is_enabled": True},
+]
+
 # Ответы GET /api/user/check/<name>: формат CheckStatusResponseSchema.
 CHECK_RESPONSES: dict[str, dict[str, Any]] = {
     "/api/user/check/sse": {"result": True, "problems": [], "warnings": []},
@@ -204,6 +214,8 @@ def default_for(method: str, path: str) -> tuple[int, dict[str, Any] | list[Any]
             return 200, CHECK_RESPONSES[path]
         if path == "/api/user/telegram/settings":
             return 200, TELEGRAM_SETTINGS
+        if path == "/api/user/rewards":
+            return 200, REWARDS
         if path == "/api/user/memealerts/reward":
             return 200, {"cost": 5000}
         if path == "/api/user/staff-badges":

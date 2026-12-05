@@ -190,7 +190,12 @@ async def front_page(
             pytrace=False,
         )
     if console_errors:
-        pytest.fail(
-            f"Тест «{request.node.name}»: ошибки JS-консоли:\n  " + "\n  ".join(console_errors),
-            pytrace=False,
-        )
+        # Ожидаемые ошибки (helpers.expect_console_error) — например, «Failed to load
+        # resource» на сознательно ошибочный ответ API в тесте.
+        allowed: list[str] = getattr(page, "_front_allowed_console_errors", [])
+        unexpected = [err for err in console_errors if not any(marker in err for marker in allowed)]
+        if unexpected:
+            pytest.fail(
+                f"Тест «{request.node.name}»: ошибки JS-консоли:\n  " + "\n  ".join(unexpected),
+                pytrace=False,
+            )

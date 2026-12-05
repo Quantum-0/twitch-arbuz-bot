@@ -9,8 +9,11 @@ RUN npm install -g javascript-obfuscator
 
 COPY static/js ./static/js
 
+# water.js — симуляция жидкости на горячем цикле: control-flow-flattening и
+# dead-code-injection превращают её в слайд-шоу. Секретов в файле нет — отдаём как есть.
 RUN mkdir -p static_dist/js && \
     for f in static/js/*.js; do \
+        if [ "$(basename "$f")" = "water.js" ]; then continue; fi; \
         javascript-obfuscator "$f" \
           --output "static_dist/js/$(basename "$f")" \
           --compact true \
@@ -18,7 +21,8 @@ RUN mkdir -p static_dist/js && \
           --dead-code-injection true \
           --string-array true \
           --string-array-encoding base64 ; \
-    done
+    done && \
+    cp static/js/water.js static_dist/js/water.js
 
 ########################################
 # Stage 2 — Python runtime

@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Any, Generic, Literal, TypeVar
 from uuid import UUID
 
-from pydantic import AnyHttpUrl, BaseModel, Field
+from pydantic import AnyHttpUrl, BaseModel, Field, model_validator
 
 from config import settings
 
@@ -74,8 +74,28 @@ class WebhookSubscriptionSchema(BaseModel, Generic[T]):
 
 
 class PointRewardRedemptionWebhookSchema(BaseModel):
+    """Вебхук channel.channel_points_custom_reward_redemption.add.
+
+    У подписки «на все награды» (SSE-канал reward, docs/overlays.md) в условии нет
+    ``reward_id`` — Twitch присылает тогда ``subscription.condition`` только с
+    ``broadcaster_user_id``. Обработчики читают id награды из ``condition``, поэтому
+    для таких доставок подставляем туда ``event.reward.id``.
+    """
+
     event: PointRewardRedemptionWebhookEventSchema
     subscription: WebhookSubscriptionSchema[WebhookSubscriptionRewardRedemptionConditionSchema]
+
+    @model_validator(mode="before")
+    @classmethod
+    def _fill_missing_reward_id(cls, data: Any) -> Any:
+        subscription = data.get("subscription") if isinstance(data, dict) else None
+        event = data.get("event") if isinstance(data, dict) else None
+        reward = event.get("reward") if isinstance(event, dict) else None
+        if isinstance(subscription, dict) and isinstance(reward, dict):
+            condition = subscription.get("condition")
+            if isinstance(condition, dict) and not condition.get("reward_id") and reward.get("id"):
+                condition["reward_id"] = reward["id"]
+        return data
 
 
 class TwitchChallengeSchema(BaseModel):

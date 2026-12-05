@@ -116,6 +116,9 @@ poetry run uvicorn main:app --reload   # запустить дев-сервер
 - FastAPI-роуты с DI: `Annotated[T, Depends(Provide[Container.x])]` + `@inject`.
 - Не-endpoint функции берут зависимости через `from container_runtime import get_container`.
 - Новый модуль с роутами → добавить в `container.Container.wiring_config.modules`.
+- **Прод-сборка обфусцирует** `static/js/*.js` (Dockerfile, стадия `js-builder`;
+  подпапки вроде `static/js/ui/` не трогает). Скрипт на горячем цикле (рендер, физика)
+  обфусцировать нельзя — добавлять в исключение рядом с `water.js`.
 - **Roadmap:** крупные/масштабные обновления, затрагивающие пользователей (новый функционал,
   новые команды, системы вроде банов и т.п.), фиксируем на странице `/kinda_roadmap`.
   Записи захардкожены в хендлере `routers/web/pages.py:roadmap_page` — список `roadmap`,
@@ -128,9 +131,11 @@ poetry run uvicorn main:app --reload   # запустить дев-сервер
 Собственные веб-компоненты (Shadow DOM, ES-модули, без бандлера). Префикс имён `q0ui-`.
 
 - **Расположение:** `static/js/ui/` — по модулю на компонент (`switch.js`, `slider.js`,
-  `number.js`, `indicator.js`, `status-card.js`), каркас `base.js` (общий базовый класс
+  `number.js`, `indicator.js`, `status-card.js`, `point-picker.js`), каркас `base.js` (общий базовый класс
   `Q0Element`), утилиты `utils.js`, контроллеры сохранения `bindings.js`, вход — `index.js`.
   Документация каждого компонента — в шапке его модуля.
+- **Пикер точки** (`q0ui-point-picker`) задаёт сразу два параметра: в карточках оверлеев
+  (`panel.js:overlayParamKeys`) — `data-param-x`/`data-param-y` вместо `data-param`.
 - **Подключение на страницу:** один тег `<script type="module" src="{{ static_url('js/ui/index.js') }}">`.
 - **Конвенции:** состояние — атрибуты (+отражённые свойства); наружу — события `input`/`change`
   (bubbles, composed) и кастомные `q0ui-*` (например, `q0ui-status` у статус-карточки).
@@ -167,8 +172,11 @@ Chromium (уже в dev-зависимостях; на новой машине: 
   парсятся в браузере; `test_components.py` — харнесс q0ui
   (`static/components.html`); `test_panel_page.py` — реальная `/panel` с мок-API
   (консоль чистая, тумблеры ходят в правильные ручки с точными телами,
-  оверлейные ссылки, кнопка награды, debounce мемкоинов, телеграм-секция);
-  `test_guard.py` — самотест защиты.
+  оверлейные ссылки, кнопка награды, debounce мемкоинов, телеграм-секция,
+  карточка приватного оверлея «Вода» — страницы `/panel/overlays-water[-cold]`
+  из каталога); `test_water_overlay.py` — страница оверлея «Вода» с настоящим
+  программным WebGL (`EventSource` подменён инициализационным скриптом, событие
+  выкупа доставляется вручную; без WebGL — skip); `test_guard.py` — самотест защиты.
   **Технический инвариант:** браузерный слой — АСИНХРОННЫЙ Playwright на общем
   session-loop pytest-asyncio (sync-API живёт в своём loop и ломает async-тесты
   той же сессии) и переставляется в КОНЕЦ сессии (`conftest.py`): у транспорта
@@ -184,7 +192,9 @@ Chromium (уже в dev-зависимостях; на новой машине: 
   страницы каталога (рендер на каждый запрос, F5 подхватывает правки шаблонов),
   `/static/*` из репо, `/api/*` моками (тумблеры «сохраняются»); без бэка.
 - **Хелпер тестов:** `helpers.mock_api(page, server_url, overrides)` — перехват
-  `/api/**` с записью вызовов (метод, путь, тело) и точечными ответами.
+  `/api/**` с записью вызовов (метод, путь, тело, query) и точечными ответами.
+  `helpers.expect_console_error(page, marker)` — разрешить ожидаемую ошибку консоли
+  (браузер пишет «Failed to load resource» на любой ответ 4xx/5xx).
 
 ## Ачивки
 

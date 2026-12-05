@@ -13,6 +13,7 @@ class APICall(NamedTuple):
     method: str
     path: str
     body: str | None
+    query: str = ""  # строка после «?» без самого знака
 
 
 async def mock_api(page: Page, server_url: str, overrides: dict | None = None) -> list[APICall]:
@@ -30,10 +31,23 @@ async def mock_api(page: Page, server_url: str, overrides: dict | None = None) -
 
     async def handler(route: Route) -> None:
         req = route.request
-        path = urlparse(req.url).path
-        calls.append(APICall(req.method, path, req.post_data))
-        status, body = (overrides or {}).get((req.method, path)) or api_mocks.default_for(req.method, path)
+        parsed = urlparse(req.url)
+        calls.append(APICall(req.method, parsed.path, req.post_data, parsed.query))
+        status, body = (overrides or {}).get((req.method, parsed.path)) or api_mocks.default_for(
+            req.method, parsed.path
+        )
         await route.fulfill(status=status, content_type="application/json", body=json.dumps(body, ensure_ascii=False))
 
     await page.route(f"{server_url.rstrip('/')}/api/**", handler)
     return calls
+
+
+def expect_console_error(page: Page, marker: str) -> None:
+    """Разрешить ожидаемую ошибку консоли: браузер пишет «Failed to load resource»
+    на любой ответ 4xx/5xx, а фикстура front_page роняет тест на ошибках консоли.
+    Остальные ошибки (в т.ч. pageerror) всё равно роняют тест."""
+    allowed: list[str] = getattr(page, "_front_allowed_console_errors", None)
+    if allowed is None:
+        allowed = []
+        page._front_allowed_console_errors = allowed  # type: ignore[attr-defined]
+    allowed.append(marker)

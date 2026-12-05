@@ -43,6 +43,7 @@ from database.models import User
 from schemas.api import StatsType
 from services.live_metrics import live_metrics
 from services.twitch_token_service import TwitchTokenExpiredError
+from utils.enums import REWARD_REDEMPTION_SUB_TYPE
 from utils.singleton import singleton
 
 logger = logging.getLogger(__name__)
@@ -111,6 +112,11 @@ async def _user_twitch_client(user: User, scope: list[AuthScope] | None = None) 
 # автоматической инвалидации при перезапуске/смене client_secret.
 _APP_TOKEN_REDIS_KEY = "twitch:app_access_token"  # noqa: S105
 _APP_TOKEN_TTL = 300
+
+# ── Подписка «на все награды канала» для SSE-канала reward (services/reward_eventsub.py) ──
+_EVENTSUB_SUBSCRIPTIONS_URL = "https://api.twitch.tv/helix/eventsub/subscriptions"
+# Страховка от бесконечной пагинации (размер страницы выбирает Twitch).
+_EVENTSUB_MAX_PAGES = 200
 
 # ── Авто-shoutout: POST /helix/chat/shoutouts напрямую, в обход twitchAPI ────
 # twitchAPI на 429 молча засыпает до Ratelimit-Reset и возвращает None, не повторив
@@ -487,6 +493,14 @@ class Twitch:
 
     @staticmethod
     @_reauth_on_auth_error
+    async def list_rewards(user: User) -> Sequence[CustomReward]:
+        """Все награды канала пользователя, включая созданные вручную в кабинете Twitch
+        (only_manageable_rewards=False)."""
+        twitch_user = await _user_twitch_client(user)
+        return await twitch_user.get_custom_reward(user.twitch_id, only_manageable_rewards=False)
+
+    @staticmethod
+    @_reauth_on_auth_error
     async def validate_reward_subscription(
         user: User,
         reward_id: str,
@@ -807,6 +821,71 @@ class Twitch:
             )
             response.raise_for_status()
             return response.json()
+
+    async def subscribe_channel_rewards(self, twitch_id: str) -> str:
+        """Подписка «на все награды канала» (без reward_id) — для SSE-канала reward.
+
+        Возвращает id созданной подписки. Конфликт 409 (подписку только что создал
+        параллельный запрос) не обрабатывает — прокидается как HTTPStatusError.
+        """
+        app_token = await self._get_app_access_token()
+        async with httpx.AsyncClient() as client:
+            response = await client.post(
+                _EVENTSUB_SUBSCRIPTIONS_URL,
+                headers={
+                    "Authorization": "Bearer " + app_token,
+                    "Client-Id": settings.twitch.client_id,
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "type": REWARD_REDEMPTION_SUB_TYPE,
+                    "version": "1",
+                    "condition": {"broadcaster_user_id": str(twitch_id)},
+                    "transport": {
+                        "method": "webhook",
+                        "callback": str(settings.twitch.reward_redemption_webhook) + f"/{twitch_id}",
+                        "secret": settings.twitch.webhook_secret.get_secret_value(),
+                    },
+                },
+            )
+            response.raise_for_status()
+            return str(response.json()["data"][0]["id"])
+
+    async def find_channel_reward_subscriptions(self, twitch_id: str | None = None) -> list[dict[str, Any]]:
+        """Подписки «на все награды» (без reward_id в условии) — одного канала или все приложения.
+
+        Helix принимает только один фильтр (``type`` / ``status`` / ``user_id`` — иначе 400),
+        поэтому для канала фильтруем по ``user_id``: приходят все типы, где канал упомянут
+        в условии, и тип проверяем сами. ``twitch_id=None`` — фильтр по ``type``: все подписки
+        приложения постранично, для часовой сверки (services/reward_eventsub.py:reconcile).
+        Подписки на отдельные награды (TTS, ИИ-стикеры, мемкоины) отсеиваются по условию.
+        """
+        headers = {
+            "Authorization": "Bearer " + await self._get_app_access_token(),
+            "Client-Id": settings.twitch.client_id,
+        }
+        found: list[dict[str, Any]] = []
+        after: str | None = None
+        async with httpx.AsyncClient() as client:
+            for _ in range(_EVENTSUB_MAX_PAGES):
+                params: dict[str, str] = (
+                    {"type": REWARD_REDEMPTION_SUB_TYPE} if twitch_id is None else {"user_id": str(twitch_id)}
+                )
+                if after:
+                    params["after"] = after
+                response = await client.get(_EVENTSUB_SUBSCRIPTIONS_URL, headers=headers, params=params)
+                response.raise_for_status()
+                body = response.json()
+                for sub in body["data"]:
+                    condition = sub.get("condition") or {}
+                    if sub.get("type") != REWARD_REDEMPTION_SUB_TYPE or "reward_id" in condition:
+                        continue
+                    if twitch_id is None or condition.get("broadcaster_user_id") == twitch_id:
+                        found.append(sub)
+                after = (body.get("pagination") or {}).get("cursor") or None
+                if not after:
+                    break
+        return found
 
     async def subscribe_raid(self, user: User):
         # result = await self._twitch.create_eventsub_subscription(

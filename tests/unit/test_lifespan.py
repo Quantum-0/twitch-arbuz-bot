@@ -3,6 +3,8 @@
 """Юнит-тесты dependencies.lifespan: старт/стоп ресурсов, MQTT-подписки,
 регистрация планировщика и корректный shutdown-порядок."""
 
+import asyncio
+from collections import Counter
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
@@ -12,6 +14,7 @@ import pytest
 
 import dependencies
 from config import settings
+from services import reward_eventsub
 from tests.unit.fixtures.fake_redis import FakeRedis
 from utils.enums import MQTTTopic
 
@@ -29,6 +32,8 @@ EXPECTED_JOBS = {
     "flush_live_metrics",
     "poll_pg_io",
     "cleanup_overlay_eventsub",
+    "cleanup_reward_eventsub",
+    "reconcile_reward_eventsub",
 }
 
 
@@ -77,7 +82,11 @@ class FakeContainer:
         self.unwired = False
         self.redis_inst = FakeRedis()
         self.binary_redis_inst = FakeRedis()
-        self.twitch_svc = SimpleNamespace(startup=AsyncMock())
+        self.twitch_svc = SimpleNamespace(
+            startup=AsyncMock(),
+            unsubscribe_event_sub=AsyncMock(),
+            find_channel_reward_subscriptions=AsyncMock(return_value=[]),
+        )
         self.chat_bot_svc = SimpleNamespace(
             startup=AsyncMock(), update_bot_channels=AsyncMock(), on_message=AsyncMock()
         )
@@ -87,7 +96,13 @@ class FakeContainer:
         self.mqtt_svc = FakeMQTT()
         self.slovotron_svc = SimpleNamespace(handle_webhook=AsyncMock())
         self.state_manager_svc = FakeStateManager()
-        self.cache_svc = object()
+        # Cache для отметок подписки «на все награды»: список каналов читается на старте и на остановке.
+        self.cache_svc = SimpleNamespace(
+            get_set=AsyncMock(return_value=set()),
+            set_set=AsyncMock(),
+            delete=AsyncMock(),
+            get_str=AsyncMock(return_value=None),
+        )
         self.statistics_svc = SimpleNamespace(
             flush_to_db=AsyncMock(), cleanup_old_data=AsyncMock(), set_gauge=AsyncMock()
         )
@@ -302,6 +317,98 @@ class TestLifespanJobs:
 
         job = fake_container.scheduler_svc.jobs["cleanup_overlay_eventsub"]["func"]
         await job()  # не падает
+
+    # ── Подписка EventSub «на все награды» для SSE-канала reward ──────────────
+
+    async def test_startup_resets_reward_subscription_markers(self, fake_container):
+        """На старте отметки «подписка есть» сбрасываются: за простоем Twitch мог её отозвать."""
+        cache = fake_container.cache_svc
+        cache.get_set = AsyncMock(return_value={"123456", "987654"})
+        cache.get_str = AsyncMock(side_effect=lambda name: f"sub-{name.rsplit(':', 1)[-1]}")
+
+        await run_lifespan()
+
+        # На старте каждая отметка удалена; на остановке — удалена снова, вместе со снятием подписки.
+        deleted = Counter(call.args[0] for call in cache.delete.await_args_list)
+        assert deleted == {
+            "eventsub:reward:sub:123456": 2,
+            "eventsub:reward:sub:987654": 2,
+        }
+        # Список каналов: сброс отметок на старте, затем на остановке — список и по перечитыванию
+        # на канал, когда канал удаляется из него.
+        assert {call.args for call in cache.get_set.await_args_list} == {("eventsub:reward:users",)}
+        assert cache.get_set.await_count == 1 + 1 + 2
+        assert [call.args[0] for call in fake_container.twitch_svc.unsubscribe_event_sub.await_args_list] == [
+            "sub-123456",
+            "sub-987654",
+        ]
+
+    async def test_shutdown_removes_reward_subscriptions(self, fake_container):
+        """Остановка сервиса: подписки «на все награды» снимаются — SSE-соединения рвутся вместе
+        с сервисом, и держать подписки больше некому; список каналов очищается."""
+        cache = fake_container.cache_svc
+        cache.get_set = AsyncMock(return_value={"123456"})
+        cache.get_str = AsyncMock(return_value="sub-1")
+
+        await run_lifespan()
+
+        fake_container.twitch_svc.unsubscribe_event_sub.assert_awaited_once_with("sub-1")
+        cache.set_set.assert_awaited_once_with("eventsub:reward:users", set(), ttl=reward_eventsub.USERS_SET_TTL_S)
+
+    async def test_shutdown_does_not_hang_on_unresponsive_twitch(self, fake_container, monkeypatch):
+        """Twitch не отвечает: снятие подписок обрывается по бюджету, остальные шаги остановки идут."""
+        monkeypatch.setattr(reward_eventsub, "SHUTDOWN_BUDGET_S", 0.05)
+
+        async def hang(*args, **kwargs):
+            await asyncio.Event().wait()
+
+        fake_container.cache_svc.get_set = AsyncMock(return_value={"123456"})  # отметки нет → поиск на Twitch
+        fake_container.twitch_svc.find_channel_reward_subscriptions = AsyncMock(side_effect=hang)
+
+        await run_lifespan()
+
+        fake_container.twitch_svc.find_channel_reward_subscriptions.assert_awaited_once_with("123456")
+        fake_container.tts_svc.shutdown.assert_awaited_once()
+        assert fake_container.unwired
+
+    async def test_reward_jobs_wired(self, fake_container, monkeypatch):
+        called = {}
+
+        async def fake_cleanup(cache, twitch, sse_manager):  # noqa: ARG001
+            called.setdefault("cleanup", []).append((cache, twitch, sse_manager))
+
+        async def fake_reconcile(cache, twitch, sse_manager):  # noqa: ARG001
+            called.setdefault("reconcile", []).append((cache, twitch, sse_manager))
+
+        monkeypatch.setattr("services.reward_eventsub.cleanup_idle", fake_cleanup)
+        monkeypatch.setattr("services.reward_eventsub.reconcile", fake_reconcile)
+        await run_lifespan()
+
+        jobs = fake_container.scheduler_svc.jobs
+        # Уборка — каждую минуту; сверка с Twitch — ежечасно.
+        assert (jobs["cleanup_reward_eventsub"]["minute"], jobs["cleanup_reward_eventsub"]["second"]) == ("*", "20")
+        assert jobs["reconcile_reward_eventsub"]["minute"] == "40"
+        await jobs["cleanup_reward_eventsub"]["func"]()
+        await jobs["reconcile_reward_eventsub"]["func"]()
+
+        expected = (
+            fake_container.cache_svc,
+            fake_container.twitch_svc,
+            fake_container.sse_manager_svc,
+        )
+        assert called == {"cleanup": [expected], "reconcile": [expected]}
+
+    async def test_reward_jobs_failure_no_raise(self, fake_container, monkeypatch):
+        async def boom(*args, **kwargs):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr("services.reward_eventsub.cleanup_idle", boom)
+        monkeypatch.setattr("services.reward_eventsub.reconcile", boom)
+        await run_lifespan()
+
+        jobs = fake_container.scheduler_svc.jobs
+        await jobs["cleanup_reward_eventsub"]["func"]()  # не падает
+        await jobs["reconcile_reward_eventsub"]["func"]()  # не падает
 
     async def test_telegram_result_handler_delegates(self, fake_container, monkeypatch):
         sent = {}

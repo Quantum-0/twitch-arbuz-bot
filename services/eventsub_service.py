@@ -36,13 +36,16 @@ from schemas.twitch import (
     RaidWebhookSchema,
     SubscribeWebhookSchema,
     SubscriptionMessageWebhookSchema,
+    WebhookSubscriptionRevocationConditionSchema,
 )
+from services import reward_eventsub
 from services.bans import BanService
 from services.cache import Cache
 from services.memes import MemealertsService
 from services.memes_v2 import MemealertsOAuthService, MemealertsV2Service
 from services.moderation import ModerationService
 from services.mqtt import MQTTClient
+from services.reward_eventsub import is_channel_wide_reward_subscription
 from services.sse_manager import SSEManager
 from services.statistics import StatisticsService
 from services.stickers import ModerationBlockedException, RewardRedemptionProcessingError, StickersService
@@ -408,13 +411,31 @@ class TwitchEventSubService:
         После основной обработки fire-and-forget отправляет юзеру TG-уведомление
         (``notify_revocation``): один реальный отзыв порождает несколько
         revocation-callback'ов, поэтому внутри — дедуп по Redis на 24 часа.
+
+        Подписка «на все награды» оверлея сюда не относится: это не фича стримера,
+        её пересоздаёт ``services/reward_eventsub.py``, пока оверлей открыт.
         """
+        if is_channel_wide_reward_subscription(payload.subscription):
+            await self._handle_reward_subscription_revocation(payload.subscription.condition)
+            return
+
         await self._process_revocation(payload)
 
         condition = payload.subscription.condition
         broadcaster_id = condition.broadcaster_user_id or condition.to_broadcaster_user_id or None
         if broadcaster_id:
             asyncio.create_task(self.notify_revocation(broadcaster_id, payload.subscription.type))
+
+    async def _handle_reward_subscription_revocation(
+        self, condition: WebhookSubscriptionRevocationConditionSchema
+    ) -> None:
+        """Twitch отозвал подписку «на все награды» канала: забыть отметку и, пока
+        оверлей жив, создать подписку заново."""
+        if condition.broadcaster_user_id is None or self._cache is None:
+            return
+        twitch_id = str(condition.broadcaster_user_id)
+        logger.warning("EventSub revocation: подписка «на все награды» отозвана, channel=%s", twitch_id)
+        await reward_eventsub.on_revoked(self._cache, self._twitch, self._ssem, twitch_id)
 
     async def _process_revocation(self, payload: EventSubRevocationSchema) -> None:
         """Основная обработка revocation (отключение фич по типу подписки)."""
@@ -573,7 +594,7 @@ class TwitchEventSubService:
         user: User,
         payload_model: PointRewardRedemptionWebhookSchema,
     ) -> None:
-        """Маршрутизация награды по reward_id: мемкоины / ИИ-стикер / TTS."""
+        """Маршрутизация награды по reward_id: мемкоины / ИИ-стикер / TTS / оверлей."""
         if user.memealerts.memealerts_reward == payload_model.subscription.condition.reward_id:
             await self.reward_buy_memealerts(user=user, payload=payload_model)
         elif user.settings.ai_sticker_reward_id == payload_model.subscription.condition.reward_id:
@@ -592,6 +613,35 @@ class TwitchEventSubService:
                 await self._chatbot.send_message(user, exc.chatbot_response)
                 if exc.cancel_redemption:
                     await self._cancel_redemption(user=user, payload=payload_model)
+        else:
+            await self.relay_reward_to_overlay(user, payload_model)
+
+    @tracer.start_as_current_span("Twitch Eventsub: Reward to overlay")
+    async def relay_reward_to_overlay(
+        self,
+        user: User,
+        payload_model: PointRewardRedemptionWebhookSchema,
+    ) -> None:
+        """Выкуп награды, не принадлежащей фичам бота: уходит в SSE-канал reward.
+
+        Такие выкупы приходят только от подписки «на все награды»
+        (services/reward_eventsub.py), которую держит открытый оверлей («Вода»,
+        docs/overlays.md). Сервер не знает, какая награда у какого оверлея:
+        событие уходит всем подключённым, каждый фильтрует по своему reward_id.
+        Статус выкупа бот не трогает; дубли доставок отсекает
+        routers/api/twitch_eventsub.py (дедуп по redemption_id).
+        """
+        await self._ssem.broadcast(
+            int(user.twitch_id),
+            SSEChannel.REWARD,
+            json.dumps(
+                {
+                    "reward_id": str(payload_model.subscription.condition.reward_id),
+                    "user_login": payload_model.event.user_login,
+                    "user_name": payload_model.event.user_name,
+                }
+            ),
+        )
 
     async def _is_reward_banned(
         self,

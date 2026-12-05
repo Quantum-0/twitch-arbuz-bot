@@ -24,6 +24,8 @@
   <q0ui-number id="num1" min="1" max="100" step="1" value="10" editable units="шт"></q0ui-number>
   <q0ui-number id="num2" min="0" max="5" step="0.5" value="1.5"></q0ui-number>
   <q0ui-indicator id="ind1" state="ok" tooltip="ок"></q0ui-indicator>
+  <q0ui-point-picker id="pk-snap" label="Откуда льётся" x="0.5" y="0" snap></q0ui-point-picker>
+  <q0ui-point-picker id="pk-free" x="0.5" y="0.39" line="top"></q0ui-point-picker>
   <q0ui-status-card id="card1" endpoint="/api/user/check/sse" interval="1" tooltip="опрос">
     <h3>Карточка с опросом</h3>
   </q0ui-status-card>
@@ -59,9 +61,9 @@
   const check = window.__check;
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   await Promise.all([
-    "q0ui-switch", "q0ui-slider", "q0ui-number", "q0ui-indicator", "q0ui-status-card",
+    "q0ui-switch", "q0ui-slider", "q0ui-number", "q0ui-indicator", "q0ui-status-card", "q0ui-point-picker",
   ].map((tag) => customElements.whenDefined(tag)));
-  check("все 5 компонентов зарегистрированы", true);
+  check("все 6 компонентов зарегистрированы", true);
 
   // ── switch ──
   const sw = document.getElementById("sw1");
@@ -108,6 +110,88 @@
 
   // ── indicator ──
   check("indicator: dot построен", Boolean(document.getElementById("ind1").shadowRoot.querySelector(".dot")));
+
+  // ── point-picker ──
+  // Синтетические PointerEvent с координатами внутри .area (setPointerCapture на
+  // несуществующий указатель бросает — компонент это ловит и работает без capture).
+  const pointer = (target, type, fx, fy, extra = {}) => {
+    const r = target.getBoundingClientRect();
+    target.dispatchEvent(new PointerEvent(type, {
+      clientX: r.left + r.width * fx, clientY: r.top + r.height * fy,
+      button: 0, bubbles: true, composed: true, pointerId: 1, ...extra,
+    }));
+  };
+  const pk = document.getElementById("pk-snap");
+  const pkArea = pk.shadowRoot.querySelector(".area");
+  check("point-picker: x/y из атрибутов", pk.x === 0.5 && pk.y === 0);
+  check("point-picker: aria-слайдер", pk.getAttribute("role") === "slider" && pk.getAttribute("tabindex") === "0");
+  check("point-picker: подпись видна только с label",
+    pk.shadowRoot.querySelector(".header").style.display !== "none" &&
+    document.getElementById("pk-free").shadowRoot.querySelector(".header").style.display === "none");
+  check("point-picker: точка-предпросмотр скрыта без наведения",
+    !pk.shadowRoot.querySelector(".ghost").classList.contains("visible"));
+
+  const pkEvents = [];
+  pk.addEventListener("input", (e) => pkEvents.push(["input", e.detail.x, e.detail.y]));
+  pk.addEventListener("change", (e) => pkEvents.push(["change", e.detail.x, e.detail.y]));
+  pointer(pkArea, "pointermove", 0.3, 0.3);
+  check("point-picker: предпросмотр появляется при наведении",
+    pk.shadowRoot.querySelector(".ghost").classList.contains("visible"));
+  pointer(pkArea, "pointerdown", 0.1, 0.5);
+  pointer(pkArea, "pointerup", 0.1, 0.5);
+  check("point-picker: snap прижимает к ближайшему краю (лево)", pk.x === 0 && pk.y === 0.5);
+  check("point-picker: атрибуты обновлены", pk.getAttribute("x") === "0" && pk.getAttribute("y") === "0.5");
+  check("point-picker: события input и change с координатами",
+    JSON.stringify(pkEvents) === JSON.stringify([["input", 0, 0.5], ["change", 0, 0.5]]));
+  pointer(pkArea, "pointerleave", 0.3, 0.3);
+  check("point-picker: предпросмотр скрыт после ухода",
+    !pk.shadowRoot.querySelector(".ghost").classList.contains("visible"));
+  pointer(pkArea, "pointerdown", 0.7, 0.9);
+  pointer(pkArea, "pointerup", 0.7, 0.9);
+  check("point-picker: snap к нижнему краю", pk.x === 0.7 && pk.y === 1);
+  pointer(pkArea, "pointerdown", 0.7, 0.2);
+  pointer(pkArea, "pointerup", 0.7, 0.2);
+  check("point-picker: snap к верхнему краю", pk.x === 0.7 && pk.y === 0);
+
+  pk.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+  check("point-picker: ArrowRight = +step вдоль края", pk.x === 0.71 && pk.y === 0);
+  pk.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", shiftKey: true, bubbles: true }));
+  check("point-picker: стрелка от края переносит на противоположный", pk.x === 0.71 && pk.y === 1);
+  pk.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
+  check("point-picker: обратно на верхний край тем же правилом", pk.x === 0.71 && pk.y === 0);
+  pk.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
+  check("point-picker: стрелка за край не двигает", pk.x === 0.71 && pk.y === 0);
+  pk.x = 5; pk.y = -1;
+  check("point-picker: кламп свойств к 0..1", pk.x === 1 && pk.y === 0);
+  // Мусор в localStorage (ручная правка, старый формат) не должен уводить точку в NaN.
+  pk.x = "мусор"; pk.y = NaN;
+  check("point-picker: не-число в свойстве оставляет точку на месте", pk.x === 1 && pk.y === 0);
+  pk.setAttribute("x", "Infinity");
+  check("point-picker: не-число в атрибуте — центр", pk.x === 0.5 && Number.isFinite(pk.x));
+  pk.setAttribute("x", "1");
+  check("point-picker: значение из атрибута вернулось", pk.x === 1);
+  pk.disabled = true;
+  pointer(pkArea, "pointerdown", 0.2, 0.5);
+  pointer(pkArea, "pointerup", 0.2, 0.5);
+  check("point-picker: disabled игнорирует указатель", pk.x === 1 && pk.y === 0);
+  pk.disabled = false;
+
+  const pkFree = document.getElementById("pk-free");
+  const pkFreeArea = pkFree.shadowRoot.querySelector(".area");
+  check("point-picker: ниточка рисуется только с line",
+    getComputedStyle(pkFree.shadowRoot.querySelector(".thread")).display === "block" &&
+    getComputedStyle(pk.shadowRoot.querySelector(".thread")).display === "none");
+  pointer(pkFreeArea, "pointermove", 0.25, 0.5);
+  check("point-picker: предпросмотр ниточки при наведении",
+    pkFree.shadowRoot.querySelector(".thread-ghost").classList.contains("visible"));
+  pointer(pkFreeArea, "pointerdown", 0.25, 0.5);
+  pointer(pkFreeArea, "pointerup", 0.25, 0.5);
+  check("point-picker: без snap точка ставится свободно", pkFree.x === 0.25 && pkFree.y === 0.5);
+  const threadBox = pkFree.shadowRoot.querySelector(".thread").getBoundingClientRect();
+  const areaBox = pkFreeArea.getBoundingClientRect();
+  // Рамка 2px: ниточка начинается сразу под ней и заканчивается в центре точки (допуск 3px).
+  check("point-picker: ниточка идёт от верхней рамки до точки",
+    Math.abs(threadBox.top - areaBox.top) < 3 && Math.abs(threadBox.bottom - (areaBox.top + areaBox.height * 0.5)) < 3);
 
   // ── status-card: поллинг ──
   const card = document.getElementById("card1");

@@ -1,5 +1,5 @@
 import logging.config
-from collections import deque
+import time
 from collections.abc import Awaitable, Callable
 from typing import Annotated, Any
 from uuid import UUID
@@ -24,6 +24,7 @@ from schemas.twitch import (
     SubscriptionMessageWebhookSchema,
     TwitchChallengeSchema,
 )
+from services.cache import Cache
 from services.eventsub_service import TwitchEventSubService
 from services.mqtt import MQTTClient
 from services.stream_notifications import StreamNotificationsService
@@ -34,7 +35,63 @@ router = APIRouter(prefix="/twitch")
 
 logger = logging.getLogger(__name__)
 
-local_duplicates_cache: deque[UUID] = deque(maxlen=50)
+# Дедуп доставок наград по id выкупа: Twitch доставляет события «хотя бы один раз»
+# (повторяет при таймауте ответа), а при подписке «на все награды»
+# (services/reward_eventsub.py) выкупы TTS/стикеров/мемкоинов приходят сразу от
+# двух подписок — без дедупа каждая награда обработалась бы дважды.
+REDEMPTION_DEDUP_TTL_S = 60 * 60
+
+# Запасной дедуп в памяти процесса на время, пока Redis недоступен (Cache.set_str_nx при
+# ошибке отвечает «ключ записан»). Сервис однопроцессный: обе доставки выкупа приходят
+# в один процесс, поэтому его хватает. id выкупа → момент (monotonic), до которого он «в работе».
+_local_claims: dict[str, float] = {}
+_LOCAL_CLAIMS_PRUNE_AT = 1024
+
+
+def _claim_locally(redemption_id: str) -> bool:
+    """True — выкуп впервые, False — уже в работе. Истёкшие записи чистятся по мере накопления."""
+    now = time.monotonic()
+    if len(_local_claims) >= _LOCAL_CLAIMS_PRUNE_AT:
+        for key, expires_at in list(_local_claims.items()):
+            if expires_at <= now:
+                del _local_claims[key]
+    if _local_claims.get(redemption_id, 0.0) > now:
+        return False
+    _local_claims[redemption_id] = now + REDEMPTION_DEDUP_TTL_S
+    return True
+
+
+def _claim_local(redemption_id: UUID) -> Callable[[], Awaitable[None]] | None:
+    """Слот в памяти процесса (Redis недоступен)."""
+    if not _claim_locally(str(redemption_id)):
+        return None
+
+    async def release() -> None:
+        _local_claims.pop(str(redemption_id), None)
+
+    return release
+
+
+async def _claim_delivery(cache: Cache, redemption_id: UUID) -> Callable[[], Awaitable[None]] | None:
+    """Занять слот доставки выкупа.
+
+    None — доставка уже была (дубль). Иначе — функция, откатывающая слот, если доставка
+    не принята: повтор от Twitch не должен потеряться как «дубликат».
+    """
+    dedup_key = f"reward_redemption:{redemption_id}"
+    try:
+        claimed = await cache.set_str_nx(dedup_key, "1", ttl=REDEMPTION_DEDUP_TTL_S, no_error=False)
+    except Exception:
+        logger.warning("Redis недоступен: дедуп доставок наград ведётся в памяти процесса", exc_info=True)
+        return _claim_local(redemption_id)
+
+    if not claimed:
+        return None
+
+    async def release() -> None:
+        await cache.delete(dedup_key)
+
+    return release
 
 
 async def _handle_revocation(payload: EventSubRevocationSchema, service: TwitchEventSubService) -> None:
@@ -68,12 +125,26 @@ _SERVICE_HANDLERS: dict[type, Callable[[Any, TwitchEventSubService], Awaitable[N
 
 
 async def _handle_reward_redemption(
-    payload: PointRewardRedemptionWebhookSchema, mqtt: MQTTClient, service: TwitchEventSubService
+    payload: PointRewardRedemptionWebhookSchema,
+    mqtt: MQTTClient,
+    service: TwitchEventSubService,
+    cache: Cache,
 ) -> None:
     logger.info("Handling reward redemption")
-    await mqtt.publish(f"twitch/{payload.subscription.condition.broadcaster_user_id}/reward-redemption", payload)
-    if settings.app.direct_handle_rewards:
-        await service.handle_reward_redemption(payload)
+    release = await _claim_delivery(cache, payload.event.redemption_id)
+    if release is None:
+        logger.info("Duplicate reward redemption delivery skipped: %s", payload.event.redemption_id)
+        return
+    try:
+        await mqtt.publish(f"twitch/{payload.subscription.condition.broadcaster_user_id}/reward-redemption", payload)
+        if settings.app.direct_handle_rewards:
+            await service.handle_reward_redemption(payload)
+    except Exception:
+        # Доставка не принята и Twitch её ретраит: слот откатываем, чтобы повтор не потерялся
+        # как «дубликат». (MQTTClient.publish глотает ошибки, а обработчик наград —
+        # fire-and-forget: сюда попадают только непредвиденные исключения.)
+        await release()
+        raise
 
 
 async def _handle_raid(payload: RaidWebhookSchema, mqtt: MQTTClient, service: TwitchEventSubService) -> None:
@@ -130,6 +201,7 @@ async def eventsub_handler(
     mqtt: Annotated[MQTTClient, Depends(Provide[Container.mqtt])],
     service: Annotated[TwitchEventSubService, Depends(Provide[Container.twitch_eventsub_service])],
     stream_notifications: Annotated[StreamNotificationsService, Depends(Provide[Container.stream_notifications])],
+    cache: Annotated[Cache, Depends(Provide[Container.cache])],
     streamer_id: Annotated[int, Path(...)],  # noqa: ARG001
 ):
     logger.info(f"Got eventsub. Type: {type(payload)}")
@@ -137,7 +209,7 @@ async def eventsub_handler(
     if isinstance(payload, TwitchChallengeSchema):
         return PlainTextResponse(content=payload.challenge, media_type="text/plain")
     if isinstance(payload, PointRewardRedemptionWebhookSchema):
-        await _handle_reward_redemption(payload, mqtt, service)
+        await _handle_reward_redemption(payload, mqtt, service, cache)
     elif isinstance(payload, RaidWebhookSchema):
         await _handle_raid(payload, mqtt, service)
     elif isinstance(payload, ChatMessageSchema):

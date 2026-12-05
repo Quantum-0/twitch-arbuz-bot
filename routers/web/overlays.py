@@ -4,6 +4,7 @@ import random
 import re
 from pathlib import Path
 from typing import Annotated, Literal
+from uuid import UUID
 
 import sqlalchemy as sa
 from dependency_injector.wiring import Provide, inject
@@ -28,6 +29,7 @@ from utils.overlay_secret import compute_legacy_overlay_secret, ensure_overlay_s
 from utils.overlays import touch_overlay_usage
 from utils.template_globals import register_template_globals
 from utils.tts import get_tts_settings
+from utils.water_overlay import is_water_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -152,6 +154,49 @@ async def overlay_star(
             "break_chance": break_chance,
             "chat_control": chat_control,
             "channel_name": channel_name,
+        },
+    )
+
+
+_DEFAULT_WATER_COLOR = Color("#1a94cc")
+
+
+@router.get("/water")
+async def overlay_water(
+    request: Request,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    channel_id: Annotated[int, Query()],
+    reward_id: Annotated[UUID, Query()],
+    secret: Annotated[UUID, Query()],
+    color: Annotated[Color, Query()] = _DEFAULT_WATER_COLOR,
+    x: Annotated[float, Query(ge=0, le=1)] = 0.5,
+    y: Annotated[float, Query(ge=0, le=1)] = 0.0,
+):
+    """Приватный оверлей «Вода» (docs/overlays.md): заливка экрана по выкупу награды.
+
+    Страница отдаётся только каналам из ``WATER_OVERLAY_LOGINS`` и только с верным
+    ``secret`` владельца — остальным 404/403, как будто оверлея нет: неверный секрет
+    виден сразу, а не молча ломает SSE-подключение в OBS. ``reward_id`` оверлей носит
+    с собой: по нему он фильтрует события SSE-канала reward.
+    """
+    await touch_overlay_usage(channel_id=channel_id)
+    user = await db.scalar(sa.select(User).where(User.twitch_id == str(channel_id)))
+    if not user or not is_water_enabled(user.login_name):
+        raise HTTPException(status_code=404, detail="Overlay not found")
+    if secret != await ensure_overlay_secret(db, user):
+        raise HTTPException(status_code=403, detail="Invalid secret")
+    # Полные шесть цифр: Color.as_hex() сокращает до «#f00», а water.js разбирает по парам.
+    rgb = color.as_rgb_tuple(alpha=False)
+    return templates.TemplateResponse(
+        "overlays/water.html",
+        {
+            "request": request,
+            "channel_id": channel_id,
+            "reward_id": str(reward_id),
+            "secret": str(secret),
+            "color": "{:02x}{:02x}{:02x}".format(*rgb),
+            "x": x,
+            "y": y,
         },
     )
 

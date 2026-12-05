@@ -24,6 +24,7 @@ from services.achievements import AchievementsService
 from services.bans import BanService
 from services.cache import Cache
 from services.pants import PantsService, is_twitch_login, resolve_collection_owner
+from services.twitch_rewards import read_cached_rewards
 from twitch.chat.bot import ChatBot
 from twitch.client.twitch import Twitch
 from twitch.state_manager import StateManager
@@ -33,6 +34,7 @@ from utils.reference_moderation import MIN_REFERENCE_FOLLOWERS, ensure_reference
 from utils.telegram import TG_CLIPS_BETA_USERS
 from utils.template_globals import register_template_globals
 from utils.tts import get_tts_settings
+from utils.water_overlay import is_water_enabled
 
 TTS_ROLE_LABELS: dict[str, str] = {
     ChatterRole.STREAMER.value: "Стример",
@@ -275,6 +277,31 @@ async def tts_settings_page(
     )
 
 
+async def _water_context(cache: Cache, user: User) -> dict[str, Any]:
+    """Данные карточки приватного оверлея «Вода» в /panel/overlays (docs/overlays.md).
+
+    Награды читаются из Redis-кэша ручки ``/api/user/rewards`` — при рендере Twitch
+    не вызывается; при холодном кэше список пустой, фронт подтянет его сам.
+    ``water_occupied`` — награды, занятые фичами бота (их выкуп обрабатывает своя
+    подписка), для оверлея выбирать нельзя.
+    """
+    if not is_water_enabled(user.login_name):
+        return {"water_rewards": [], "water_occupied": {}}
+    occupied = {
+        str(reward_id): label
+        for reward_id, label in (
+            (user.memealerts.memealerts_reward, "мемкоины"),
+            (user.settings.ai_sticker_reward_id, "ИИ-стикеры"),
+            (user.tts.tts_reward_id if user.tts is not None else None, "TTS"),
+        )
+        if reward_id
+    }
+    return {
+        "water_rewards": await read_cached_rewards(cache, user.twitch_id) or [],
+        "water_occupied": occupied,
+    }
+
+
 @router.get(
     "/panel/{section}",
     response_class=HTMLResponse,
@@ -284,17 +311,21 @@ async def tts_settings_page(
         404: {"description": "Неизвестный раздел панели"},
     },
 )
+@inject
 async def control_panel_section(
     section: str,
     request: Request,
     db: Annotated[AsyncSession, Depends(get_db)],
     user: Annotated[User | None, Security(user_auth_optional)],
+    cache: Annotated[Cache, Depends(Provide[Container.cache])],
 ):
     if section not in PANEL_SECTIONS:
         raise HTTPException(status_code=404, detail="Unknown panel section")
     if not user:
         return RedirectResponse("/")
-    return templates.TemplateResponse(f"panel/{section}.html", await _panel_context(request, db, user))
+    context = await _panel_context(request, db, user)
+    context.update(await _water_context(cache, user))
+    return templates.TemplateResponse(f"panel/{section}.html", context)
 
 
 @router.get("/agreement", response_class=HTMLResponse)

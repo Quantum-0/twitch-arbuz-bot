@@ -11,10 +11,12 @@ import "./slider.js";
 import "./number.js";
 import "./indicator.js";
 import "./status-card.js";
+import "./point-picker.js";
 
 export { Q0Switch } from "./switch.js";
 export { Q0Slider } from "./slider.js";
 export { Q0Number } from "./number.js";
 export { Q0Indicator } from "./indicator.js";
 export { Q0StatusCard } from "./status-card.js";
+export { Q0PointPicker } from "./point-picker.js";
 export { bindSettingSwitches, createRewardButton } from "./bindings.js";

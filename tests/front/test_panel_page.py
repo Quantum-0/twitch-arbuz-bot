@@ -9,14 +9,29 @@ from collections import Counter
 
 from playwright.async_api import Page
 
-from tests.front.helpers import APICall, mock_api
+from tests.front import api_mocks
+from tests.front.helpers import APICall, expect_console_error, mock_api
 
 # Числа из разметки chatbot-страницы: 25 командных тумблеров + мастер + общие чаты.
 CHATBOT_SWITCHES = 27
-# star 4 + fireworks 3 + xp-error 3 + pair 6 + chibi 1 + slovotron 3 + ai-sticker 2.
-OVERLAY_SLIDERS = 22
+# star 2 + fireworks 3 + xp-error 3 + pair 6 + chibi 1 + slovotron 3 + ai-sticker 2.
+# Положение и длина ниточки звёздочки — пикер точки (два параметра), не слайдеры.
+OVERLAY_SLIDERS = 20
 # chat_control ×2, sound, use_twitch_emoji, arbuz, show_names.
 OVERLAY_SWITCHES = 6
+
+STAR_CARD = '.overlay-card[data-base$="overlay/star"]'
+WATER_CARD = '.overlay-card[data-base$="overlay/water"]'
+WATER_REWARD = "11111111-1111-4111-8111-111111111111"
+OCCUPIED_REWARD = "33333333-3333-4333-8333-333333333333"  # занята мемкоинами (мок-контекст страницы)
+
+
+async def _click_picker(page: Page, picker, fx: float, fy: float) -> None:
+    """Клик по прямоугольнику пикера в долях его ширины/высоты (координаты — после скролла)."""
+    await picker.scroll_into_view_if_needed()
+    box = await picker.locator(".area").bounding_box()
+    await page.mouse.click(box["x"] + box["width"] * fx, box["y"] + box["height"] * fy)
+    await page.mouse.move(0, 0)
 
 
 async def _open(
@@ -393,25 +408,40 @@ async def test_telegram_status_card_polls_once(front_page: Page, front_server_ur
 # ── /panel/overlays ─────────────────────────────────────────────────────────
 
 
-async def test_overlay_slider_and_secret_in_link(front_page: Page, front_server_url: str) -> None:
+async def test_overlay_controls_and_secret_in_link(front_page: Page, front_server_url: str) -> None:
     page = front_page
     await _open(page, front_server_url, "/panel/overlays")
 
     assert await page.locator("q0ui-slider").count() == OVERLAY_SLIDERS
     assert await page.locator("q0ui-switch").count() == OVERLAY_SWITCHES
+    # Звёздочка — единственный пикер точки у обычного пользователя (вода — приватный оверлей).
+    assert await page.locator("q0ui-point-picker").count() == 1
 
-    star_card = page.locator('.overlay-card[data-base$="overlay/star"]')
+    star_card = page.locator(STAR_CARD)
     link = star_card.locator(".overlay-link")
     link_text = await link.text_content()
     assert "pos=0.5" in (link_text or "")
+    assert "length=0.39" in (link_text or "")
     assert "secret=mock-secret" in (link_text or "")  # chat_control включён из разметки
 
-    # Настройки карточки свёрнуты — раскрываем, чтобы слайдер стал видимым.
+    # Настройки карточки свёрнуты — раскрываем, чтобы пикер стал видимым.
     await star_card.locator(".overlay-toggle-settings").click()
+    picker = star_card.locator('q0ui-point-picker[data-param-x="pos"]')
 
-    # Клавиатура: End = максимум → ссылка обновилась.
-    await star_card.locator('q0ui-slider[data-param="pos"]').press("End")
-    assert "pos=1" in (await link.text_content() or "")
+    # Клик: горизонталь — положение, вертикаль — длина ниточки; соседи не задеты.
+    await _click_picker(page, picker, 0.25, 0.5)
+    text = await link.text_content()
+    assert "pos=0.25" in (text or "")
+    assert "length=0.5" in (text or "")
+    assert "size=16" in (text or "")
+
+    # Клавиатура: стрелка вправо — шаг по горизонтали.
+    await picker.press("ArrowRight")
+    assert "pos=0.26" in (await link.text_content() or "")
+
+    # Слайдер «Размер» работает как раньше (End = максимум).
+    await star_card.locator('q0ui-slider[data-param="size"]').press("End")
+    assert "size=256" in (await link.text_content() or "")
 
     # Выключили управление из чата — секрет из ссылки исчезает.
     await star_card.locator('q0ui-switch[data-param="chat_control"]').click()
@@ -426,21 +456,26 @@ async def test_overlay_settings_persist_across_reload(front_page: Page, front_se
     page = front_page
     await _open(page, front_server_url, "/panel/overlays")
 
-    star_card = page.locator('.overlay-card[data-base$="overlay/star"]')
+    star_card = page.locator(STAR_CARD)
     link = star_card.locator(".overlay-link")
     await star_card.locator(".overlay-toggle-settings").click()
-    await star_card.locator('q0ui-slider[data-param="pos"]').press("End")
-    assert "pos=1" in (await link.text_content() or "")
+    await _click_picker(page, star_card.locator('q0ui-point-picker[data-param-x="pos"]'), 0.8, 0.2)
+    assert "pos=0.8" in (await link.text_content() or "")
+    assert "length=0.2" in (await link.text_content() or "")
 
-    # Перезагрузка: слайдер восстановлен из локального хранилища, не из разметки.
+    # Перезагрузка: пикер восстановлен из локального хранилища, не из разметки.
     await page.reload()
     await page.wait_for_function("!!customElements.get('q0ui-switch')", timeout=15_000)
     await page.wait_for_timeout(400)
 
-    star_card = page.locator('.overlay-card[data-base$="overlay/star"]')
+    star_card = page.locator(STAR_CARD)
     link_text = await star_card.locator(".overlay-link").text_content()
-    assert "pos=1" in (link_text or "")
+    assert "pos=0.8" in (link_text or "")
+    assert "length=0.2" in (link_text or "")
     assert "pos=0.5" not in (link_text or "")
+    picker = star_card.locator("q0ui-point-picker")
+    assert await picker.get_attribute("x") == "0.8"
+    assert await picker.get_attribute("y") == "0.2"
 
 
 async def test_overlays_status_cards_and_heat(front_page: Page, front_server_url: str) -> None:
@@ -465,6 +500,196 @@ async def test_overlays_status_cards_and_heat(front_page: Page, front_server_url
     # «Да кто такой этот ваш Heat?!» — раскрытие клипа.
     await page.locator("#wtf-is-heat-link").click()
     assert await page.locator("#wtf-is-heat-clip").is_visible()
+
+
+# ── Оверлей «Вода» (приватный: карточка только у quantum075) ─────────────────
+
+
+async def _open_water(page: Page, server_url: str, path: str = "/panel/overlays-water", overrides=None):
+    """Карточка «Воды» в конце страницы: cookie-баннер (внизу, появляется через 400мс)
+    перехватывал бы клики по её ссылке — считаем согласие уже данным."""
+    await page.add_init_script("try { localStorage.setItem('cookie_consent', 'declined'); } catch (e) {}")
+    calls = await _open(page, server_url, path, overrides)
+    card = page.locator(WATER_CARD)
+    await card.locator(".overlay-toggle-settings").click()
+    return calls, card, card.locator(".overlay-link")
+
+
+async def test_water_card_hidden_for_regular_users(front_page: Page, front_server_url: str) -> None:
+    await _open(front_page, front_server_url, "/panel/overlays")
+
+    assert await front_page.locator(WATER_CARD).count() == 0
+    assert "overlay/water" not in (await front_page.content())
+
+
+async def test_water_options_rendered_server_side_and_occupied_disabled(
+    front_page: Page, front_server_url: str
+) -> None:
+    """Награды приходят в разметке из редис-кэша (API не спрашивается); занятые фичами бота — disabled."""
+    calls, card, link = await _open_water(front_page, front_server_url)
+
+    assert [c for c in calls if c.path == "/api/user/rewards"] == []
+    options = [
+        (await o.get_attribute("value") or "", (await o.text_content() or "").strip())
+        for o in await card.locator(".reward-select option").all()
+    ]
+    assert options == [
+        ("", "— выберите награду —"),
+        (WATER_REWARD, "Вылить воду — 5000"),
+        ("22222222-2222-4222-8222-222222222222", "Наводнение — 10000 (выключена)"),
+        ("33333333-3333-4333-8333-333333333333", "Озвучить текст — 300 (занята: мемкоины)"),
+    ]
+    assert await card.locator(".reward-select option").nth(3).evaluate("(o) => o.disabled") is True
+    assert await card.locator(".reward-select option").nth(1).evaluate("(o) => o.disabled") is False
+
+
+async def test_water_link_requires_reward_and_carries_all_parameters(front_page: Page, front_server_url: str) -> None:
+    page = front_page
+    _, card, link = await _open_water(page, front_server_url)
+    select = card.locator(".reward-select")
+
+    # Без награды ссылки нет — подсказка; клики по ней ничего не копируют.
+    assert "выберите награду" in ((await link.text_content()) or "").lower()
+    copied = []
+    await page.expose_function("__copied", lambda text: copied.append(text))
+    await page.evaluate(
+        "() => { navigator.clipboard.writeText = (t) => { window.__copied(t); return Promise.resolve(); }; }"
+    )
+    await link.click()
+    await page.wait_for_timeout(100)
+    assert copied == []
+
+    await select.select_option(WATER_REWARD)
+    text = await link.text_content()
+    assert "overlay/water?" in (text or "")
+    assert "channel_id=42" in (text or "")
+    assert f"reward_id={WATER_REWARD}" in (text or "")
+    assert "color=%231a94cc" in (text or "")
+    assert "x=0.5" in (text or "")
+    assert "y=0" in (text or "")
+    assert "secret=mock-secret" in (text or "")  # data-secret="always": секрет в ссылке всегда
+
+    # Клик копирует ссылку в буфер.
+    await link.click()
+    await page.wait_for_timeout(100)
+    assert len(copied) == 1
+    assert f"reward_id={WATER_REWARD}" in copied[0]
+
+
+async def test_water_point_picker_snaps_to_edge_and_persists(front_page: Page, front_server_url: str) -> None:
+    page = front_page
+    _, card, link = await _open_water(page, front_server_url)
+    await card.locator(".reward-select").select_option(WATER_REWARD)
+
+    await _click_picker(page, card.locator('q0ui-point-picker[data-param-x="x"]'), 0.05, 0.3)
+
+    assert "x=0&y=0.3" in (await link.text_content() or "")
+    stored = await page.evaluate("JSON.parse(localStorage.getItem('overlay_cfg:water'))")
+    assert stored == {"reward_id": WATER_REWARD, "color": "#1a94cc", "x": 0, "y": 0.3}
+
+
+async def test_water_refresh_bypasses_cache_and_keeps_selection(front_page: Page, front_server_url: str) -> None:
+    page = front_page
+    calls, card, link = await _open_water(page, front_server_url)
+    select = card.locator(".reward-select")
+    await select.select_option(WATER_REWARD)
+    calls.clear()
+
+    await card.locator(".reward-refresh-btn").click()
+    await page.wait_for_function("document.querySelectorAll('.reward-select option').length === 5")
+
+    assert [(c.method, c.path, c.query) for c in calls if c.path == "/api/user/rewards"] == [
+        ("GET", "/api/user/rewards", "force_refresh=1")
+    ]
+    assert await select.input_value() == WATER_REWARD  # выбор пережил обновление списка
+    labels = [(await o.text_content() or "").strip() for o in await select.locator("option").all()]
+    assert "Цунами — 20000" in labels  # новая награда — только из ответа API
+    assert f"reward_id={WATER_REWARD}" in (await link.text_content() or "")
+    # Занятая награда осталась недоступной и после обновления.
+    assert await select.locator("option").nth(3).evaluate("(o) => o.disabled") is True
+
+
+async def test_water_cold_cache_fetches_rewards_once_without_force(front_page: Page, front_server_url: str) -> None:
+    """Кэш наград был холодным: карточка пришла без вариантов — фронт дотягивает список сам."""
+    page = front_page
+    calls, card, link = await _open_water(page, front_server_url, "/panel/overlays-water-cold")
+
+    await page.wait_for_function("document.querySelectorAll('.reward-select option').length === 5")
+    await page.wait_for_timeout(200)
+    assert [(c.method, c.query) for c in calls if c.path == "/api/user/rewards"] == [("GET", "")]
+    assert await card.locator(".reward-select").input_value() == ""
+    assert "выберите награду" in ((await link.text_content()) or "").lower()
+
+
+async def test_water_cold_cache_restores_saved_reward(front_page: Page, front_server_url: str) -> None:
+    """Выбранная награда помнится локально: после холодного рендера она подставляется,
+    как только список дотянется."""
+    page = front_page
+    await _open_water(page, front_server_url)  # тёплый рендер: выбираем награду
+    await page.locator(f"{WATER_CARD} .reward-select").select_option(WATER_REWARD)
+
+    calls, card, link = await _open_water(page, front_server_url, "/panel/overlays-water-cold")
+    await page.wait_for_function("document.querySelectorAll('.reward-select option').length === 5")
+
+    assert await card.locator(".reward-select").input_value() == WATER_REWARD
+    assert f"reward_id={WATER_REWARD}" in (await link.text_content() or "")
+    assert len([c for c in calls if c.path == "/api/user/rewards"]) == 1
+
+
+async def test_water_saved_reward_occupied_by_bot_feature_is_not_restored(
+    front_page: Page, front_server_url: str
+) -> None:
+    """Награда, выбранная раньше, теперь занята фичой бота: сохранённый выбор не
+    подставляется (для оверлея такая награда не сработает), ссылка не собирается."""
+    page = front_page
+    await page.add_init_script(
+        f"localStorage.setItem('overlay_cfg:water', JSON.stringify({{reward_id: '{OCCUPIED_REWARD}'}}))"
+    )
+    _, card, link = await _open_water(page, front_server_url)
+
+    assert await card.locator(".reward-select").input_value() == ""
+    assert "выберите награду" in ((await link.text_content()) or "").lower()
+    copied = []
+    await page.expose_function("__copied", lambda text: copied.append(text))
+    await page.evaluate(
+        "() => { navigator.clipboard.writeText = (t) => { window.__copied(t); return Promise.resolve(); }; }"
+    )
+    await link.click()
+    await page.wait_for_timeout(100)
+    assert copied == []
+
+
+async def test_water_saved_reward_deleted_on_twitch_is_not_restored(front_page: Page, front_server_url: str) -> None:
+    """То же после обновления списка: сохранённой награды нет в свежем списке — выбор пуст."""
+    page = front_page
+    await page.add_init_script(
+        f"localStorage.setItem('overlay_cfg:water', JSON.stringify({{reward_id: '{WATER_REWARD}'}}))"
+    )
+    remaining = api_mocks.REWARDS[1:]  # «Вылить воду» удалена на Twitch, пока страница была закрыта
+    _, card, link = await _open_water(
+        page, front_server_url, "/panel/overlays-water-cold", overrides={("GET", "/api/user/rewards"): (200, remaining)}
+    )
+    await page.wait_for_function("document.querySelectorAll('.reward-select option').length === 4")
+
+    assert await card.locator(".reward-select").input_value() == ""
+    assert "выберите награду" in ((await link.text_content()) or "").lower()
+
+
+async def test_water_refresh_failure_shows_notification(front_page: Page, front_server_url: str) -> None:
+    page = front_page
+    message = "Токен Twitch недействителен. Выйдите из аккаунта и войдите снова."
+    expect_console_error(page, "400")
+    _, card, _ = await _open_water(
+        page, front_server_url, overrides={("GET", "/api/user/rewards"): (400, {"title": "Ошибка", "message": message})}
+    )
+
+    await card.locator(".reward-refresh-btn").click()
+    await page.wait_for_selector(".notification.error")
+
+    assert message in (await page.locator(".notification.error .notification-body").text_content() or "")
+    # Список не сломан, кнопка снова доступна.
+    assert await card.locator(".reward-select option").count() == 4
+    assert await card.locator(".reward-refresh-btn").is_enabled()
 
 
 # ── /panel/other ────────────────────────────────────────────────────────────

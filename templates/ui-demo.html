@@ -75,6 +75,24 @@
         <button type="button" data-demo-problems>проблемы + варнинги</button>
     </div>
 </section>
+
+<section id="point-picker-demo">
+    <h3>&lt;q0ui-point-picker&gt;</h3>
+    <p>Тёмно-серый прямоугольник — «экран». При наведении появляется полупрозрачная зелёная точка,
+       клик (или движение с зажатой кнопкой) ставит её на место; работают стрелки с клавиатуры.</p>
+    <div class="ui-demo-pickers">
+        <div class="ui-demo-block">
+            <p>С привязкой к краям (<code>snap</code>) — «водичка»: место, откуда заливается вода.</p>
+            <q0ui-point-picker id="demo-picker-snap" label="Откуда льётся" x="0.5" y="0" snap></q0ui-point-picker>
+            <p>Вода: <output id="demo-picker-snap-log">—</output></p>
+        </div>
+        <div class="ui-demo-block">
+            <p>Без привязки — «звёздочка»: горизонталь — положение, вертикаль — длина ниточки.</p>
+            <q0ui-point-picker id="demo-picker-free" label="Положение и длина ниточки" x="0.5" y="0.39" line="top"></q0ui-point-picker>
+            <p>Звёздочка: <output id="demo-picker-free-log">—</output></p>
+        </div>
+    </div>
+</section>
 {% endblock %}
 
 {% block body_scripts %}
@@ -117,5 +135,16 @@
             warnings: ["welcome-bonus выключен на Memealerts"],
         });
     });
+
+    const logPicker = (id, out) => {
+        $(id).addEventListener("input", (e) => {
+            $(out).value = `x=${e.detail.x}, y=${e.detail.y} (input)`;
+        });
+        $(id).addEventListener("change", (e) => {
+            $(out).value = `x=${e.detail.x}, y=${e.detail.y} (change)`;
+        });
+    };
+    logPicker("#demo-picker-snap", "#demo-picker-snap-log");
+    logPicker("#demo-picker-free", "#demo-picker-free-log");
 </script>
 {% endblock %}

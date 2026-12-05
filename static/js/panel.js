@@ -474,6 +474,20 @@ function initMemealertsHistory() {
 
 const overlayCfgKey = (card) => `overlay_cfg:${(card.dataset.base || "").split("/overlay/").pop()}`;
 
+// Контрол с одним параметром — data-param; пикер точки задаёт сразу два (data-param-x/-y).
+const overlayParamSelector = "[data-param], [data-param-x], [data-param-y]";
+
+function overlayParamKeys(el) {
+    return el.dataset.param ? [el.dataset.param] : [el.dataset.paramX, el.dataset.paramY].filter(Boolean);
+}
+
+function overlayParamValue(el, key) {
+    if (key === el.dataset.paramX) return el.x;
+    if (key === el.dataset.paramY) return el.y;
+    if (el.tagName === "Q0UI-SWITCH") return el.checked;
+    return el.value;
+}
+
 function readOverlayCfg(card) {
     try {
         return JSON.parse(localStorage.getItem(overlayCfgKey(card)) || "null");
@@ -485,24 +499,34 @@ function readOverlayCfg(card) {
 function restoreOverlayCfg(card) {
     const params = readOverlayCfg(card);
     if (!params) return;
-    card.querySelectorAll("[data-param]").forEach((el) => {
-        const key = el.dataset.param;
-        if (!(key in params)) return;
-        const value = params[key];
-        if (el.tagName === "Q0UI-SWITCH") el.checked = Boolean(value);
-        else if (el.type === "radio") el.checked = String(value) === el.value;
-        else el.value = value;
+    card.querySelectorAll(overlayParamSelector).forEach((el) => {
+        overlayParamKeys(el).forEach((key) => {
+            if (!(key in params)) return;
+            const value = params[key];
+            if (key === el.dataset.paramX) el.setAttribute("x", value);
+            else if (key === el.dataset.paramY) el.setAttribute("y", value);
+            else if (el.tagName === "Q0UI-SWITCH") el.checked = Boolean(value);
+            else if (el.type === "radio") el.checked = String(value) === el.value;
+            else if (el.tagName === "SELECT") el.value = selectValueIfAvailable(el, String(value));
+            else el.value = value;
+        });
     });
+}
+
+/** Вариант <select> выбирается, только если он есть и доступен: занятая награда из
+ *  старого сохранения не подставляется молча (для оверлея она не работает). */
+function selectValueIfAvailable(select, wanted) {
+    const option = [...select.options].find((candidate) => candidate.value === wanted);
+    return option && !option.disabled ? wanted : "";
 }
 
 function saveOverlayCfg(card) {
     const params = {};
-    card.querySelectorAll("[data-param]").forEach((el) => {
-        const key = el.dataset.param;
-        if (el.tagName === "Q0UI-SWITCH") params[key] = el.checked;
-        else if (el.type === "radio") {
-            if (el.checked) params[key] = el.value;
-        } else params[key] = el.value;
+    card.querySelectorAll(overlayParamSelector).forEach((el) => {
+        overlayParamKeys(el).forEach((key) => {
+            if (el.type === "radio" && !el.checked) return;
+            params[key] = overlayParamValue(el, key);
+        });
     });
     try {
         localStorage.setItem(overlayCfgKey(card), JSON.stringify(params));
@@ -511,6 +535,8 @@ function saveOverlayCfg(card) {
     }
 }
 
+// Возвращает null, пока не выбран обязательный параметр (data-required-param) —
+// ссылка с ним будет невалидной, вместо неё показываем подсказку.
 function updateOverlayLink(card) {
     const base = card.dataset.base;
     const baseDock = card.dataset.base_dock;
@@ -519,21 +545,23 @@ function updateOverlayLink(card) {
     params.set("channel_id", CFG.channel_id);
     params.set("channel_name", CFG.channel_name);
 
-    card.querySelectorAll("[data-param]").forEach((el) => {
-        const key = el.dataset.param;
-        let value;
-        if (el.tagName === "Q0UI-SWITCH") value = el.checked;
-        else if (el.tagName === "Q0UI-SLIDER") value = el.value;
-        else if (el.type === "radio" && !el.checked) return;
-        else value = el.value;
-        params.set(key, value);
+    card.querySelectorAll(overlayParamSelector).forEach((el) => {
+        overlayParamKeys(el).forEach((key) => {
+            if (el.type === "radio" && !el.checked) return;
+            params.set(key, overlayParamValue(el, key));
+        });
     });
 
-    if (params.get("chat_control") === "true") {
+    if (params.get("chat_control") === "true" || card.dataset.secret === "always") {
         params.set("secret", CFG.slovotron_secret);
     }
 
     const linkDiv = card.querySelector(".overlay-link");
+    if (card.dataset.requiredParam && !params.get(card.dataset.requiredParam)) {
+        if (linkDiv) linkDiv.textContent = card.dataset.requiredHint || "";
+        return null;
+    }
+
     if (linkDiv) linkDiv.textContent = base + "?" + params.toString();
 
     if (baseDock) {
@@ -541,6 +569,64 @@ function updateOverlayLink(card) {
         const dockLinkDiv = card.querySelector(".dock-panel-link");
         if (dockLinkDiv) dockLinkDiv.textContent = baseDock + "?" + params.toString();
     }
+    return params;
+}
+
+// ── Оверлей «Вода»: выбор награды ───────────────────────────────────────────
+// Список наград рендерится на сервере из Redis-кэша (docs/overlays.md). Если кэш
+// был холодным, карточка приходит без вариантов — тогда один раз дотягиваем список;
+// кнопка обновления всегда просит свежий список у Twitch (force_refresh=1).
+
+const REWARDS_PLACEHOLDER = "— выберите награду —";
+
+function rewardOptionLabel(reward, occupiedBy) {
+    let label = `${reward.title} — ${reward.cost}`;
+    if (!reward.is_enabled) label += " (выключена)";
+    if (occupiedBy) label += ` (занята: ${occupiedBy})`;
+    return label;
+}
+
+function renderRewardOptions(select, rewards) {
+    const occupied = JSON.parse(select.dataset.occupied || "{}");
+    const card = select.closest(".overlay-card");
+    const previous = select.value || readOverlayCfg(card)?.reward_id || "";
+
+    select.replaceChildren(new Option(REWARDS_PLACEHOLDER, ""));
+    rewards.forEach((reward) => {
+        const option = new Option(rewardOptionLabel(reward, occupied[reward.id]), reward.id);
+        option.disabled = Boolean(occupied[reward.id]);
+        select.append(option);
+    });
+    select.value = selectValueIfAvailable(select, previous);
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+async function loadRewards(card, forceRefresh) {
+    const select = card.querySelector(".reward-select");
+    const button = card.querySelector(".reward-refresh-btn");
+    button.disabled = true;
+    button.classList.add("loading");
+    try {
+        const res = await fetch(`/api/user/rewards${forceRefresh ? "?force_refresh=1" : ""}`, {
+            credentials: "same-origin",
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok) throw new Error(data?.message || `HTTP ${res.status}`);
+        renderRewardOptions(select, Array.isArray(data) ? data : []);
+    } catch (e) {
+        showNotification("Награды", `Не удалось получить список наград: ${e.message}`, true);
+    } finally {
+        button.disabled = false;
+        button.classList.remove("loading");
+    }
+}
+
+function initRewardPicker(card) {
+    const select = card.querySelector(".reward-select");
+    const button = card.querySelector(".reward-refresh-btn");
+    if (!select || !button) return;
+    button.addEventListener("click", () => loadRewards(card, true));
+    if (select.options.length <= 1) loadRewards(card, false);
 }
 
 function initOverlays() {
@@ -551,8 +637,8 @@ function initOverlays() {
         const linkDiv = card.querySelector(".overlay-link");
         const linkDockDiv = card.querySelector(".dock-panel-link");
 
-        card.querySelectorAll("[data-param]").forEach((el) => {
-            // q0ui-slider кричит input, q0ui-switch — change; нативным хватит input+change.
+        card.querySelectorAll(overlayParamSelector).forEach((el) => {
+            // q0ui-slider и q0ui-point-picker кричат input, q0ui-switch — change; нативным хватит input+change.
             el.addEventListener("input", () => {
                 updateOverlayLink(card);
                 saveOverlayCfg(card);
@@ -562,6 +648,8 @@ function initOverlays() {
                 saveOverlayCfg(card);
             });
         });
+
+        initRewardPicker(card);
 
         // Показ/скрытие настроек по выбранному radio (data-visible-when-param / -value):
         // например, цвета «своей» темы видны только при теме «Своя».
@@ -585,6 +673,7 @@ function initOverlays() {
         const bindCopy = (div, withGoal) => {
             if (!div) return;
             div.addEventListener("click", () => {
+                if (!updateOverlayLink(card)) return;
                 navigator.clipboard.writeText(div.textContent);
                 div.classList.add("copied");
                 div.textContent = "Скопировано!";

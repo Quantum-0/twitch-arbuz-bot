@@ -37,7 +37,9 @@ EventSub `channel.chat.message` → `routers/api/twitch_eventsub.py` (валид
 2. DI-контейнер (`container.Container`, wiring ~28 модулей роутеров; доступ из
    не-endpoint кода — `container_runtime.get_container()`).
 3. Redis fail-fast: `config set notify-keyspace-events Egx` + ping обоих клиентов.
-4. Инстанцирование сервисов-синглтонов.
+4. Инстанцирование сервисов-синглтонов; сброс отметок «подписка на все награды
+   есть» (`services.reward_eventsub.reset_markers`) — за простоем Twitch мог её
+   отозвать, переподключения оверлеев сверятся с Twitch заново (docs/overlays.md).
 5. Старт сервисов: `twitch.startup()` (Helix-клиент бота, twitchAPI сам рефрешит
    по BOT_REFRESH_TOKEN; обёртка `_api_request` для live-метрики), `chat_bot.startup()`
    (регистрация команд и хендлеров) + `chat_bot.update_bot_channels()` (сверка
@@ -50,8 +52,10 @@ EventSub `channel.chat.message` → `routers/api/twitch_eventsub.py` (валид
 8. Супервизоры на время жизни приложения: `mqtt.lifespan()` (реконнект backoff
    1..60с, деградированный режим без брокера) и `state_manager.lifespan()`
    (keyspace-listener чистит индексы истёкших `sm:*`-ключей).
-9. Shutdown: scheduler → tts → stickers_processor → dispose engine → close Redis →
-   unwire контейнера.
+9. Shutdown: scheduler → снятие подписок EventSub «на все награды» оверлея
+   (`services.reward_eventsub.shutdown_cleanup`, бюджет 5 с — SSE-соединения рвутся
+   вместе с сервисом, держать подписки некому) → tts → stickers_processor → dispose
+   engine → close Redis → unwire контейнера.
 
 ## APScheduler-джобы
 
@@ -67,6 +71,8 @@ EventSub `channel.chat.message` → `routers/api/twitch_eventsub.py` (валид
 | `snapshot_sse` | каждую минуту | gauge числа SSE-подключений |
 | `flush_live_metrics` | каждые 10с | live-счётчики `/flowviz` → статистика |
 | `cleanup_overlay_eventsub` | */3мин | отписка overlay-EventSub без heartbeat/SSE-клиентов |
+| `cleanup_reward_eventsub` | каждую минуту (:20) | снять подписку EventSub «на все награды» каналам без живого SSE-канала reward (оверлей «Вода», docs/overlays.md) |
+| `reconcile_reward_eventsub` | час (:40) | сверка подписок «на все награды» со списком Twitch: снять осиротевшие |
 
 JobStore — SQLAlchemy: джобы переживают рестарт.
 

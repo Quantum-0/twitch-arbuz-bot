@@ -314,6 +314,154 @@ class TestEventSubSubscribes:
         assert sub_req["json"]["condition"] == {"broadcaster_user_id": "111", "reward_id": str(reward_id)}
 
 
+class HttpErrorFake(FakeResponse):
+    """raise_for_status бросает настоящий httpx.HTTPStatusError (как httpx.Response)."""
+
+    def raise_for_status(self) -> None:
+        request = httpx.Request("POST", "https://api.twitch.tv/helix/eventsub/subscriptions")
+        raise httpx.HTTPStatusError(
+            f"HTTP {self.status_code}", request=request, response=httpx.Response(self.status_code, request=request)
+        )
+
+
+class ChannelRewardsHttpFake(HttpRouterFake):
+    """POST создаёт подписку «на все награды», GET листает подписки по страницам.
+
+    Отыгрывает правила Helix (dev.twitch.tv/docs/api/reference#get-eventsub-subscriptions):
+    в запросе — ровно один фильтр, параметра ``first`` нет; фильтр ``user_id`` возвращает
+    все подписки, где канал упомянут в условии (в том числе подписки на отдельные награды
+    и других типов), фильтр ``type`` — все подписки приложения этого типа.
+    """
+
+    FILTERS = ("type", "status", "user_id", "subscription_id", "conduit_id")
+
+    def __init__(self, pages: list[list[dict[str, Any]]], create_status: int = 200) -> None:
+        super().__init__()
+        self.pages = list(pages)
+        self.create_status = create_status
+        self.get_requests: list[dict[str, Any]] = []
+
+    async def post(self, url: str, **kwargs: Any) -> FakeResponse:
+        self.requests.append({"url": url, **kwargs})
+        if "oauth2/token" in url:
+            return FakeResponse(200, {"access_token": "app-token", "expires_in": 3600})
+        if self.create_status >= 400:
+            return HttpErrorFake(self.create_status)
+        return FakeResponse(200, {"data": [{"id": "sub-new", "status": "enabled"}], "total": 1, "total_cost": 0})
+
+    async def get(self, url: str, **kwargs: Any) -> FakeResponse:
+        params = kwargs.get("params") or {}
+        filters = [name for name in self.FILTERS if name in params]
+        if len(filters) > 1:
+            return FakeResponse(400, {"error": "The request may specify only one filter query parameter."})
+        if "first" in params:
+            return FakeResponse(400, {"error": "Invalid parameter: first"})
+        self.get_requests.append({"url": url, "params": dict(params), "filter": filters[0]})
+        page = self.pages.pop(0) if self.pages else []
+        cursor = "next-cursor" if self.pages else ""
+        return FakeResponse(200, {"data": page, "pagination": {"cursor": cursor}, "total": len(page)})
+
+
+def _helix_sub(sub_id: str, channel: str, *, reward_id: str | None = None) -> dict[str, Any]:
+    condition: dict[str, str] = {"broadcaster_user_id": channel}
+    if reward_id is not None:
+        condition["reward_id"] = reward_id
+    return {
+        "id": sub_id,
+        "status": "enabled",
+        "type": "channel.channel_points_custom_reward_redemption.add",
+        "condition": condition,
+    }
+
+
+def _foreign_sub(sub_id: str, sub_type: str, condition: dict[str, str]) -> dict[str, Any]:
+    """Подписка другого типа: приходит по фильтру user_id, если канал упомянут в условии."""
+    return {"id": sub_id, "status": "enabled", "type": sub_type, "condition": condition}
+
+
+class TestChannelRewardSubscription:
+    """Подписка «на все награды» для SSE-канала reward (services/reward_eventsub.py)."""
+
+    @pytest.fixture
+    def cached_token(self, redis):
+        redis.values[tw._APP_TOKEN_REDIS_KEY] = "cached"
+        return redis
+
+    async def test_subscribe_sends_channel_wide_condition(self, client, cached_token, monkeypatch):
+        monkeypatch.setattr(tw.settings.twitch, "webhook_secret", __import__("pydantic").SecretStr("whsec"))
+        monkeypatch.setattr(
+            tw.settings.twitch, "reward_redemption_webhook", "https://cb.example.com/twitch/reward-redemption"
+        )
+        router = ChannelRewardsHttpFake([])
+        monkeypatch.setattr(tw.httpx, "AsyncClient", lambda *a, **kw: router)
+
+        sub_id = await client.subscribe_channel_rewards("123")
+
+        assert sub_id == "sub-new"  # id подписки — из data[0] ответа Helix
+        req = router.requests[0]
+        assert req["url"] == "https://api.twitch.tv/helix/eventsub/subscriptions"
+        assert req["json"]["type"] == "channel.channel_points_custom_reward_redemption.add"
+        assert req["json"]["version"] == "1"
+        assert req["json"]["condition"] == {"broadcaster_user_id": "123"}  # без reward_id — все награды
+        assert req["json"]["transport"]["callback"] == "https://cb.example.com/twitch/reward-redemption/123"
+        assert req["headers"]["Authorization"] == "Bearer cached"
+
+    async def test_find_filters_and_paginates(self, client, cached_token, monkeypatch):
+        mine = [_helix_sub("sub-a", "123"), _helix_sub("sub-b", "123", reward_id=str(uuid4()))]
+        foreign = [
+            _helix_sub("sub-c", "999"),
+            _helix_sub("sub-d", "123"),
+            _foreign_sub("sub-e", "channel.subscribe", {"broadcaster_user_id": "123", "user_id": "777"}),
+        ]
+        router = ChannelRewardsHttpFake([mine, foreign])
+        monkeypatch.setattr(tw.httpx, "AsyncClient", lambda *a, **kw: router)
+
+        found = await client.find_channel_reward_subscriptions("123")
+
+        # Подписка на отдельную награду, чужой канал и другой тип отсеяны; вторая страница дочитана.
+        assert [sub["id"] for sub in found] == ["sub-a", "sub-d"]
+        assert [req["params"] for req in router.get_requests] == [
+            {"user_id": "123"},
+            {"user_id": "123", "after": "next-cursor"},
+        ]
+
+    async def test_find_all_channels_for_reconcile(self, client, cached_token, monkeypatch):
+        # По фильтру type приходят и подписки на отдельные награды — они не «на все награды».
+        page = [
+            _helix_sub("sub-a", "123"),
+            _helix_sub("sub-c", "999"),
+            _helix_sub("sub-tts", "555", reward_id=str(uuid4())),
+        ]
+        router = ChannelRewardsHttpFake([page])
+        monkeypatch.setattr(tw.httpx, "AsyncClient", lambda *a, **kw: router)
+
+        found = await client.find_channel_reward_subscriptions()
+
+        assert [sub["id"] for sub in found] == ["sub-a", "sub-c"]
+        assert router.get_requests[0]["params"] == {"type": "channel.channel_points_custom_reward_redemption.add"}
+
+    @pytest.mark.parametrize("twitch_id", ["123", None])
+    async def test_find_sends_exactly_one_filter(self, client, cached_token, monkeypatch, twitch_id):
+        """Helix отвечает 400 на два фильтра и не знает ``first`` — фейк повторяет эти правила."""
+        router = ChannelRewardsHttpFake([[_helix_sub("sub-a", "123")]])
+        monkeypatch.setattr(tw.httpx, "AsyncClient", lambda *a, **kw: router)
+
+        found = await client.find_channel_reward_subscriptions(twitch_id)
+
+        assert [sub["id"] for sub in found] == ["sub-a"]
+        assert len(router.get_requests) == 1
+        assert router.get_requests[0]["filter"] in ("type", "user_id")
+
+    async def test_subscribe_conflict_propagates_as_http_error(self, client, cached_token, monkeypatch):
+        router = ChannelRewardsHttpFake([], create_status=409)
+        monkeypatch.setattr(tw.httpx, "AsyncClient", lambda *a, **kw: router)
+
+        with pytest.raises(httpx.HTTPStatusError) as exc:
+            await client.subscribe_channel_rewards("123")
+
+        assert exc.value.response.status_code == 409
+
+
 class TestUnsubscribes:
     async def test_unsubscribe_by_type_removes_duplicates(self, client):
         subs = [

@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -252,6 +253,48 @@ def _register_scheduler_jobs(
         replace_existing=True,
     )
 
+    _register_reward_eventsub_jobs(scheduler, twitch, sse_manager, cache)
+
+
+def _register_reward_eventsub_jobs(scheduler, twitch, sse_manager, cache) -> None:
+    """Подписка EventSub «на все награды» для SSE-канала reward (docs/overlays.md).
+    Создание и продление — в routers/sse.py, здесь только уборка и сверка."""
+    from services import reward_eventsub
+
+    # Каждую минуту снимаем подписку каналам без живого оверлея, чтобы она не
+    # висела на Twitch после закрытия страницы.
+    async def cleanup_reward_eventsub_job() -> None:
+        try:
+            await reward_eventsub.cleanup_idle(cache, twitch, sse_manager)
+        except Exception:
+            logging.getLogger(__name__).error("cleanup_reward_eventsub_job failed", exc_info=True)
+
+    scheduler.add_job(
+        cleanup_reward_eventsub_job,
+        trigger="cron",
+        minute="*",
+        second="20",
+        id="cleanup_reward_eventsub",
+        replace_existing=True,
+    )
+
+    # Раз в час — сверка с самим Twitch: снимает осиротевшие подписки, о которых
+    # Redis уже не знает (данные потеряны, пока оверлей был закрыт).
+    async def reconcile_reward_eventsub_job() -> None:
+        try:
+            await reward_eventsub.reconcile(cache, twitch, sse_manager)
+        except Exception:
+            logging.getLogger(__name__).error("reconcile_reward_eventsub_job failed", exc_info=True)
+
+    scheduler.add_job(
+        reconcile_reward_eventsub_job,
+        trigger="cron",
+        minute="40",
+        second="0",
+        id="reconcile_reward_eventsub",
+        replace_existing=True,
+    )
+
 
 @asynccontextmanager
 async def lifespan(app: "FastAPI | None" = None):
@@ -290,6 +333,13 @@ async def lifespan(app: "FastAPI | None" = None):
     stickers_processor = container.stickers_processor()
     tts_service = container.tts_service()
 
+    # Отметки «подписка на все награды есть» могли устареть за время простоя
+    # (Twitch отзывает подписки при сбоях доставки): переподключения оверлеев
+    # должны свериться с Twitch заново (services/reward_eventsub.py).
+    from services import reward_eventsub
+
+    await reward_eventsub.reset_markers(cache)
+
     await _startup_services(twitch, chat_bot, ai, tts_service, stickers_processor)
 
     eventsub_service = container.twitch_eventsub_service()
@@ -320,6 +370,15 @@ async def lifespan(app: "FastAPI | None" = None):
 
     scheduler.shutdown()
     logging.getLogger(__name__).info("Планировщик остановлен")
+
+    # Подписки EventSub «на все награды» держали открытые оверлеи — вместе с сервисом рвутся
+    # и их SSE-соединения; снимаем подписки, чтобы они не висели на Twitch всё время простоя.
+    try:
+        await asyncio.wait_for(
+            reward_eventsub.shutdown_cleanup(cache, twitch), timeout=reward_eventsub.SHUTDOWN_BUDGET_S
+        )
+    except Exception:
+        logging.getLogger(__name__).warning("reward_eventsub: подписки не сняты при остановке", exc_info=True)
 
     await tts_service.shutdown()
     await stickers_processor.stop()

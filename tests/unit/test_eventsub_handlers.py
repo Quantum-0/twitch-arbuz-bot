@@ -4,7 +4,8 @@
 
 Ревокации покрыты test_eventsub_revocation.py, v1/v2-фолбэк мемкоинов —
 test_eventsub_memealerts_fallback.py, авто-фикс наград — test_eventsub_reward_autofulfill.py.
-Здесь: SSE-события оверлея, диспетчер наград, баны, AI-стикеры, TTS, стикеры в TG.
+Здесь: SSE-события оверлея, диспетчер наград (включая ретрансляцию выкупов в SSE-канал
+reward для оверлея «Вода»), баны, AI-стикеры, TTS, стикеры в TG.
 """
 
 import asyncio
@@ -664,6 +665,59 @@ async def test_dispatch_tts_error_sends_and_cancels():
 
     service._chatbot.send_message.assert_awaited_once()
     service._twitch.cancel_redemption.assert_awaited_once()
+
+
+# ── Оверлей «Вода»: выкуп награды вне фич бота уходит в SSE-канал reward ─────
+
+
+WATER_REWARD = "11111111-1111-4111-8111-111111111111"
+
+
+async def test_overlay_reward_relayed_to_reward_channel():
+    """Награда не привязана к фичам бота: событие уходит в SSE reward; статус выкупа бот не трогает."""
+    service = build_service()
+    service._get_user_by_id_or_login = AsyncMock(return_value=build_user())
+
+    await service.handle_reward_redemption(redemption_payload(WATER_REWARD))
+    await settle(service._ssem.broadcast)
+    await drain()
+
+    args = service._ssem.broadcast.await_args.args
+    assert args[0] == int(BROADCASTER_ID)
+    assert args[1] == SSEChannel.REWARD
+    assert json.loads(args[2]) == {"reward_id": WATER_REWARD, "user_login": "viewer", "user_name": "Viewer"}
+    service._twitch.fulfill_redemption.assert_not_awaited()
+    service._twitch.cancel_redemption.assert_not_awaited()
+    service._chatbot.send_message.assert_not_awaited()
+
+
+async def test_overlay_reward_of_banned_viewer_is_not_cancelled():
+    """Бан-система действует только на награды фич бота: выкуп награды оверлея не отменяется."""
+    service = build_service(bans=SimpleNamespace(is_banned=AsyncMock(return_value=True)))
+    service._get_user_by_id_or_login = AsyncMock(return_value=build_user())
+
+    await service.handle_reward_redemption(redemption_payload(WATER_REWARD))
+    await settle(service._ssem.broadcast)
+    await drain()
+
+    service._ssem.broadcast.assert_awaited_once()
+    service._twitch.cancel_redemption.assert_not_awaited()
+    service._chatbot.send_message.assert_not_awaited()
+
+
+async def test_feature_reward_is_not_relayed_to_reward_channel():
+    """Выкуп TTS-награды, пришедший от подписки «на все награды», обрабатывает TTS, а не оверлей."""
+    service = build_service()
+    user = build_user(tts=make_tts(reward=WATER_REWARD))
+    service._get_user_by_id_or_login = AsyncMock(return_value=user)
+    service.reward_tts = AsyncMock()
+
+    await service.handle_reward_redemption(redemption_payload(WATER_REWARD))
+    await settle(service.reward_tts)
+    await drain()
+
+    service.reward_tts.assert_awaited_once()
+    assert all(call.args[1] != SSEChannel.REWARD for call in service._ssem.broadcast.await_args_list)
 
 
 # ── reward_ai_sticker ───────────────────────────────────────────────────────
