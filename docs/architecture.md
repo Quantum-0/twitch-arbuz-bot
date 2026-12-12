@@ -93,7 +93,8 @@ Exception handlers: `UserBannedError` → редирект `/banned` (HTML) ил
 Все настройки — `config.py` (`AppSettings` из env). Ключевые группы: `twitch`
 (токены бота, extension), `ai` (base_url — aitunnel), `mqtt`, `redis`, `postgres`,
 `s3`, `telegram_login`. Токены юзеров в БД шифруются property-сеттерами
-`EncryptedString` (`database/models.py`).
+`EncryptedString` (`database/models.py`). Уровень логов — env `LOG_LEVEL`
+(дефолт INFO; `utils/logging_conf.py`, формат включает `trace_id` текущего span'а).
 
 Ключевые файлы: `main.py`, `dependencies.py`, `container.py`, `config.py`,
 `twitch/state_manager.py`, `services/redis_state_manager.py`.

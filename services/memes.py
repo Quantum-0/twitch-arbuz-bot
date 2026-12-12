@@ -66,7 +66,7 @@ class MemealertsService:
             try:
                 result: bool = await self.find_and_give_bonus(meme_cli, supporter, amount)
             except MAError as exc:
-                logger.warning(f"Error! Failed to give bonus to `{supporter}` form `{streamer}. Error {exc}")
+                logger.warning("Failed to give bonus to `%s` from `%s`: %s", supporter, streamer, exc)
                 logger.info("Checking for authorization token validity...")
                 try:
                     await meme_cli.get_current()

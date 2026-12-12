@@ -170,7 +170,10 @@ class TwitchEventSubService:
 
         if not user_settings.enable_shoutout_on_raid:
             await self._twitch.unsubscribe_raid(subscription_id=payload.subscription.subscription_id)
-            logger.warning("Handle raid event from user, who didn't enabled shoutout on raid. Unsubscribed")
+            logger.warning(
+                "Raid from user without shoutout-on-raid enabled, unsubscribed (user_id=%s)",
+                payload.event.to_broadcaster_user_id,
+            )
             return
         # NB: если shoutout включён, raid-подписка принадлежит shoutout-функции и не отписывается.
         # Overlay не управляет channel.raid самостоятельно в этом случае — после первого же рейда
@@ -559,7 +562,11 @@ class TwitchEventSubService:
         свой экземпляр в ``services/stream_notifications.py``.
         """
         if self._mqtt is None:
-            logger.warning("MQTT не доступен, не могу отправить сообщение в Telegram")
+            logger.warning(
+                "MQTT недоступен, не могу отправить сообщение в Telegram (chat_id=%s request_id=%s)",
+                chat_id,
+                request_id,
+            )
             return
 
         payload: dict[str, Any] = {
@@ -1047,7 +1054,7 @@ class TwitchEventSubService:
             return
 
         if not await self._ssem.has_clients(int(user.twitch_id), SSEChannel.AI_STICKER):
-            logger.warning("No user connected to SSE")
+            logger.warning("AI-sticker reward: no user connected to SSE (user_id=%s)", user.twitch_id)
             await self._chatbot.send_message(user, "Оверлей для ИИ стикеров не подключён в OBS. Баллы возвращены!")
             await self._cancel_redemption(user, payload)
             return
@@ -1093,7 +1100,7 @@ class TwitchEventSubService:
             return
 
         if not await self._ssem.has_clients(int(user.twitch_id), SSEChannel.TTS):
-            logger.warning("TTS: no overlay connected")
+            logger.warning("TTS reward: no overlay connected (user_id=%s)", user.twitch_id)
             await self._chatbot.send_message(user, "TTS-оверлей не подключён в OBS. Баллы возвращены!")
             await self._cancel_redemption(user, payload)
             return

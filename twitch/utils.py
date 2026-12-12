@@ -146,7 +146,7 @@ async def extract_targets(
                 logger.debug("No active bots/mods in chat, target skipped")
                 continue
             o = "@" + special
-            logger.debug(f"`o` replaces to `{o}`")
+            logger.debug("Target replaced to %s", o)
         if o in all_users:
             all_users = func_get_active_users(timeout=30 * 60)  # type: ignore[assignment]  # берём последних за пол часа
             if len(all_users) < 7:

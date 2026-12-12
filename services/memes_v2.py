@@ -200,7 +200,7 @@ class MemealertsOAuthService:
                 )
                 await self.delete_token_by_id(user_id)
             elif exc.error == "invalid_client":
-                logger.critical(
+                logger.error(
                     "MA invalid_client on token refresh for user_id=%s: %s. "
                     "Проверить client_id/client_secret приложения MA.",
                     user_id,
@@ -221,7 +221,7 @@ class MemealertsOAuthService:
             logger.warning("Refresh token already expired for user_id=%s, re-authorization required", user_id)
             await self.delete_token_by_id(user_id)
             return
-        logger.error(f"Не удалось обновить токен для user_id={user_id}: {exc}", exc_info=exc)
+        logger.error("Не удалось обновить токен для user_id=%s: %s", user_id, exc, exc_info=exc)
 
     async def get_token_of_user(self, user: User) -> Tokens[str]:
         """
@@ -249,7 +249,7 @@ class MemealertsOAuthService:
                 await self.delete_token_by_id(user.id)
                 raise MAInvalidTokenError from exc
             if exc.error == "invalid_client":
-                logger.critical(
+                logger.error(
                     "MA invalid_client on token refresh for user_id=%s: %s",
                     user.id,
                     exc.description,
@@ -505,7 +505,7 @@ class MemealertsOAuthService:
         try:
             return Tokens(**tokens)
         except ValidationError as exc:
-            logger.error("Error getting tokens from oauth. Resp: %s", tokens)
+            logger.error("Error getting tokens from Memealerts oauth. Resp: %s", tokens, exc_info=exc)
             raise MARefreshTokenError from exc
 
     @staticmethod

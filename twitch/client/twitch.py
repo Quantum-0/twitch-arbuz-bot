@@ -1127,7 +1127,7 @@ class Twitch:
                 expires_in = tokens.get("expires_in", 0)
                 return access_token, refresh_token, expires_in
             except KeyError:
-                logger.error(f"Error getting tokens from oauth. Resp: {tokens}")
+                logger.error("Error getting tokens from Twitch oauth. Resp: %s", tokens)
                 return None
 
     @staticmethod

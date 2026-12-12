@@ -560,7 +560,12 @@ async def upload_reference(
             await s3.put_object(f"{FileStorageDir.REFS}/{new_image_id}.png", file_bytes)
             logger.info(f"Reference image from {user.login_name} uploaded to s3 successfully")
         except Exception as err:
-            logger.critical("Failed to upload S3 reference")
+            logger.critical(
+                "Failed to upload S3 reference user=%s image_id=%s",
+                user.login_name,
+                new_image_id,
+                exc_info=err,
+            )
             raise HTTPException(status_code=500, detail="File saved to DB, but failed to upload to storage.") from err
 
     if old_file_id_to_delete:

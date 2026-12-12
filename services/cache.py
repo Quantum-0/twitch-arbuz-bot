@@ -7,6 +7,8 @@ from typing import Any, TypeVar
 import redis.asyncio as aioredis
 from opentelemetry import trace
 
+from utils.observability import error_throttled
+
 logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
 
@@ -45,7 +47,7 @@ class Cache:
 
         if cached_data:
             # Если данные есть, десериализуем и возвращаем
-            logger.info(f"Data for {func.__name__} loaded from cache")
+            logger.debug(f"Data for {func.__name__} loaded from cache")
             return pickle.loads(cached_data)  # type: ignore[arg-type]  # noqa: S301
 
         # Если данных нет, выполняем исходную функцию
@@ -59,7 +61,7 @@ class Cache:
         try:
             return await self.__set_set(name, values, ttl)
         except Exception:
-            logger.error("Error writing to redis", exc_info=True)
+            error_throttled(logger, "redis:cache_write_set", "Error writing to redis")
             if not no_error:
                 raise
 
@@ -76,7 +78,7 @@ class Cache:
         try:
             return await self.__get_set(name)
         except Exception:
-            logger.error("Error reading from redis", exc_info=True)
+            error_throttled(logger, "redis:cache_read_set", "Error reading from redis")
             if not no_error:
                 raise
         return set()
@@ -88,7 +90,7 @@ class Cache:
         try:
             return await self._r.get(f"cache:{name}")  # type: ignore[return-value]
         except Exception:
-            logger.error("Error reading str from redis", exc_info=True)
+            error_throttled(logger, "redis:cache_read_str", "Error reading str from redis")
             if not no_error:
                 raise
             return None
@@ -97,7 +99,7 @@ class Cache:
         try:
             await self._r.set(f"cache:{name}", value, ex=ttl)
         except Exception:
-            logger.error("Error writing str to redis", exc_info=True)
+            error_throttled(logger, "redis:cache_write_str", "Error writing str to redis")
             if not no_error:
                 raise
 
@@ -111,7 +113,7 @@ class Cache:
         try:
             return bool(await self._r.set(f"cache:{name}", value, ex=ttl, nx=True))
         except Exception:
-            logger.error("Error writing str (nx) to redis", exc_info=True)
+            error_throttled(logger, "redis:cache_write_nx", "Error writing str (nx) to redis")
             if not no_error:
                 raise
             return True
@@ -120,7 +122,7 @@ class Cache:
         try:
             await self._r.delete(f"cache:{name}")
         except Exception:
-            logger.error("Error deleting from redis", exc_info=True)
+            error_throttled(logger, "redis:cache_delete", "Error deleting from redis")
             if not no_error:
                 raise
 
@@ -135,7 +137,7 @@ class Cache:
                 deleted += int(await self._r.delete(key))
             return deleted
         except Exception:
-            logger.error("Error deleting by pattern from redis", exc_info=True)
+            error_throttled(logger, "redis:cache_delete_pattern", "Error deleting by pattern from redis")
             if not no_error:
                 raise
         return 0
@@ -151,7 +153,7 @@ class Cache:
                 await self._r.expire(key, window_s)
             return count <= limit
         except Exception:
-            logger.error("Error checking rate limit in redis", exc_info=True)
+            error_throttled(logger, "redis:cache_rate_limit", "Error checking rate limit in redis")
             return True
 
 

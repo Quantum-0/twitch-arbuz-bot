@@ -22,6 +22,7 @@ from twitch.state_manager import (
     SMParam,
     StateManager,
 )
+from utils.observability import error_throttled
 
 logger = logging.getLogger(__name__)
 
@@ -125,8 +126,8 @@ class RedisStateManager(StateManager):
                 for key, val in zip(target_keys, values, strict=False)
                 if val is not None
             }
-        except aioredis.RedisError as e:
-            logger.error(f"Redis недоступен! Ошибка: {e}")
+        except aioredis.RedisError:
+            error_throttled(logger, "redis:sm_get_state", "Redis недоступен (get_state)")
             return {}
 
     @staticmethod
@@ -199,8 +200,8 @@ class RedisStateManager(StateManager):
                 await self._r.sadd(f"idx:command:{command}", main_key)
                 await self._r.sadd(f"idx:user:{user}", main_key)
                 await self._r.sadd(f"idx:param:{param}", main_key)
-        except aioredis.RedisError as e:
-            logger.error(f"Redis недоступен! Ошибка: {e}")
+        except aioredis.RedisError:
+            error_throttled(logger, "redis:sm_set_state", "Redis недоступен (set_state)")
             return
 
     @tracer.start_as_current_span("SM: Del State")
@@ -237,8 +238,8 @@ class RedisStateManager(StateManager):
 
             return await self._r.delete(*target_keys)
 
-        except aioredis.RedisError as e:
-            logger.error(f"Redis недоступен! Ошибка: {e}")
+        except aioredis.RedisError:
+            error_throttled(logger, "redis:sm_del_state", "Redis недоступен (del_state)")
             return 0
 
     async def iter_state_keys(self, *, channel: str | None = None, user: USER_TYPE | None = None) -> AsyncIterator[str]:

@@ -82,6 +82,11 @@ async def parse_eventsub_payload(
     try:
         return schema_cls(**body)  # type: ignore[return-value]
     except ValidationError as exc:
-        logger.error(f"Failed to validate: {exc.errors()}")
-        logger.error(body, exc_info=True)
+        logger.error(
+            "Eventsub payload validation failed: schema=%s errors=%s body=%r",
+            schema_cls.__name__,
+            exc.errors(),
+            body,
+            exc_info=exc,
+        )
         raise HTTPException(status_code=422, detail=exc.errors()) from exc

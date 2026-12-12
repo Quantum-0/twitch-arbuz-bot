@@ -84,7 +84,7 @@ class CommandsManager:
                 (message.message.text.lower().startswith(x + " ") or message.message.text.lower() == x)
                 for x in [f"!{alias}" for alias in cmd.command_aliases]
             ):
-                logger.info(f"Handler for command was found: {cmd.__class__.__name__}")
+                logger.debug(f"Handler for command was found: {cmd.__class__.__name__}")
                 await cmd.handle(streamer, message)
                 if self._statistics is not None:
                     self._statistics.inc(StatsType.COMMAND_HANDLED, subtype=cmd.command_name)

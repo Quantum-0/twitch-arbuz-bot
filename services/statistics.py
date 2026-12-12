@@ -29,6 +29,7 @@ from database.models import Statistics
 from schemas.api import StatsPeriod, StatsType
 from services.live_metrics import live_metrics
 from utils.enums import SSEChannel
+from utils.observability import error_throttled
 
 logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
@@ -237,7 +238,7 @@ class StatisticsService:
             key = self._channels_key(subtype, bucket)
             return int(await self._r.scard(key))
         except Exception:
-            logger.error("count_active_channels failed for subtype=%s", subtype, exc_info=True)
+            error_throttled(logger, "redis:stats_count", "count_active_channels failed for subtype=%s", subtype)
             return 0
 
     def inc_timing(
@@ -272,7 +273,7 @@ class StatisticsService:
             pipe.expire(key, self.HASH_TTL_SECONDS)
             await pipe.execute()
         except Exception:
-            logger.error("Statistics inc failed for type=%s subtype=%s", type_, subtype, exc_info=True)
+            error_throttled(logger, "redis:stats_inc", "Statistics inc failed for type=%s subtype=%s", type_, subtype)
 
     async def _inc_timing(self, type_: str, subtype: str, channel_id: int | None, value_ms: int) -> None:
         try:
@@ -289,11 +290,12 @@ class StatisticsService:
             pipe.expire(key, self.HASH_TTL_SECONDS)
             await pipe.execute()
         except Exception:
-            logger.error(
+            error_throttled(
+                logger,
+                "redis:stats_inc_timing",
                 "Statistics inc_timing failed for type=%s subtype=%s",
                 type_,
                 subtype,
-                exc_info=True,
             )
 
     def _bucket_key(self, bucket: datetime) -> str:
@@ -332,11 +334,12 @@ class StatisticsService:
             pipe.expire(key, self.HASH_TTL_SECONDS)
             await pipe.execute()
         except Exception:
-            logger.error(
+            error_throttled(
+                logger,
+                "redis:stats_mark_channel",
                 "Statistics mark_channel failed for subtype=%s channel=%s",
                 subtype,
                 channel_id,
-                exc_info=True,
             )
 
     def set_gauge(
@@ -380,7 +383,7 @@ class StatisticsService:
             pipe.expire(key, self.HASH_TTL_SECONDS)
             await pipe.execute()
         except Exception:
-            logger.error("Statistics set_gauge failed for type=%s", type_, exc_info=True)
+            error_throttled(logger, "redis:stats_gauge", "Statistics set_gauge failed for type=%s", type_)
 
     # ------------------------------------------------------------------
     # Дамп в БД

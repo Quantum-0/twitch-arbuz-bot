@@ -13,6 +13,7 @@ from services.heat_upstream import HeatUpstreamConnection
 from services.live_metrics import live_metrics
 from services.statistics import StatisticsService
 from utils.enums import SSEChannel
+from utils.observability import error_throttled
 
 logger = logging.getLogger(__name__)
 
@@ -72,7 +73,7 @@ class SSEManager:
         try:
             await self._r.delete(_grace_key(user_id, channel))
         except Exception:
-            logger.error("Error deleting SSE grace key", exc_info=True)
+            error_throttled(logger, "redis:sse_grace_del", "Error deleting SSE grace key")
 
         if channel == SSEChannel.HEAT:
             await self._ensure_heat(user_id)
@@ -106,7 +107,7 @@ class SSEManager:
             try:
                 await self._r.setex(_grace_key(user_id, channel), SSE_GRACE_TTL_S, "1")
             except Exception:
-                logger.error("Error setting SSE grace key", exc_info=True)
+                error_throttled(logger, "redis:sse_grace_set", "Error setting SSE grace key")
 
         if channel == SSEChannel.HEAT:
             if not self._connections.get(user_id, {}).get(SSEChannel.HEAT):
@@ -166,7 +167,7 @@ class SSEManager:
         try:
             return bool(await self._r.exists(_grace_key(user_id, channel)))
         except Exception:
-            logger.error("Error checking SSE grace key", exc_info=True)
+            error_throttled(logger, "redis:sse_grace_check", "Error checking SSE grace key")
             return False
 
     async def snapshot(self) -> dict[str, int]:

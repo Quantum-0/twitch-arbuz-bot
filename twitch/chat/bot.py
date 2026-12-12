@@ -286,7 +286,7 @@ class ChatBot:
 
         channel = message.broadcaster_user_login
 
-        logger.debug(f"Got message `{message.message.text}` from channel `{channel}`")
+        logger.debug("Got message from channel=%s chatter=%s", channel, message.chatter_user_login)
         current_span = trace.get_current_span()
         if current_span.is_recording():
             current_span.set_attribute("msg.text", message.message.text)
