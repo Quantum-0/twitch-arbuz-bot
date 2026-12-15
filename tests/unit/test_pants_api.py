@@ -9,11 +9,13 @@
 """
 
 import inspect
+import json
 import re
 from datetime import datetime
 
 import pytest
 
+from config import settings
 from container import Container
 from database.models import Chatter
 from services.pants import (
@@ -337,3 +339,44 @@ async def test_collection_page_404_without_channels(client, fake_pants):
     assert 'class="pants-notfound__channels"' not in resp.text
     assert "или статистику по какому-нибудь каналу" not in resp.text
     assert 'class="pants-notfound__big" href="/pants"' in resp.text
+
+
+LD_JSON_RE = re.compile(r'<script type="application/ld\+json">(.*?)</script>', re.DOTALL)
+SITE_URL = settings.app.base_url.rstrip("/")
+
+
+def _pants_page_node(html: str) -> dict:
+    """Узел страницы из графа Schema.org (после хлебных крошек, docs/seo.md)."""
+    block = next(block for block in LD_JSON_RE.findall(html) if '"@graph"' in block)
+    return json.loads(block)["@graph"][1]
+
+
+@pytest.mark.usefixtures("fake_pants")
+async def test_collection_page_jsonld_links_twitch_account(client, db_session):
+    db_session.add(Chatter(twitch_id=777, login="collector", display_name="Fan"))
+    await db_session.flush()
+
+    page = _pants_page_node((await client.get("/pants/collection/collector")).text)
+
+    assert page["@type"] == "CollectionPage"
+    assert page["url"] == f"{SITE_URL}/pants/collection/collector"
+    assert page["about"] == {
+        "@type": "Person",
+        "name": "Fan",
+        "sameAs": "https://twitch.tv/collector",
+        "alternateName": "collector",
+    }
+
+
+async def test_channel_page_jsonld_links_twitch_account(client, test_user):
+    resp = await client.get(f"/pants/{test_user.login_name}")
+
+    assert resp.status_code == 200
+    page = _pants_page_node(resp.text)
+    assert page["@type"] == "WebPage"
+    assert page["url"] == f"{SITE_URL}/pants/{test_user.login_name}"
+    assert page["about"] == {
+        "@type": "Person",
+        "name": test_user.login_name,
+        "sameAs": f"https://twitch.tv/{test_user.login_name}",
+    }

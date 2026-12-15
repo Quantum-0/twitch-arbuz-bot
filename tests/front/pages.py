@@ -19,7 +19,7 @@ from typing import Any
 from fastapi.templating import Jinja2Templates
 from jinja2 import StrictUndefined
 
-from routers.web.pages import TTS_ROLE_ICONS, TTS_ROLE_LABELS, TTS_TRIGGER_KEYS
+from routers.web.pages import FAQ_SECTIONS, TTS_ROLE_ICONS, TTS_ROLE_LABELS, TTS_TRIGGER_KEYS
 from services import cache_reset
 from tests.front import api_mocks
 from utils.template_globals import register_template_globals
@@ -275,14 +275,8 @@ def _streamers(base_url: str) -> dict[str, Any]:
 
 
 def _faq(base_url: str) -> dict[str, Any]:
-    return {
-        "request": MockRequest(base_url),
-        "user": None,
-        "faq_items": [
-            {"question": "Кто такой бот?", "answer": "Бот для чата Twitch."},
-            {"question": "Сколько стоит?", "answer": "Бесплатно."},
-        ],
-    }
+    """Реальный контент FAQ (routers/web/pages.py): рендер-тесты проверяют и его Schema.org-разметку."""
+    return {"request": MockRequest(base_url), "user": None, "faq_sections": FAQ_SECTIONS}
 
 
 def _roadmap(base_url: str) -> dict[str, Any]:
@@ -511,7 +505,7 @@ PAGE_MARKERS: dict[str, tuple[str, ...]] = {
         "cacheCount-state_all",
         "js/admin.js",
     ),
-    "/faq": ("Кто такой бот",),
+    "/faq": ("FAQPage", "faq-toc", "Как подключить команды на Твиче", "Розыгрыш трусов"),
     "/kinda_roadmap": ("Рефакторинг панели",),
     "/cmdlist": ("!кусь",),
     "/pants": (

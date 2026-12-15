@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 
-{% block title %}Часто задаваемые вопросы{% endblock %}
-{% block description %}Список вопросов и ответов Quantum0's Bot{% endblock %}
+{% block title %}FAQ: команды Twitch-бота и розыгрыш трусов — Quantum0's Bot{% endblock %}
+{% block description %}Как подключить команды на Twitch и настроить чат-бота, что такое розыгрыш трусов (команда !трусы), как поменять трусы, посмотреть коллекцию и рейтинг трусов.{% endblock %}
 
 {% block canonical_url %}{{ site_url }}/faq{% endblock %}
 
@@ -26,34 +26,74 @@
   ]
 }
 </script>
-<!-- Скрипт Schema.org FAQPage -->
+<!-- Скрипт Schema.org FAQPage: вопросы всех разделов одним списком, ответ — тем же текстом, что виден на странице -->
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
   "@type": "FAQPage",
   "mainEntity": [
-    {% for item in faq_items %}
-    {
+    {% set ns = namespace(sep="") %}
+    {% for section in faq_sections %}{% for item in section.items %}
+    {{ ns.sep }}{
       "@type": "Question",
       "name": {{ item.question | tojson }},
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": {{ item.answer | tojson }}
+        "text": {{ item.answer_text | tojson }}
       }
-    }{% if not loop.last %},{% endif %}
-    {% endfor %}
+    }{% set ns.sep = "," %}
+    {% endfor %}{% endfor %}
   ]
 }
 </script>
 {% endblock %}
 
+{% block styles %}
+/* Хедер фиксированный: цель якоря не должна уехать под него */
+.faq-section, .faq-item { scroll-margin-top: 96px; }
+.faq-toc {
+    margin: 14px 0 30px;
+    padding: 12px 18px 14px;
+    background: var(--color-bg-secondary);
+    border: 1px solid var(--color-border);
+    border-radius: 12px;
+}
+.faq-toc p { margin: 0 0 6px; color: var(--color-text-muted); }
+.faq-toc ol { margin: 0; padding-left: 20px; }
+.faq-toc li { margin: 3px 0; }
+.faq-section { margin-bottom: 36px; }
+.faq-section h2 { margin: 0 0 6px; font-size: 1.45em; }
+.faq-item { padding: 16px 0 14px; border-bottom: 1px solid var(--color-border); }
+.faq-item h3 { margin: 0 0 8px; font-size: 1.1em; }
+.faq-item p { margin: 8px 0; line-height: 1.6; }
+.faq-item ul, .faq-item ol { margin: 8px 0; padding-left: 24px; }
+.faq-item li { margin: 4px 0; line-height: 1.6; }
+/* Команды — акцентом темы, как в справке панели; моноширинный стек читабельнее дефолтного Courier */
+.faq-item code { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 0.95em; color: var(--color-primary); }
+.faq-url { text-align: center; margin: 14px 0; }
+.faq-url code { font-size: 1.1em; font-weight: 700; }
+{% endblock %}
+
 {% block content %}
 <h1>Часто задаваемые вопросы</h1>
+<nav class="faq-toc" aria-label="Разделы FAQ">
+    <p>Выберите раздел:</p>
+    <ol>
+        {% for section in faq_sections %}
+        <li><a href="#faq-{{ section.id }}">{{ section.title }}</a></li>
+        {% endfor %}
+    </ol>
+</nav>
 <div class="faq-container">
-    {% for item in faq_items %}
-    <div class="faq-item">
-        <h3>{{ item.question }}</h3>
-        <p>{{ item.answer }}</p>
+    {% for section in faq_sections %}
+    <div class="faq-section" id="faq-{{ section.id }}">
+        <h2>{{ section.title }}</h2>
+        {% for item in section.items %}
+        <article class="faq-item" id="faq-{{ section.id }}-{{ loop.index }}">
+            <h3>{{ item.question }}</h3>
+            <div class="faq-answer">{{ item.answer }}</div>
+        </article>
+        {% endfor %}
     </div>
     {% endfor %}
 </div>

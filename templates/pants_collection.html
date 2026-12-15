@@ -4,6 +4,22 @@
 {% block description %}Коллекция трусов {{ chatter_name }}: сколько пар добыто, у кого и на каких каналах чаще всего стащено, какие виды собраны.{% endblock %}
 {% block canonical_url %}{{ site_url }}/pants/collection/{{ chatter_login }}{% endblock %}
 
+{% block head_scripts %}
+{% set _jsonld = jsonld.page_graph(
+    page_url=self.canonical_url() | trim,
+    name=self.title() | trim,
+    description=self.description() | trim,
+    crumbs=[
+        ("Главная", site_url ~ "/"),
+        ("Рейтинг трусов", site_url ~ "/pants"),
+        ("Коллекция трусов — " ~ chatter_name, self.canonical_url() | trim)
+    ],
+    about=jsonld.twitch_person(chatter_login, chatter_name),
+    page_type="CollectionPage"
+) %}
+<script type="application/ld+json">{{ _jsonld | tojson(indent=2) }}</script>
+{% endblock %}
+
 {% block styles %}
 /* Хедер фиксированный и у авторизованных выше (аватар): 84px против 70px, на которых
    начинает контент .container. Отступ как на /pants/<канал> — ссылка «назад» не заезжает под хедер. */
