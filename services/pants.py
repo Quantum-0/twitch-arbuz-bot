@@ -138,6 +138,14 @@ class CollectorEntry:
 
 
 @dataclass(frozen=True)
+class SitemapEntry:
+    """Адрес страницы трусов для sitemap.xml: логин и момент последней передачи (``lastmod``)."""
+
+    login: str
+    last_at: datetime
+
+
+@dataclass(frozen=True)
 class TopEntry:
     """Строка топа: чаттер и число трусов."""
 
@@ -753,6 +761,42 @@ async def fetch_channel_users(db: AsyncSession, channel_ids: Iterable[int]) -> d
         sa.select(User.twitch_id, User.login_name, User.profile_image_url).where(User.twitch_id.in_(ids))
     )
     return {row.twitch_id: ChannelUser(login=row.login_name, avatar_url=row.profile_image_url) for row in rows}
+
+
+async def fetch_sitemap_pages(db: AsyncSession, *, limit: int) -> tuple[list[SitemapEntry], list[SitemapEntry]]:
+    """Адреса страниц трусов для sitemap.xml в рамках сессии: (коллекции, каналы).
+
+    Коллекция — чаттер с хотя бы одной записью победителем (у остальных страница пустая);
+    канал — канал журнала, у которого есть пользователь сайта (иначе нет ``/pants/<канал>``).
+    Свежие первыми — по дате последней передачи, она же уходит в ``lastmod``.
+    """
+    last_at = sa.func.max(PantsTransfer.created_at).label("last_at")
+    collection_rows = (
+        await db.execute(
+            sa.select(Chatter.login, last_at)
+            .join(PantsTransfer, PantsTransfer.winner_chatter_id == Chatter.twitch_id)
+            .group_by(Chatter.twitch_id, Chatter.login)
+            .order_by(last_at.desc(), Chatter.login)
+            .limit(limit)
+        )
+    ).all()
+    # Каналы берём с запасом: без пользователя сайта канал в sitemap не попадает
+    channel_rows = (
+        await db.execute(
+            sa.select(PantsTransfer.channel_id, last_at)
+            .group_by(PantsTransfer.channel_id)
+            .order_by(last_at.desc(), PantsTransfer.channel_id)
+            .limit(limit * 3)
+        )
+    ).all()
+    users = await fetch_channel_users(db, (row.channel_id for row in channel_rows))
+    collections = [SitemapEntry(login=row.login, last_at=row.last_at) for row in collection_rows]
+    channels = [
+        SitemapEntry(login=users[str(row.channel_id)].login, last_at=row.last_at)
+        for row in channel_rows
+        if str(row.channel_id) in users
+    ]
+    return collections, channels[:limit]
 
 
 def _history_query() -> sa.Select:

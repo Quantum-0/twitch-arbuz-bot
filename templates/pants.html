@@ -4,6 +4,21 @@
 {% block description %}Рейтинг трусов канала {{ channel_login }}: кто больше всех таскает, кто чаще всех теряет.{% endblock %}
 {% block canonical_url %}{{ site_url }}/pants/{{ channel_login }}{% endblock %}
 
+{% block head_scripts %}
+{% set _jsonld = jsonld.page_graph(
+    page_url=self.canonical_url() | trim,
+    name=self.title() | trim,
+    description=self.description() | trim,
+    crumbs=[
+        ("Главная", site_url ~ "/"),
+        ("Рейтинг трусов", site_url ~ "/pants"),
+        ("Трусы канала " ~ channel_login, self.canonical_url() | trim)
+    ],
+    about=jsonld.twitch_person(channel_login)
+) %}
+<script type="application/ld+json">{{ _jsonld | tojson(indent=2) }}</script>
+{% endblock %}
+
 {% block styles %}
 .pants-page { max-width: 1000px; margin: 0 auto; padding-top: 72px; }
 .pants-back-link { display: inline-block; margin: 14px 0 10px; color: var(--color-text-muted); }

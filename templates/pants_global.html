@@ -4,6 +4,16 @@
 {% block description %}Глобальный рейтинг трусов по всем каналам: кто больше всех таскает, чьи трусы воровали чаще всего, лучшие коллекционеры.{% endblock %}
 {% block canonical_url %}{{ site_url }}/pants{% endblock %}
 
+{% block head_scripts %}
+{% set _jsonld = jsonld.page_graph(
+    page_url=self.canonical_url() | trim,
+    name=self.title() | trim,
+    description=self.description() | trim,
+    crumbs=[("Главная", site_url ~ "/"), ("Рейтинг трусов", self.canonical_url() | trim)]
+) %}
+<script type="application/ld+json">{{ _jsonld | tojson(indent=2) }}</script>
+{% endblock %}
+
 {% block styles %}
 .pants-page { max-width: 1100px; margin: 0 auto; padding-top: 72px; }
 /* Большие числа: в светлой теме — читаемый янтарный без свечения (бледное золото на

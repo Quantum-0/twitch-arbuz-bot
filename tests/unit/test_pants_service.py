@@ -8,7 +8,7 @@ import pytest
 import sqlalchemy as sa
 
 from database.models import Chatter, PantsCurrent, PantsTransfer, User
-from services.pants import CollectionStats, PantsService
+from services.pants import CollectionStats, PantsService, fetch_sitemap_pages
 from tests.unit.fixtures.fake_redis import SessionCtx
 from utils.pants import PANTS_ADJ, PANTS_COLORS, PANTS_NOUNS, PantsStyle, random_style
 
@@ -642,3 +642,70 @@ class TestRandomChannels:
 
     async def test_empty_journal(self, service, db_session):
         assert await service.random_channels() == []
+
+
+class TestSitemapPages:
+    """Адреса страниц трусов для sitemap.xml — ``fetch_sitemap_pages`` (docs/seo.md)."""
+
+    @staticmethod
+    async def seed(service: PantsService, db_session) -> None:
+        green = PantsStyle(color=3, adj=3, noun=3)
+        # Порядок вставки (id и created_at растут): канал 10, канал 10, канал 12, канал 11
+        await service.record_win(10, ALICE, BOB, green, 3)
+        await service.record_win(10, BOB, ALICE, green, 3)
+        await service.record_win(12, ALICE, CAROL, green, 3)
+        await service.record_win(11, ALICE, BOB, green, 3)
+        await space_out_created_at(db_session)
+        # Канал 12 — аккаунт удалён (пользователя сайта нет)
+        await add_site_user(db_session, 10, "chan_ten")
+        await add_site_user(db_session, 11, "chan_eleven")
+
+    async def test_collections_newest_first_with_lastmod(self, service, db_session):
+        await self.seed(service, db_session)
+
+        collections, _ = await fetch_sitemap_pages(db_session, limit=10)
+
+        # Bob — последняя передача (четвёртая), Carol — третья, Alice — вторая
+        assert [entry.login for entry in collections] == ["bob", "carol", "alice"]
+        last_bob_win = (
+            await db_session.execute(
+                sa.select(sa.func.max(PantsTransfer.created_at)).where(PantsTransfer.winner_chatter_id == BOB[0])
+            )
+        ).scalar_one()
+        assert collections[0].last_at == last_bob_win
+
+    async def test_channels_only_with_site_user_newest_first(self, service, db_session):
+        await self.seed(service, db_session)
+
+        _, channels = await fetch_sitemap_pages(db_session, limit=10)
+
+        # Свежесть каналов: 11 (id 4), 12 (id 3, без пользователя сайта), 10 (id 2)
+        assert [entry.login for entry in channels] == ["chan_eleven", "chan_ten"]
+        last_on_eleven = (
+            await db_session.execute(sa.select(PantsTransfer.created_at).where(PantsTransfer.channel_id == 11))
+        ).scalar_one()
+        assert channels[0].last_at == last_on_eleven
+
+    async def test_limit_applies_to_each_list(self, service, db_session):
+        await self.seed(service, db_session)
+
+        collections, channels = await fetch_sitemap_pages(db_session, limit=1)
+
+        assert [entry.login for entry in collections] == ["bob"]
+        assert [entry.login for entry in channels] == ["chan_eleven"]
+
+    async def test_channel_without_site_user_does_not_take_the_slot(self, service, db_session):
+        """Самый свежий канал — без пользователя сайта: канал с запасом всё равно находит
+        валидный и отдаёт его по лимиту."""
+        green = PantsStyle(color=3, adj=3, noun=3)
+        await service.record_win(10, ALICE, BOB, green, 3)
+        await service.record_win(12, ALICE, BOB, green, 3)
+        await space_out_created_at(db_session)
+        await add_site_user(db_session, 10, "chan_ten")
+
+        _, channels = await fetch_sitemap_pages(db_session, limit=1)
+
+        assert [entry.login for entry in channels] == ["chan_ten"]
+
+    async def test_empty_journal(self, service, db_session):
+        assert await fetch_sitemap_pages(db_session, limit=10) == ([], [])

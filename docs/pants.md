@@ -98,8 +98,10 @@ Y — случайный другой участник, Z — цель). Пос�
 self-win не в счёт. `top_collectors` («Лучшие коллекционеры», при равенстве —
 `random()`), `random_channels` (случайные каналы для страницы-404).
 Модульные функции: `fetch_channel_users` — пользователи сайта по twitch-id
-каналов журнала (логин/аватар для страниц); `resolve_collection_owner` —
-владелец коллекции по логину (чаттер, а нет его — пользователь сайта);
+каналов журнала (логин/аватар для страниц); `fetch_sitemap_pages` — адреса страниц
+трусов для sitemap.xml в переданной сессии (см. «SEO страниц»);
+`resolve_collection_owner` — владелец коллекции по логину (чаттер, а нет его —
+пользователь сайта);
 `is_twitch_login` — проверка строки пути на вид twitch-логина (`[a-z0-9_]{1,64}`,
 без регистра): всё остальное в SQL не попадает — NUL-байт из `%00` ронял asyncpg
 и страница отдавала 500.
@@ -191,6 +193,23 @@ self-win не в счёт. `top_collectors` («Лучшие коллекцион
   `channels/{login}/top|recent|totals`, `global/top|totals`, `channels`,
   `global/collectors`, `collection/{login}`, авторизованные `me`, `me/channels`.
 
+### SEO страниц (docs/seo.md)
+
+- **Schema.org** (`utils/jsonld.py`): на `/pants`, `/pants/<канал>` и
+  `/pants/collection/<чаттер>` — навигационная цепочка (BreadcrumbList: Главная →
+  Рейтинг трусов → страница) и узел страницы с названием, описанием и адресом из
+  `<title>`/description/canonical самого шаблона. На странице канала и в коллекции
+  добавлен `about: Person` — владелец twitch-аккаунта (`sameAs` →
+  `https://twitch.tv/<логин>`); коллекция — `CollectionPage`. Заглушка 404 — `noindex`,
+  без графа.
+- **sitemap.xml**: `fetch_sitemap_pages(db, limit=…)` — модульная функция с сессией
+  вызывающего (роут `/sitemap.xml` берёт её через `get_db`, как `resolve_collection_owner`).
+  Отдаёт непустые коллекции (`/pants/collection/<чаттер>` — чаттер с ≥1 записью победителем)
+  и каналы журнала с пользователем сайта (`/pants/<канал>`; каналы берутся с запасом ×3 — без
+  пользователя сайта в sitemap не попадают), свежие первыми; дата последней передачи уходит
+  в `<lastmod>`. `/pants/collection` без логина закрыт в robots.txt
+  (`Disallow: /pants/collection$`).
+
 ### Стоимость запросов коллекций
 
 Замеры EXPLAIN ANALYZE на PostgreSQL 15, синтетический журнал (5000 чаттеров,
@@ -220,6 +239,9 @@ self-win не в счёт. `top_collectors` («Лучшие коллекцион
   seq scan по журналу на каждый запрос, без кэша: 404 редкая, а класс запроса
   тот же, что у агрегатов `/pants` (`channels_stats` делает два таких на каждый
   просмотр). Вырастет журнал — кэшировать вместе с «коллекционерами».
+- `fetch_sitemap_pages` — два таких же полнотабельных агрегата (`GROUP BY winner`,
+  `GROUP BY channel_id`) на каждый запрос sitemap.xml, без кэша: краулеры запрашивают
+  карту сайта редко. Вырастет журнал — кэшировать вместе с остальными.
 - Когда журнал дорастёт до ~0.5–1 млн строк (запрос станет 100–200 мс) —
   кэшировать топ коллекционеров в Redis на минуту (`services.cache.Cache`) или
   держать материализованное summary; до этого — как остальные агрегаты `/pants`,
@@ -234,7 +256,9 @@ self-win не в счёт. `top_collectors` («Лучшие коллекцион
 - Страницы: `templates/pants.html`, `templates/pants_global.html`,
   `templates/pants_collection.html`, `templates/pants_collection_404.html`,
   `static/js/pants.js`, `static/js/pants_art.js`,
-  `static/images/pants_collection_404.webp` (пункт меню «Трусы» в `base.html`)
+  `static/images/pants_collection_404.webp` (пункт меню «Трусы» в `base.html`) ·
+  JSON-LD страниц — `utils/jsonld.py`, sitemap — `routers/robots/for_robots.py`,
+  раздел FAQ про трусы — `FAQ_SECTIONS` в `routers/web/pages.py` (docs/seo.md)
 - Тесты: `tests/unit/test_pants*.py` (движок, команды, сервис, API/роуты),
   `tests/front/test_pants_pages.py` (браузерные) + витрина
   `tests/front/static/pants-art.html`

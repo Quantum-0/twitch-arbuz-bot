@@ -2,6 +2,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from config import settings
+from utils import jsonld
 from utils.staff import is_staff
 from utils.water_overlay import is_water_enabled
 
@@ -36,3 +37,5 @@ def register_template_globals(templates) -> None:
     # Проверка штатного доступа в шаблонах (видимость пунктов меню).
     templates.env.globals["is_staff"] = is_staff
     templates.env.globals["water_enabled_for"] = water_enabled_for
+    # Schema.org JSON-LD: страницы собирают граф в шаблоне и печатают через `| tojson`.
+    templates.env.globals["jsonld"] = jsonld

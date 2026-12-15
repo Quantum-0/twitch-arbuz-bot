@@ -53,6 +53,9 @@ MQTT/EMQX, APScheduler, Jinja2 + Vanilla JS. Менеджер зависимос
   метрики хоста `/server` — [docs/monitoring.md](docs/monitoring.md).
 - **Redis** — какие ключи для чего и сколько живут, сброс кэша и стейта по группам
   из `/admin` — [docs/redis.md](docs/redis.md).
+- **SEO** — `robots.txt`, `sitemap.xml` со страницами трусов, Schema.org-разметка
+  (хлебные крошки, FAQPage) и FAQ с разделами «Как подключить команды», «Как настроить
+  чат-бота» и «Трусы на Твиче» — [docs/seo.md](docs/seo.md).
 
 Устройство приложения (компоненты, жизненный цикл, фоновые джобы) —
 [docs/architecture.md](docs/architecture.md); прод-сервер и бэкапы —
