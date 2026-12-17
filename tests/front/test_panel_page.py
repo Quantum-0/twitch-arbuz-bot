@@ -400,7 +400,7 @@ async def test_telegram_save_templates(front_page: Page, front_server_url: str) 
 
 
 async def test_telegram_clips_orientation_saved(front_page: Page, front_server_url: str) -> None:
-    """Ориентация видео клипа: из настроек отмечен «Альбомный»; «Портретный» автосохраняется по клику,
+    """Формат видео клипа: из настроек отмечен «Горизонтальный»; «Вертикальный» автосохраняется по клику,
     как остальные радио раздела (без кнопки сохранения)."""
     page = front_page
     calls = await _open(page, front_server_url, "/panel/telegram")
@@ -416,11 +416,62 @@ async def test_telegram_clips_orientation_saved(front_page: Page, front_server_u
     await page.wait_for_timeout(300)
 
     tg_posts = [c for c in calls if c.path == "/api/user/telegram/settings" and c.method == "POST"]
-    assert len(tg_posts) == 1, "клик по радио ориентации должен давать ровно один POST"
+    assert len(tg_posts) == 1, "клик по радио формата должен давать ровно один POST"
     assert '"clips_orientation":"portrait"' in (tg_posts[0].body or "")
     assert [c for c in calls if c.path == "/api/user/update_settings"] == []
     # Вход в историю загрузки — из раздела клипов (бета-блок).
     assert await page.locator("#tg-clips-history-link").get_attribute("href") == "/clips-history"
+
+
+async def test_telegram_clips_choice_row_layout(front_page: Page, front_server_url: str) -> None:
+    """«Способ отправки клипов» и «Формат» — в один ряд, каждый на половине ширины, панели одной
+    высоты; на узком экране — столбцом."""
+    page = front_page
+    await _open(page, front_server_url, "/panel/telegram")
+
+    async def measure() -> dict[str, dict[str, float]]:
+        return await page.evaluate(
+            """() => {
+                const box = (el) => {
+                    const r = el.getBoundingClientRect();
+                    return {x: r.x, y: r.y, width: r.width, height: r.height, right: r.right, bottom: r.bottom};
+                };
+                const column = (name) => document.querySelector(`input[name="${name}"]`).closest('.toggle-label');
+                const panel = (name) => document.querySelector(`input[name="${name}"]`).closest('.overlay-radio-panel');
+                return {
+                    row: box(document.querySelector('.tg-choice-row')),
+                    delivery: box(column('tg-clips-delivery')),
+                    format: box(column('tg-clips-orientation')),
+                    deliveryPanel: box(panel('tg-clips-delivery')),
+                    formatPanel: box(panel('tg-clips-orientation')),
+                };
+            }"""
+        )
+
+    # Подписи: заголовок группы и варианты в порядке следования.
+    labels = await page.evaluate(
+        """() => {
+            const column = document.querySelector('input[name="tg-clips-orientation"]').closest('.toggle-label');
+            return [
+                column.querySelector(':scope > span').textContent.trim(),
+                ...[...column.querySelectorAll('.overlay-radio-option')].map((label) => label.textContent.trim()),
+            ];
+        }"""
+    )
+    assert labels == ["Формат", "Вертикальный", "Горизонтальный"]
+
+    wide = await measure()
+    assert abs(wide["delivery"]["y"] - wide["format"]["y"]) < 1, "группы должны стоять в одном ряду"
+    assert wide["format"]["x"] >= wide["delivery"]["right"], "группы не должны накладываться"
+    assert abs(wide["delivery"]["x"] - wide["row"]["x"]) < 1
+    assert abs(wide["format"]["right"] - wide["row"]["right"]) < 1
+    assert abs(wide["delivery"]["width"] - wide["format"]["width"]) < 1, "каждая группа — половина ширины"
+    assert abs(wide["deliveryPanel"]["height"] - wide["formatPanel"]["height"]) < 1, "панели одной высоты"
+
+    await page.set_viewport_size({"width": 480, "height": 900})
+    narrow = await measure()
+    assert abs(narrow["delivery"]["x"] - narrow["format"]["x"]) < 1, "на узком экране — столбцом"
+    assert narrow["format"]["y"] >= narrow["delivery"]["bottom"]
 
 
 async def test_telegram_status_card_polls_once(front_page: Page, front_server_url: str) -> None:

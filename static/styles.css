@@ -2657,6 +2657,33 @@ q0ui-slider:not(:defined), q0ui-point-picker:not(:defined) { min-height: 28px; }
     align-items: stretch;
 }
 
+/* Два радио-переключателя в один ряд: «Способ отправки клипов» | «Формат».
+   На узких экранах — столбцом. Панели одной высоты: колонки растягиваются
+   по ряду, а общая подсказка стоит отдельной строкой под обеими. */
+.tg-choice-row {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 20px;
+    margin: 15px 0;
+}
+.tg-choice-row > .toggle-label {
+    margin: 0;
+}
+.tg-choice-row .overlay-radio-panel {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    justify-content: center;
+}
+.tg-choice-row > .overlay-copy-hint {
+    grid-column: 1 / -1;
+}
+@media (max-width: 600px) {
+    .tg-choice-row {
+        grid-template-columns: 1fr;
+    }
+}
+
 /* Текстовые шаблоны уведомлений Telegram (бывшие инлайн-стили). */
 .tg-textarea {
     background: var(--color-bg-muted);

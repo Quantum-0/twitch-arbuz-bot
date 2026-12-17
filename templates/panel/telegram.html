@@ -163,41 +163,43 @@
                 <span>Включить автозагрузку клипов и ярких моментов</span>
                 <q0ui-switch id="tg-clips-toggle"></q0ui-switch>
             </div>
-            <div class="toggle-label tg-column">
-                <span>Способ отправки клипов</span>
-                <div class="overlay-radio-panel">
-                    <fieldset class="overlay-radio-options">
-                        <label class="overlay-radio-option">
-                            <input type="radio" name="tg-clips-delivery" value="video">
-                            Загружать видео клипа
-                        </label>
-                        <label class="overlay-radio-option">
-                            <input type="radio" name="tg-clips-delivery" value="link">
-                            Отправлять ссылку на клип
-                        </label>
-                    </fieldset>
+            <!-- Способ отправки и формат — в один ряд, каждый на половине ширины (на узких — столбцом);
+                 подсказки к ним — одной строкой под рядом, чтобы панели были одной высоты. -->
+            <div class="tg-choice-row">
+                <div class="toggle-label tg-column">
+                    <span>Способ отправки клипов</span>
+                    <div class="overlay-radio-panel">
+                        <fieldset class="overlay-radio-options">
+                            <label class="overlay-radio-option">
+                                <input type="radio" name="tg-clips-delivery" value="video">
+                                Загружать видео клипа
+                            </label>
+                            <label class="overlay-radio-option">
+                                <input type="radio" name="tg-clips-delivery" value="link">
+                                Отправлять ссылку на клип
+                            </label>
+                        </fieldset>
+                    </div>
+                </div>
+                <div class="toggle-label tg-column">
+                    <span>Формат</span>
+                    <div class="overlay-radio-panel">
+                        <fieldset class="overlay-radio-options">
+                            <label class="overlay-radio-option">
+                                <input type="radio" name="tg-clips-orientation" value="portrait">
+                                Вертикальный
+                            </label>
+                            <label class="overlay-radio-option">
+                                <input type="radio" name="tg-clips-orientation" value="landscape">
+                                Горизонтальный
+                            </label>
+                        </fieldset>
+                    </div>
                 </div>
                 <small class="overlay-copy-hint">
-                    Яркие моменты отправляются все и только ссылкой — в этот же чат.
-                </small>
-            </div>
-            <div class="toggle-label tg-column">
-                <span>Формат видео клипа</span>
-                <div class="overlay-radio-panel">
-                    <fieldset class="overlay-radio-options">
-                        <label class="overlay-radio-option">
-                            <input type="radio" name="tg-clips-orientation" value="landscape">
-                            Альбомный
-                        </label>
-                        <label class="overlay-radio-option">
-                            <input type="radio" name="tg-clips-orientation" value="portrait">
-                            Портретный
-                        </label>
-                    </fieldset>
-                </div>
-                <small class="overlay-copy-hint">
-                    Применяется при способе «Загружать видео клипа». Портретная версия есть не у каждого
-                    клипа — тогда отправляется альбомная.
+                    Яркие моменты отправляются все и только ссылкой — в этот же чат.<br>
+                    Формат действует для видео клипов (способ «Загружать видео клипа»); вертикальная версия
+                    есть не у каждого клипа — тогда отправляется горизонтальная.
                 </small>
             </div>
             <div class="toggle-label">

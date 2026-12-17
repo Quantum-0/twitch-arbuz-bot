@@ -471,6 +471,7 @@ PAGE_MARKERS: dict[str, tuple[str, ...]] = {
         "telegram-panel",
         "tg-link-btn",
         "tg-stream-notif-toggle",
+        "tg-choice-row",
         "tg-clips-orientation",
         "tg-clips-history-link",
     ),
