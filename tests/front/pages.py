@@ -435,6 +435,7 @@ PAGES: tuple[PageSpec, ...] = (
     PageSpec("/stats", "stats.html", _user_only),
     PageSpec("/flowviz", "flowviz.html", _user_only),
     PageSpec("/balance-history", "balance_history.html", _user_only),
+    PageSpec("/clips-history", "clips_history.html", _user_only),
     PageSpec("/bans", "bans.html", _user_only),
     PageSpec("/admin", "admin.html", _admin),
     PageSpec("/about", "about.html", _user_only),
@@ -466,7 +467,13 @@ PAGE_MARKERS: dict[str, tuple[str, ...]] = {
     ),
     "/panel/chatbot": ("q0ui-switch", "command-category", "toggle-all-btn", "command-help", "cmd-category-links-grid"),
     "/panel/memealerts": ("q0ui-status-card", "coin-count", "memealerts-reward-btn", "reward-cost", "Название валюты"),
-    "/panel/telegram": ("telegram-panel", "tg-link-btn", "tg-stream-notif-toggle"),
+    "/panel/telegram": (
+        "telegram-panel",
+        "tg-link-btn",
+        "tg-stream-notif-toggle",
+        "tg-clips-orientation",
+        "tg-clips-history-link",
+    ),
     "/panel/overlays": ("overlay-card", "q0ui-slider", "q0ui-point-picker", "overlay-link", "panel/tts"),
     "/panel/overlays-water": (
         "overlay/water",
@@ -488,6 +495,7 @@ PAGE_MARKERS: dict[str, tuple[str, ...]] = {
     "/stats": ("chart", "stats.js"),
     "/flowviz": ("flowviz-stage", "flowviz.js", "карта потоков"),
     "/balance-history": ("balance-current-banner", "balance_history.js"),
+    "/clips-history": ("clipsTable", "clips_history.js"),
     "/bans": ("user-suggest.js",),
     "/admin": (
         # карточка ключа Riot

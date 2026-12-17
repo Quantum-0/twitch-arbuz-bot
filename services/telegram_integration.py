@@ -23,6 +23,7 @@ import sqlalchemy as sa
 
 from database.models import TelegramSettings, User
 from schemas.telegram import SendResult
+from services.clips_ledger import ClipsLedgerService, delivery_id_from_request_id
 
 logger = logging.getLogger(__name__)
 
@@ -219,6 +220,10 @@ async def handle_telegram_result(payload: dict[str, Any], db_session_factory) ->
     Для offline-сообщений (request_id = ``stream_offline:{user_id}``) сохраняет
     ``message_id`` в ``last_stream_offline_message_id`` — в целевой модели
     записывается, но не читается (см. docs/telegram.md).
+
+    Для клипов и ярких моментов (request_id = ``clip:{id строки}``) результат
+    применяется к журналу доставок — ``ClipsLedgerService.apply_result``.
+    Прочие неудачи (стикеры и т.п.) только логируются.
     """
     try:
         result = SendResult(**payload)
@@ -226,11 +231,27 @@ async def handle_telegram_result(payload: dict[str, Any], db_session_factory) ->
         logger.warning("telegram/result: невалидный payload: %s", payload)
         return
 
+    if delivery_id_from_request_id(result.request_id) is not None:
+        await ClipsLedgerService(db_session_factory).apply_result(
+            result.request_id,
+            success=result.success,
+            message_id=result.message_id,
+            message_link=result.message_link,
+            error=result.error,
+        )
+        return
+
     if result.request_id.startswith(_STREAM_ONLINE_PREFIX):
         column = TelegramSettings.last_stream_message_id
     elif result.request_id.startswith(_STREAM_OFFLINE_PREFIX):
         column = TelegramSettings.last_stream_offline_message_id
     else:
+        if not result.success:
+            logger.warning(
+                "telegram/result: отправка не удалась: request_id=%s error=%s",
+                result.request_id,
+                result.error,
+            )
         return
 
     if not result.success or not result.message_id:

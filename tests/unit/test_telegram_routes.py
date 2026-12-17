@@ -129,6 +129,7 @@ class TestGetSettings:
         assert body["stream_restart_behavior"] == "silent"
         assert body["clips_mode"] == "all"
         assert body["clips_delivery"] == "link"
+        assert body["clips_orientation"] == "landscape"
         assert body["stickers_mode"] == "photo"
         assert body["clips_enabled"] is False
         assert body["stickers_enabled"] is False
@@ -165,6 +166,25 @@ class TestUpdateSettings:
         tg = await get_tg(db_session, test_user)
         assert tg is not None
         assert tg.clips_enabled is True
+
+    async def test_clips_orientation_saved(self, client, user_auth_mock, db_session, test_user, twitch_fake):
+        """Дефолт — альбомный формат; портретный сохраняется отдельной настройкой."""
+        route = tg_routes.update_telegram_settings
+        with provide_overrides(route, {"twitch": twitch_fake}):
+            resp = await client.post("/api/user/telegram/settings", json={"clips_orientation": "portrait"})
+        assert resp.status_code == 200
+        tg = await get_tg(db_session, test_user)
+        assert tg.clips_orientation == "portrait"
+        assert tg.clips_delivery == "link"  # способ отправки не меняется
+
+        body = (await client.get("/api/user/telegram/settings")).json()
+        assert body["clips_orientation"] == "portrait"
+
+    async def test_clips_orientation_invalid_422(self, client, user_auth_mock, db_session, test_user, twitch_fake):
+        route = tg_routes.update_telegram_settings
+        with provide_overrides(route, {"twitch": twitch_fake}):
+            resp = await client.post("/api/user/telegram/settings", json={"clips_orientation": "square"})
+        assert resp.status_code == 422
 
     async def test_update_without_toggle_change_skips_subscriptions(
         self, client, user_auth_mock, db_session, test_user, twitch_fake

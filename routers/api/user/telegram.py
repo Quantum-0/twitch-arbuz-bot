@@ -4,21 +4,26 @@ import logging
 from typing import Annotated
 
 import httpx
+import sqlalchemy as sa
 from dependency_injector.wiring import Provide, inject
-from fastapi import APIRouter, Depends, Security
+from fastapi import APIRouter, Depends, Query, Security
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.responses import JSONResponse
 
 from config import settings
 from container import Container
-from database.models import User
+from database.models import ClipDelivery, User
 from dependencies import get_db
 from routers.security_helpers import user_auth
+from schemas.enums import ClipDeliveryKind
 from schemas.telegram import (
+    ClipDeliveryHistoryResponseSchema,
+    ClipDeliverySchema,
     TelegramConnectSchema,
     TelegramSettingsSchema,
     TelegramSettingsUpdateSchema,
 )
+from services.clips_messages import thumbnail_url
 from services.mqtt import MQTTClient
 from services.telegram_integration import reset_scope_fields
 from twitch.client.twitch import Twitch
@@ -27,6 +32,9 @@ from utils.telegram import TG_CLIPS_BETA_USERS, ensure_telegram_settings, get_te
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/telegram", tags=["Telegram"])
+
+# Размеры превью для истории (шаблон Twitch требует подстановки): 16:9 под ячейку 120×68.
+_THUMBNAIL_SIZES = {ClipDeliveryKind.CLIP: (260, 147), ClipDeliveryKind.HIGHLIGHT: (320, 180)}
 
 
 @router.get("/settings")
@@ -57,6 +65,7 @@ async def get_telegram_settings_endpoint(
         clips_enabled=tg.clips_enabled,
         clips_mode=tg.clips_mode,
         clips_delivery=tg.clips_delivery,
+        clips_orientation=tg.clips_orientation or "landscape",
         stickers_enabled=tg.stickers_enabled,
         stickers_mode=tg.stickers_mode,
         twitch_to_tg_enabled=tg.twitch_to_tg_enabled,
@@ -132,6 +141,56 @@ async def update_telegram_settings(
             logger.error("Ошибка удаления stream.online/offline подписок", exc_info=True)
 
     return JSONResponse({"title": "Сохранено", "message": "Настройки Telegram обновлены."}, 200)
+
+
+@router.get("/clips", response_model=None)
+async def list_clip_deliveries(
+    db: Annotated[AsyncSession, Depends(get_db)],
+    user: Annotated[User, Security(user_auth)],
+    before_id: Annotated[int | None, Query(ge=1)] = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 30,
+) -> ClipDeliveryHistoryResponseSchema | JSONResponse:
+    """История загрузки клипов и ярких моментов в Telegram (новее → старше).
+
+    Курсорная пагинация по ``id``: ``next_cursor`` — id последней строки страницы,
+    передаётся в ``before_id``. Автозагрузка клипов — бета, история тоже.
+    """
+    if user.login_name not in TG_CLIPS_BETA_USERS:
+        return JSONResponse(
+            {"title": "Недоступно", "message": "Автозагрузка клипов пока доступна не всем. Следите за новостями!"},
+            403,
+        )
+    stmt = sa.select(ClipDelivery).where(ClipDelivery.user_id == user.id)
+    if before_id is not None:
+        stmt = stmt.where(ClipDelivery.id < before_id)
+    stmt = stmt.order_by(ClipDelivery.id.desc()).limit(limit + 1)
+
+    rows = (await db.execute(stmt)).scalars().all()
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+
+    return ClipDeliveryHistoryResponseSchema(
+        items=[
+            ClipDeliverySchema(
+                id=row.id,
+                kind=ClipDeliveryKind(row.kind),
+                title=row.title,
+                url=row.url,
+                creator_name=row.creator_name,
+                thumbnail_url=thumbnail_url(row.thumbnail_url, *_THUMBNAIL_SIZES[ClipDeliveryKind(row.kind)]),
+                twitch_created_at=row.twitch_created_at,
+                status=row.status,
+                attempts=row.attempts,
+                error=row.error,
+                message_link=row.message_link,
+                uploaded_at=row.uploaded_at,
+                next_attempt_at=row.next_attempt_at,
+                created_at=row.created_at,
+            )
+            for row in rows
+        ],
+        next_cursor=rows[-1].id if has_more and rows else None,
+    )
 
 
 @router.post("/connect")

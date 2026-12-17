@@ -982,6 +982,29 @@ async def balance_history_page(
     )
 
 
+@router.get("/clips-history", response_class=HTMLResponse)
+async def clips_history_page(
+    request: Request,
+    user: Annotated[User | None, Security(user_auth_optional)],
+):
+    """История загрузки клипов в Telegram (переход с раздела Telegram в панели).
+
+    Автозагрузка клипов — закрытая бета: не-бета-пользователю страница не существует (404),
+    аноним — на главную (вход через Twitch), как у остальных страниц «только для авторизованных».
+    """
+    if not user:
+        return RedirectResponse("/")
+    if user.login_name not in TG_CLIPS_BETA_USERS:
+        raise HTTPException(status_code=404)
+    return templates.TemplateResponse(
+        "clips_history.html",
+        {
+            "request": request,
+            "user": user,
+        },
+    )
+
+
 @router.get("/pants", response_class=HTMLResponse)
 async def pants_global_page(
     request: Request,
@@ -1330,6 +1353,11 @@ async def roadmap_page(
                     "date": "Ноябрь 2026",
                     "text": "Интеграция с Riot Games (закрытая бета): привязка аккаунта, 6 новых команд "
                     "(ранг, матч, катки, чемпионы), ответы на «с кем играешь?» и «кого мейнишь?».",
+                },
+                {
+                    "date": "Декабрь 2026",
+                    "text": "Клипы и яркие моменты в Telegram (закрытая бета): исправлена автозагрузка ярких моментов, "
+                    "информативные посты с кнопками, выбор ориентации видео, история загрузки клипов.",
                 },
             ],
             "todos": [

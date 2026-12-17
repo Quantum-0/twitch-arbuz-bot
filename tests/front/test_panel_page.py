@@ -399,6 +399,30 @@ async def test_telegram_save_templates(front_page: Page, front_server_url: str) 
     assert ("POST", "/api/user/telegram/settings") in [(c.method, c.path) for c in calls]
 
 
+async def test_telegram_clips_orientation_saved(front_page: Page, front_server_url: str) -> None:
+    """Ориентация видео клипа: из настроек отмечен «Альбомный»; «Портретный» автосохраняется по клику,
+    как остальные радио раздела (без кнопки сохранения)."""
+    page = front_page
+    calls = await _open(page, front_server_url, "/panel/telegram")
+
+    def radio(value: str) -> str:
+        return f'input[name="tg-clips-orientation"][value="{value}"]'
+
+    await page.wait_for_function(
+        """() => document.querySelector('input[name="tg-clips-orientation"][value="landscape"]').checked""",
+        timeout=10_000,
+    )
+    await page.locator(radio("portrait")).click()
+    await page.wait_for_timeout(300)
+
+    tg_posts = [c for c in calls if c.path == "/api/user/telegram/settings" and c.method == "POST"]
+    assert len(tg_posts) == 1, "клик по радио ориентации должен давать ровно один POST"
+    assert '"clips_orientation":"portrait"' in (tg_posts[0].body or "")
+    assert [c for c in calls if c.path == "/api/user/update_settings"] == []
+    # Вход в историю загрузки — из раздела клипов (бета-блок).
+    assert await page.locator("#tg-clips-history-link").get_attribute("href") == "/clips-history"
+
+
 async def test_telegram_status_card_polls_once(front_page: Page, front_server_url: str) -> None:
     page = front_page
     calls = await _open(page, front_server_url, "/panel/telegram")

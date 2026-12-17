@@ -6,9 +6,12 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field
+
+from schemas.enums import ClipDeliveryKind, ClipDeliveryStatus
 
 # ── Настройки интеграции (основной сервис → фронтенд) ─────────────────────
 
@@ -35,6 +38,7 @@ class TelegramSettingsSchema(BaseModel):
     clips_enabled: bool = False
     clips_mode: Literal["all", "featured"] = "all"
     clips_delivery: Literal["video", "link"] = "link"
+    clips_orientation: Literal["landscape", "portrait"] = "landscape"
 
     stickers_enabled: bool = False
     stickers_mode: Literal["photo", "document"] = "photo"
@@ -56,6 +60,7 @@ class TelegramSettingsUpdateSchema(BaseModel):
     clips_enabled: bool | None = None
     clips_mode: Literal["all", "featured"] | None = None
     clips_delivery: Literal["video", "link"] | None = None
+    clips_orientation: Literal["landscape", "portrait"] | None = None
     stickers_enabled: bool | None = None
     stickers_mode: Literal["photo", "document"] | None = None
     twitch_to_tg_enabled: bool | None = None
@@ -73,13 +78,29 @@ class TelegramConnectSchema(BaseModel):
 # Переиспользуются для API ручек (debug) и MQTT payload парсинга.
 
 
-class SendMessageRequest(BaseModel):
-    """Отправить текстовое сообщение в Telegram-чат."""
+class InlineButton(BaseModel):
+    """Кнопка-ссылка под сообщением (Telegram InlineKeyboardButton с url)."""
 
-    request_id: str = Field(..., description="UUID для корреляции response")
+    text: str = Field(min_length=1, max_length=64)
+    url: str = Field(min_length=1, max_length=255)
+
+
+class SendMessageRequest(BaseModel):
+    """Отправить текстовое сообщение в Telegram-чат.
+
+    ``parse_mode`` — «HTML» для постов клипов (издатель сам экранирует значения);
+    ``inline_buttons`` — кнопки-ссылки под сообщением; ``idempotent`` — команду
+    можно безопасно доставить повторно: TG-сервис дедуплицирует по ``request_id``
+    (журнал доставок клипов перепубликует неподтверждённые команды).
+    """
+
+    request_id: str = Field(..., description="UUID или clip:<id> для корреляции response")
     chat_id: str
     message_text: str
     disable_web_page_preview: bool = False
+    parse_mode: Literal["HTML", "MarkdownV2", "Markdown"] | None = None
+    inline_buttons: list[InlineButton] | None = Field(default=None, max_length=8)
+    idempotent: bool = False
 
 
 class SendPhotoRequest(BaseModel):
@@ -92,12 +113,20 @@ class SendPhotoRequest(BaseModel):
 
 
 class SendVideoRequest(BaseModel):
-    """Отправить видео в Telegram-чат (TG-сервис скачивает по URL)."""
+    """Отправить видео в Telegram-чат (TG-сервис скачивает по URL).
+
+    ``source_url`` — ссылка на клип: fallback, если видео доставить не удалось
+    (лимит размера, ошибка скачивания или Telegram), и кнопка для старого издателя.
+    """
 
     request_id: str
     chat_id: str
     video_url: str
     caption: str | None = None
+    source_url: str | None = None
+    parse_mode: Literal["HTML", "MarkdownV2", "Markdown"] | None = None
+    inline_buttons: list[InlineButton] | None = Field(default=None, max_length=8)
+    idempotent: bool = False
 
 
 class SendDocumentRequest(BaseModel):
@@ -138,9 +167,47 @@ class EditMessageRequest(BaseModel):
 
 
 class SendResult(BaseModel):
-    """Результат отправки сообщения/файла в Telegram."""
+    """Результат отправки сообщения/файла в Telegram.
+
+    ``message_link`` — ссылка на запощенное сообщение (``t.me/…``), если чат
+    публичный или это канал/супергруппа; для приватных чатов — None.
+    """
 
     request_id: str
     success: bool
     message_id: str | None = None
     error: str | None = None
+    message_link: str | None = None
+
+
+# ── История загрузки клипов (таблица clip_deliveries, страница /clips-history) ─
+
+
+class ClipDeliverySchema(BaseModel):
+    """Одна строка истории: что, кем и когда создано и доставлено ли в Telegram.
+
+    ``thumbnail_url`` — готовая ссылка на превью Twitch (размеры уже подставлены);
+    даты — naive UTC, как в остальном API.
+    """
+
+    id: int
+    kind: ClipDeliveryKind
+    title: str
+    url: str
+    creator_name: str | None = None
+    thumbnail_url: str | None = None
+    twitch_created_at: datetime
+    status: ClipDeliveryStatus
+    attempts: int
+    error: str | None = None
+    message_link: str | None = None
+    uploaded_at: datetime | None = None
+    next_attempt_at: datetime | None = None
+    created_at: datetime
+
+
+class ClipDeliveryHistoryResponseSchema(BaseModel):
+    """Страница истории с курсорной пагинацией (курсор — id строки)."""
+
+    items: list[ClipDeliverySchema]
+    next_cursor: int | None = None

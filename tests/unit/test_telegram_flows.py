@@ -6,6 +6,7 @@ handle_chat_connected (приватные чаты) покрыт в test_telegra
 здесь stream-флоу, результаты доставок, сверка подписок и очистка привязок.
 """
 
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -175,12 +176,66 @@ async def test_result_failed_delivery_not_saved(db_session, test_user):
 
 async def test_result_non_stream_request_id_ignored(db_session, test_user):
     await add_tg_settings(db_session, test_user.id)
-    payload = {"request_id": "clip:123", "success": True, "message_id": "m-3"}
+    payload = {"request_id": "sticker:1:2", "success": True, "message_id": "m-3"}
 
     await handle_telegram_result(payload, lambda: SessionCtx(db_session))
 
     tg = await fetch_tg(db_session, test_user.id)
     assert tg.last_stream_message_id is None
+
+
+async def test_result_non_stream_failure_logged(db_session, test_user, caplog):
+    """Неудачи прочих доставок (не stream, не клипы) больше не пропадают молча."""
+    # alembic (fileConfig в env.py, миграции тестовой БД) disable'ит существующие логгеры.
+    logger = logging.getLogger("services.telegram_integration")
+    logger.disabled = False
+    await add_tg_settings(db_session, test_user.id)
+    payload = {"request_id": "sticker:1:2", "success": False, "error": "chat not found"}
+
+    with caplog.at_level("WARNING", logger="services.telegram_integration"):
+        await handle_telegram_result(payload, lambda: SessionCtx(db_session))
+
+    assert any("sticker:1:2" in record.getMessage() for record in caplog.records)
+
+
+async def test_result_clip_delivery_applied_to_ledger(db_session, test_user):
+    """Результат клипа (request_id = clip:<id строки>) применяется к журналу доставок."""
+    from datetime import UTC, datetime
+
+    from database.models import ClipDelivery
+
+    row = ClipDelivery(
+        user_id=test_user.id,
+        kind="clip",
+        twitch_id="c1",
+        title="Клип",
+        url="https://clips.twitch.tv/c1",
+        twitch_created_at=datetime.now(UTC).replace(tzinfo=None),
+        status="sent",
+        attempts=1,
+    )
+    db_session.add(row)
+    await db_session.commit()
+
+    await handle_telegram_result(
+        {"request_id": f"clip:{row.id}", "success": True, "message_id": "77", "message_link": "https://t.me/c/1/77"},
+        lambda: SessionCtx(db_session),
+    )
+
+    await db_session.refresh(row)
+    assert (row.status, row.message_id, row.message_link) == ("success", "77", "https://t.me/c/1/77")
+
+
+async def test_result_clip_delivery_unknown_row_ignored(db_session, test_user, caplog):
+    # См. test_result_non_stream_failure_logged: логгер disable'ится миграциями тестовой БД.
+    logger = logging.getLogger("services.clips_ledger")
+    logger.disabled = False
+    with caplog.at_level("WARNING", logger="services.clips_ledger"):
+        await handle_telegram_result(
+            {"request_id": "clip:999999", "success": True, "message_id": "1"}, lambda: SessionCtx(db_session)
+        )
+
+    assert any("999999" in record.getMessage() for record in caplog.records)
 
 
 async def test_result_invalid_payload_ignored(db_session, test_user):

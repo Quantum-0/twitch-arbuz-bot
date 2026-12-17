@@ -150,10 +150,6 @@
         <div class="tg-section-block">
             <!-- TODO: чекбоксы «клипы» и «яркие моменты» — что именно отправлять
                  (можно выбрать только что-то одно; сейчас отправляется всё). -->
-            <!-- TODO: выбор режима загрузки видео в Telegram: альбомный или портретный. -->
-            <!-- TODO: расширенная подпись клипа: сейчас только название и автор; добавить
-                 время создания, кем сделан (со ссылкой на автора), игру (категорию) и т.п.,
-                 вывести кнопками под сообщением. -->
             <div class="toggle-label">
                 <span>Чат: <strong id="tg-clips-chat">не подключён</strong></span>
                 <span id="tg-clips-connect-btns" hidden>
@@ -184,6 +180,29 @@
                 <small class="overlay-copy-hint">
                     Яркие моменты отправляются все и только ссылкой — в этот же чат.
                 </small>
+            </div>
+            <div class="toggle-label tg-column">
+                <span>Формат видео клипа</span>
+                <div class="overlay-radio-panel">
+                    <fieldset class="overlay-radio-options">
+                        <label class="overlay-radio-option">
+                            <input type="radio" name="tg-clips-orientation" value="landscape">
+                            Альбомный
+                        </label>
+                        <label class="overlay-radio-option">
+                            <input type="radio" name="tg-clips-orientation" value="portrait">
+                            Портретный
+                        </label>
+                    </fieldset>
+                </div>
+                <small class="overlay-copy-hint">
+                    Применяется при способе «Загружать видео клипа». Портретная версия есть не у каждого
+                    клипа — тогда отправляется альбомная.
+                </small>
+            </div>
+            <div class="toggle-label">
+                <span>Что уже отправлено и с каким результатом — в истории загрузки.</span>
+                <a href="/clips-history" class="balance-history-link" id="tg-clips-history-link">История загрузки →</a>
             </div>
         </div>
         <hr class="tg-divider">

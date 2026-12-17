@@ -41,6 +41,8 @@ STUBBED_HOSTS = {
     "cdnjs.cloudflare.com",  # Font Awesome (base.html)
     "cdn.jsdelivr.net",  # Chart.js (stats/server)
     "static-cdn.jtvnw.net",  # аватарки/бейджи twitch (картинки)
+    "clips-media-assets.twitch.tv",  # превью клипов twitch (картинки)
+    "clips-media-assets2.twitch.tv",  # превью клипов twitch (картинки)
     "shared.fastly.steamstatic.com",  # кнопка Steam (panel/other.html)
     "mc.yandex.ru",  # Метрика (после cookie-consent)
     "clips.twitch.tv",  # обучающий embed-клип (panel/overlays.html)

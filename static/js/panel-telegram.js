@@ -77,8 +77,8 @@ async function loadSettings() {
     // ── Radio-группы ──
     setRadio("tg-offline-behavior", data.stream_offline_behavior || "keep");
     setRadio("tg-restart-behavior", data.stream_restart_behavior || "edit");
-    setRadio("tg-clips-mode", data.clips_mode || "all");
     setRadio("tg-clips-delivery", data.clips_delivery || "link");
+    setRadio("tg-clips-orientation", data.clips_orientation || "landscape");
     setRadio("tg-stickers-mode", data.stickers_mode || "photo");
 
     // ── Шаблоны текста ──
@@ -114,13 +114,13 @@ async function saveSettings() {
 
     const offlineBehavior = radioValue("tg-offline-behavior");
     const restartBehavior = radioValue("tg-restart-behavior");
-    const clipsMode = radioValue("tg-clips-mode");
     const clipsDelivery = radioValue("tg-clips-delivery");
+    const clipsOrientation = radioValue("tg-clips-orientation");
     const stickersMode = radioValue("tg-stickers-mode");
     if (offlineBehavior) body.stream_offline_behavior = offlineBehavior;
     if (restartBehavior) body.stream_restart_behavior = restartBehavior;
-    if (clipsMode) body.clips_mode = clipsMode;
     if (clipsDelivery) body.clips_delivery = clipsDelivery;
+    if (clipsOrientation) body.clips_orientation = clipsOrientation;
     if (stickersMode) body.stickers_mode = stickersMode;
 
     const streamTemplate = templatePayload("tg-stream-template", TG_DEFAULT_TEMPLATE);

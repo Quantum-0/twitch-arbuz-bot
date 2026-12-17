@@ -78,10 +78,88 @@ TELEGRAM_SETTINGS: dict[str, Any] = {
     "clips_enabled": False,
     "clips_mode": "all",
     "clips_delivery": "link",
+    "clips_orientation": "landscape",
     "stickers_chat_id": 200,
     "stickers_chat_title": "Мок-личка",
     "stickers_enabled": True,
     "stickers_mode": "photo",
+}
+
+
+# GET /api/user/telegram/clips: история доставок клипов в Telegram
+# (формат ClipDeliverySchema; даты — naive UTC ISO). По строке на каждый статус;
+# next_cursor задан, чтобы кнопка «Показать ещё» была видна (пагинацию проверяет
+# браузерный тест по факту второго запроса с before_id).
+CLIPS_HISTORY: dict[str, Any] = {
+    "items": [
+        {
+            "id": 41,
+            "kind": "clip",
+            "title": "Эпичный клатч на последнем раунде",
+            "url": "https://clips.twitch.tv/ClutchClipId",
+            "creator_name": "SomeCreator",
+            "thumbnail_url": "https://clips-media-assets2.twitch.tv/thumbnails/41-preview-260x147.jpg",
+            "twitch_created_at": "2026-12-14T18:30:00",
+            "status": "success",
+            "attempts": 1,
+            "error": None,
+            "message_link": "https://t.me/example_channel/123",
+            "uploaded_at": "2026-12-14T18:31:00",
+            "next_attempt_at": None,
+            "created_at": "2026-12-14T18:30:30",
+        },
+        {
+            # sent: брокер принял, результата ещё нет — ни превью, ни ссылки на пост.
+            "id": 40,
+            "kind": "highlight",
+            "title": "Яркий момент: рейд с 400 зрителями",
+            "url": "https://clips.twitch.tv/HighlightMomentId",
+            "creator_name": None,
+            "thumbnail_url": None,
+            "twitch_created_at": "2026-12-13T20:00:00",
+            "status": "sent",
+            "attempts": 1,
+            "error": None,
+            "message_link": None,
+            "uploaded_at": None,
+            "next_attempt_at": None,
+            "created_at": "2026-12-13T20:00:10",
+        },
+        {
+            "id": 39,
+            "kind": "clip",
+            "title": "Клип с ошибкой доставки",
+            "url": "https://clips.twitch.tv/FailedClipId",
+            "creator_name": "AnotherCreator",
+            "thumbnail_url": "https://clips-media-assets2.twitch.tv/thumbnails/39-preview-260x147.jpg",
+            "twitch_created_at": "2026-12-12T10:00:00",
+            "status": "failed",
+            "attempts": 2,
+            "error": "TG-сервис недоступен: превышено время ожидания ответа на отправку сообщения",
+            "message_link": None,
+            "uploaded_at": None,
+            "next_attempt_at": None,
+            "created_at": "2026-12-12T10:00:05",
+        },
+        {
+            "id": 38,
+            "kind": "clip",
+            "title": "Клип в очереди",
+            "url": "https://clips.twitch.tv/PendingClipId",
+            "creator_name": None,
+            "thumbnail_url": "https://clips-media-assets2.twitch.tv/thumbnails/38-preview-260x147.jpg",
+            "twitch_created_at": "2026-12-11T09:00:00",
+            "status": "pending",
+            "attempts": 3,
+            "error": None,
+            "message_link": None,
+            "uploaded_at": None,
+            # Далёкое будущее: строка «Повтор: …» не зависит от даты прогона тестов.
+            "next_attempt_at": "2030-01-01T00:00:00",
+            "created_at": "2026-12-11T09:00:05",
+        },
+    ],
+    "next_cursor": 38,
 }
 
 
@@ -146,6 +224,7 @@ EXACT_RESPONSES: dict[tuple[str, str], dict[str, Any]] = {
     ("GET", "/api/admin/riot/key"): RIOT_KEY_STATUS,
     ("POST", "/api/admin/riot/key"): RIOT_KEY_STATUS,
     ("DELETE", "/api/admin/riot/key"): RIOT_KEY_STATUS,
+    ("GET", "/api/user/telegram/clips"): CLIPS_HISTORY,
 }
 
 

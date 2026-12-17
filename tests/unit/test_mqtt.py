@@ -106,8 +106,8 @@ class FakeAiomqttClient:
         self.subscribed.append(topic)
         self.subscribe_options = options
 
-    async def publish(self, topic: str, payload: Any = None, properties: Any = None) -> None:
-        self.published.append({"topic": topic, "payload": payload, "properties": properties})
+    async def publish(self, topic: str, payload: Any = None, qos: int = 0, properties: Any = None) -> None:
+        self.published.append({"topic": topic, "payload": payload, "qos": qos, "properties": properties})
 
 
 @pytest.fixture
@@ -229,8 +229,30 @@ class TestListen:
 
 
 class TestPublish:
-    async def test_no_client_noop(self, client):
-        await client.publish("system", "x")  # не падает без подключения
+    async def test_no_client_returns_false(self, client):
+        # Без подключения публикация дропается — вызывающий (журнал доставок) понимает, что не ушло.
+        assert await client.publish("system", "x") is False
+
+    async def test_publish_returns_true_and_passes_qos(self, client):
+        fake = FakeAiomqttClient("localhost")
+        client._client = fake
+
+        assert await client.publish("system", "x") is True
+        assert await client.publish("telegram/send_message", {"a": 1}, qos=1) is True
+
+        assert [pub["qos"] for pub in fake.published] == [0, 1]
+
+    async def test_publish_timeout_returns_false(self, client):
+        """QoS 1 без PUBACK: aiomqtt поднимает MqttError по таймауту — команда считается неотправленной."""
+        fake = FakeAiomqttClient("localhost")
+
+        async def timeout(*args: Any, **kwargs: Any) -> Any:
+            raise MqttError("Operation timed out")
+
+        fake.publish = timeout  # type: ignore[method-assign]
+        client._client = fake
+
+        assert await client.publish("telegram/send_message", {"a": 1}, qos=1) is False
 
     async def test_str_wrapped_into_message(self, client):
         fake = FakeAiomqttClient("localhost")
@@ -280,7 +302,7 @@ class TestPublish:
         fake.publish = boom  # type: ignore[method-assign]
         client._client = fake
 
-        await client.publish("x", {"a": 1})  # не падает
+        assert await client.publish("x", {"a": 1}) is False
 
     async def test_properties_passed(self, client):
         fake = FakeAiomqttClient("localhost")
@@ -310,6 +332,8 @@ class TestLifespan:
             # noLocal: собственные публикации не возвращаются эхом (mqtt v5)
             assert fake.subscribe_options is not None
             assert fake.subscribe_options.noLocal
+            # QoS 1: результаты доставок не теряются на пути брокер → twitch-bot
+            assert fake.subscribe_options.QoS == 1
             assert client.is_alive
             # Bot published на входе
             assert json.loads(fake.published[0]["payload"]) == {"message": "Bot started"}

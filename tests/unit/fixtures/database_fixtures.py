@@ -17,10 +17,14 @@ from database.models import User
 
 @pytest.fixture(scope="session")
 def postgres_container():
-    """Поднимаем PostgreSQL в докере."""
+    """Поднимаем PostgreSQL в докере.
+
+    ``with`` уже вызывает ``start()``: второй ``start()`` создавал бы второй контейнер,
+    а teardown останавливал только его — первый оставался сиротой до Ryuk (а без Ryuk
+    — навсегда).
+    """
     try:
         with PostgresContainer("postgres:15") as postgres:
-            postgres.start()
             sync_url = postgres.get_connection_url()
             async_url = sync_url.replace("postgresql+psycopg2://", "postgresql+asyncpg://")
             old_sync_url = os.environ.get("DB_SYNC_URL")

@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+
+{% block title %}История загрузки клипов — Quantum0's Bot{% endblock %}
+{% block description %}Клипы и яркие моменты, которые бот отправлял в ваш Telegram-чат.{% endblock %}
+
+{% block styles %}
+.clips-history-page { max-width: 900px; margin: 0 auto; }
+.clips-history-intro { color: var(--color-text-muted); margin-bottom: 18px; line-height: 1.5; }
+.clips-table-wrap { width: 100%; overflow-x: auto; }
+.clips-table { width: 100%; min-width: 640px; border-collapse: collapse; background: var(--color-bg-secondary); border-radius: 10px; overflow: hidden; }
+.clips-table th, .clips-table td {
+    padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--color-border);
+    font-size: 0.92em; vertical-align: top;
+}
+.clips-table th { color: var(--color-text-muted); font-weight: 600; white-space: nowrap; }
+.clips-table tr:last-child td { border-bottom: none; }
+.clips-preview { width: 120px; height: 68px; object-fit: cover; border-radius: 6px; display: block; }
+.clips-preview-placeholder {
+    width: 120px; height: 68px; border-radius: 6px; display: block;
+    background: rgba(127, 127, 127, 0.15);
+}
+.clips-kind-note { color: var(--color-text-muted); font-size: 0.85em; margin-top: 2px; }
+.clips-clip-title { color: inherit; }
+.clips-empty { padding: 30px; text-align: center; color: var(--color-text-muted); background: var(--color-bg-secondary); border-radius: 10px; }
+.clips-more { display: block; margin: 16px auto 0; }
+.clips-type-badge {
+    display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 0.8em; font-weight: 600; white-space: nowrap;
+}
+.clips-type-badge.success { background: rgba(76, 175, 80, 0.2); color: #66bb6a; }
+.clips-type-badge.failed { background: rgba(229, 57, 53, 0.2); color: #ef5350; }
+.clips-type-badge.pending, .clips-type-badge.sent {
+    background: rgba(127, 127, 127, 0.2); color: var(--color-text-muted);
+}
+.clips-status-details { color: var(--color-text-muted); font-size: 0.85em; margin-top: 2px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.clips-legend { color: var(--color-text-muted); font-size: 0.88em; margin-top: -10px; margin-bottom: 18px; line-height: 1.6; }
+{% endblock %}
+
+{% block content %}
+<div class="clips-history-page">
+    <h1>История загрузки клипов</h1>
+    <p class="clips-history-intro">
+        Клипы и яркие моменты, которые бот отправлял в ваш Telegram-чат.
+    </p>
+    <p class="clips-legend">
+        Статусы: <span class="clips-type-badge success">Загружено</span> — доставлено,
+        <span class="clips-type-badge failed">Не доставлено</span> — не получилось,
+        <span class="clips-type-badge pending">В очереди</span> /
+        <span class="clips-type-badge sent">Отправляется…</span> — ещё в работе.
+    </p>
+
+    <div class="clips-table-wrap">
+        <table class="clips-table" id="clipsTable" hidden>
+            <thead>
+            <tr>
+                <th>Превью</th>
+                <th>Клип</th>
+                <th>Автор</th>
+                <th>Создан</th>
+                <th>Загружено в Telegram</th>
+                <th>Статус</th>
+            </tr>
+            </thead>
+            <tbody id="clipsTableBody"></tbody>
+        </table>
+    </div>
+    <div class="clips-empty" id="clipsEmpty" hidden>Клипов пока нет</div>
+    <div class="clips-empty" id="clipsLoading">Загрузка…</div>
+    <div class="clips-empty" id="clipsError" hidden></div>
+    <button type="button" class="streamers-btn clips-more" id="clipsMore" hidden>Показать ещё</button>
+</div>
+{% endblock %}
+
+{% block body_scripts %}
+<script src="/static/js/clips_history.js"></script>
+{% endblock %}

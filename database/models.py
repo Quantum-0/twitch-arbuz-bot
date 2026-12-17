@@ -20,6 +20,7 @@ from sqlalchemy import (
     SmallInteger,
     String,
     Text,
+    UniqueConstraint,
     event,
     false,
     func,
@@ -1004,6 +1005,11 @@ class TelegramSettings(Base):
     clips_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
     clips_mode: Mapped[str] = mapped_column(String, default="all", server_default="all", nullable=False)
     clips_delivery: Mapped[str] = mapped_column(String, default="link", server_default="link", nullable=False)
+    # Ориентация видео клипа: landscape | portrait (портретного варианта может не быть —
+    # тогда уходит альбомный, см. services/clips_poller.py).
+    clips_orientation: Mapped[str] = mapped_column(
+        String, default="landscape", server_default="landscape", nullable=False
+    )
     last_clip_date: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, default=None)
 
     # ── Яркие моменты (highlights) ──
@@ -1026,6 +1032,52 @@ class TelegramSettings(Base):
     telegram_username: Mapped[str | None] = mapped_column(String, nullable=True, default=None)
 
     user: Mapped["User"] = relationship("User", back_populates="telegram")
+
+
+class ClipDelivery(Base):
+    """Журнал доставок клипов и ярких моментов в Telegram (спека — docs/clips.md).
+
+    Строка создаётся поллером ДО отправки и меняет статус по подтверждениям:
+    ``pending`` (брокер ещё не принял) → ``sent`` (PUBACK получен, ждём результат
+    TG-сервиса) → ``success`` | ``failed``. Уникальность ``(user_id, kind, twitch_id)``
+    — дедуп: один клип постится ровно один раз, повторы идут по той же строке
+    (``request_id = clip:<id>``).
+    """
+
+    __tablename__ = "clip_deliveries"
+    __table_args__ = (
+        UniqueConstraint("user_id", "kind", "twitch_id", name="uq_clip_deliveries_user_kind_twitch"),
+        Index("ix_clip_deliveries_user_id_id", "user_id", "id"),
+        Index("ix_clip_deliveries_user_id_status", "user_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    user_id: Mapped[int] = mapped_column(Integer, ForeignKey("twitch_bot_users.id", ondelete="CASCADE"), nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    twitch_id: Mapped[str] = mapped_column(String, nullable=False)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    creator_name: Mapped[str | None] = mapped_column(String, nullable=True, default=None)
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    # Шаблон превью Twitch с %{width}x%{height} — размеры подставляются при выдаче.
+    thumbnail_url: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    # Когда клип создан на Twitch (naive UTC) — не путать с created_at строки.
+    twitch_created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="pending", server_default="pending", nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    message_id: Mapped[str | None] = mapped_column(String, nullable=True, default=None)
+    message_link: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    # Когда TG-сервис подтвердил отправку (время результата).
+    uploaded_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, default=None)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, default=None)
+    # До этого момента строка не берётся в работу (пауза после ошибки).
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, default=None)
+    # Данные для сборки поста: логин автора, категория, название стрима, длительность,
+    # video_id/vod_offset и т.п. — чтобы повторная отправка не ходила в Twitch.
+    meta: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=text("(now() at time zone 'utc')"), nullable=False
+    )
 
 
 class RiotAccount(Base):

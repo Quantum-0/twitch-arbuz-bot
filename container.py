@@ -9,6 +9,7 @@ from services.achievements import AchievementsService
 from services.ai import OpenAIClient
 from services.bans import BanService
 from services.cache import Cache
+from services.clips_ledger import ClipsLedgerService
 from services.clips_poller import ClipsPollerService
 from services.eventsub_service import TwitchEventSubService
 from services.image_resizer import ImageResizer
@@ -151,11 +152,13 @@ class Container(containers.DeclarativeContainer):
         db_session_factory=db_session_factory,
         redis=redis,
     )
+    clips_ledger = providers.Singleton(ClipsLedgerService, db_session_factory=db_session_factory)
     clips_poller = providers.Singleton(
         ClipsPollerService,
         db_session_factory=db_session_factory,
         twitch_token_service=twitch_token_service,
         mqtt=mqtt,
+        ledger=clips_ledger,
     )
     stickers_processor = providers.Singleton(StickerProcessor)
 

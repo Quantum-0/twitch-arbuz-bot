@@ -85,10 +85,12 @@ class MQTTClient:
                     ) as cli:
                         await cli.subscribe(
                             self._prefix + "/#",
+                            # QoS 1: результаты доставок клипов (telegram/result/…) не должны
+                            # териться на пути брокер → twitch-bot при живом соединении.
                             # noLocal (MQTT v5): не получать собственные публикации —
                             # иначе брокер возвращает эхо каждого publish'а (накручивает
                             # метрику mqtt_messages и гоняет бессмысленный матчинг).
-                            options=SubscribeOptions(noLocal=True),
+                            options=SubscribeOptions(qos=1, noLocal=True),
                         )
                         self._client = cli
                         listen_task = asyncio.create_task(self.__listen(cli), name="mqtt_listen")
@@ -141,13 +143,19 @@ class MQTTClient:
             first_attempt.set()
 
     @tracer.start_as_current_span("MQTT: Publish")
-    async def publish(self, topic: str, data: dict[str, Any] | BaseModel | str):
+    async def publish(self, topic: str, data: dict[str, Any] | BaseModel | str, *, qos: int = 0) -> bool:
+        """Опубликовать сообщение; True — брокер принял (для QoS 1 — пришёл PUBACK).
+
+        QoS 0 (по умолчанию) fire-and-forget, как раньше. QoS 1 нужен там, где
+        вызывающий знает о повторах (журнал доставок клипов): без подтверждения
+        брокера команда считается неотправленной и уйдёт ещё раз.
+        """
         # Live-метрика mqtt_publish (subtype — первый уровень топика): считаем
         # на входе, включая дропнутые при отсутствии коннекта (это наши команды).
         live_metrics().bump(StatsType.MQTT_PUBLISH, topic.split("/")[0])
         if not self._client:
             logger.error("MQTT publish dropped (no connection): topic=%s", topic)
-            return
+            return False
 
         try:
             payload: str
@@ -168,14 +176,17 @@ class MQTTClient:
 
             # logger.debug("MQTT Publish CARRIER Headers = %s", carrier)
 
+            # QoS 1: aiomqtt ждёт PUBACK (таймаут клиента, 10 с) и поднимает MqttError.
             await self._client.publish(
                 self._prefix + "/" + topic,
                 payload=payload,
+                qos=qos,
                 properties=mqtt_properties,
             )
         except (MqttCodeError, MqttError):
             logger.error("Cannot publish MQTT message", exc_info=True)
-            return
+            return False
+        return True
 
     @staticmethod
     def match_topic(pattern: str, topic: str) -> dict[str, str] | None:

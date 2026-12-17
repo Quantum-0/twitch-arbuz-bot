@@ -28,6 +28,12 @@
 - ✅ 2026-11-28, имплементировано в коде (деплой ожидает): `redirect_uri`
   Telegram Login собирается из `BASE_URL` + путь роута колбэка, настройка
   `TELEGRAM_LOGIN_REDIRECT_URL` убрана.
+- ✅ 2026-12-17, имплементировано в коде (деплой ожидает; TWI-2): клипы и яркие
+  моменты — журнал доставок `clip_deliveries` и QoS 1, пост с автором/каналом/
+  категорией/стримом и кнопками, настройка ориентации видео (`clips_orientation`),
+  страница «История загрузки клипов» (спецификация — `clips.md`); поля MQTT
+  `parse_mode`/`inline_buttons`/`idempotent` и `message_link` в результате;
+  `/api/chat_status` при временных ошибках Telegram отвечает 502.
 - После деплоя на прод — актуализировать этот список.
 
 ## Архитектура и смежный сервис
@@ -39,13 +45,19 @@ twitch-bot (vds-msk)  ⇄  MQTT/EMQX (префикс топиков: twibot/)  �
 - **Основной сервис** (этот репозиторий): EventSub Twitch, настройки, логика
   уведомлений, планировщик (APScheduler, SQL jobstore).
 - **TG-микросервис** — соседний репозиторий: **`../twibot-tg`**
-  (локально: `/Users/notamedia/PycharmProjects/twibot-tg`, прод: ssh `vds-ams`,
-  `~/twibot-tg`, docker compose, контейнер `twibot-tg`). aiogram 3: long polling,
+  (прод: ssh `vds-ams`, `~/twibot-tg`, docker compose, контейнер `twibot-tg`).
+  aiogram 3: long polling,
   выполняет MQTT-команды → Bot API, отдаёт результаты и события о подключении
   чатов. HTTP API: `/api/healthcheck`, `/api/connect` (генерация deep-link),
   `/api/chat_status` (проверка, что бот не кикнут), `/api/oauth/token` и
   `/api/oauth/jwks` (релей Telegram Login — обмен code → id_token и JWKS;
   все под `X-Api-Key`), debug-ручки под API-ключом.
+
+  **Контракт `/api/chat_status`:** `member=false` — только когда Telegram
+  прямо сказал, что бота в чате нет (`TelegramBadRequest`/`TelegramForbiddenError`).
+  Любая другая ошибка Telegram (сеть, 5xx, флуд-лимит) — HTTP 502: twitch-bot
+  при не-200 привязку не трогает (иначе временный сбой выглядел как «бот
+  кикнут» и сбрасывал привязку чата).
 
 Всё, что касается отправки/удаления/редактирования сообщений и подключения
 чатов, нужно искать в **обоих** репозиториях.
@@ -59,6 +71,14 @@ twitch-bot (vds-msk)  ⇄  MQTT/EMQX (префикс топиков: twibot/)  �
 фоне. Пока подключения нет (`is_alive=False`), `publish` дропает сообщения с
 `logger.error` (→ GlitchTip). Ретраев отправки на уровне сообщений нет —
 упавшая отправка уведомления не повторяется.
+
+`publish(topic, data, *, qos=0) -> bool`: True — брокер принял (для QoS 1 —
+пришёл PUBACK, таймаут 10 с), False — команды в брокере нет. Дефолт QoS 0
+(fire-and-forget) оставлен для всех старых команд; QoS 1 идёт только там, где
+вызывающий умеет повторять безопасно (журнал доставок клипов, `clips.md`).
+Подписка twitch-bot — QoS 1: по MQTT доставленный QoS = min(QoS публикации,
+QoS подписки), очередь на стороне twibot-tg (persistent-сессия) работает
+только при подписке с QoS ≥ 1.
 
 ## Общая константа W
 
@@ -89,11 +109,10 @@ twitch-bot (vds-msk)  ⇄  MQTT/EMQX (префикс топиков: twibot/)  �
 `⚪️ Стрим завершён.`, `🟠 Стрим упал, но был перезапущен.` При ошибке
 форматирования шаблона — fallback на дефолт (с warning в лог).
 
-Прочие группы той же таблицы (вне рамок этого документа): чаты и настройки
-клипов (`clips_*`, `last_clip_date`) и ярких моментов (`last_highlight_date`,
-дедуп send-only-ссылками в clips-чат, см. `services/clips_poller.py`),
-AI-стикеров (`stickers_*`), заготовки моста чатов (`twitch_to_tg_enabled`,
-`tg_to_twitch_enabled`).
+Прочие группы той же таблицы (вне рамок этого документа): клипы и яркие
+моменты (`clips_*`, `last_clip_date`, `last_highlight_date` — спецификация и
+таблица колонок в `clips.md`), AI-стикеров (`stickers_*`), заготовки моста
+чатов (`twitch_to_tg_enabled`, `tg_to_twitch_enabled`).
 
 ## Привязка личного Telegram-аккаунта (`telegram_user_id`)
 
@@ -298,22 +317,36 @@ Twitch. Две причины: юзер включил у награды «ав�
 | Таблица | Использование |
 |---|---|
 | `telegram_settings` | Все настройки и привязки чатов, `last_stream_message_id`, `last_stream_offline_message_id`, `telegram_user_id` + `telegram_username` (личный TG-аккаунт, см. выше) |
+| `clip_deliveries` | Журнал доставок клипов и ярких моментов: очередь на повтор и данные страницы «История загрузки клипов» (`clips.md`) |
 | `twitch_bot_users` | Связка user_id ↔ twitch_id (для EventSub-условий и Get Streams) |
 | `apscheduler_jobs` | SQL jobstore APScheduler, в т.ч. джобы `stream_offline_deferred:{user_id}` |
 
 ## MQTT-топики
 
 Публикация обоими сервисами идёт с префиксом `twibot/`. twitch-bot подписан на
-`telegram/result/+`, `telegram/chat_connected`, `telegram/chat_disconnected`;
-twibot-tg — на `twibot/telegram/+`.
+`telegram/result/+`, `telegram/chat_connected`, `telegram/chat_disconnected`
+(QoS 1); twibot-tg — на `twibot/telegram/+` (QoS 1, persistent-сессия на 7
+суток: брокер копит команды, пока сервис лежит).
+
+QoS по командам: клипы и яркие моменты публикуются с QoS 1 (ждём PUBACK,
+без него строка журнала останется в очереди), остальные команды — QoS 0
+(как раньше). Результаты twibot-tg публикует с QoS 1.
 
 ### twitch-bot → twibot-tg (команды, JSON по схемам `schemas/telegram.py`)
 
+Опциональные поля `send_message`/`send_video`: `parse_mode` (`HTML` — текст
+считается разметкой, twitch-bot экранирует всё, что пришло из Twitch),
+`inline_buttons` (до 8 штук: `text` ≤64, `url` ≤255 — кнопки под постом),
+`idempotent` (для `request_id` с повторами: уже выполненная команда не постит
+второй раз, а возвращает сохранённый результат); у `send_video` ещё
+`source_url` — ссылка на клип: fallback, если видео не доставить, и кнопка.
+Все значения по умолчанию сохраняют старое поведение.
+
 | Топик | Payload | Для чего |
 |---|---|---|
-| `telegram/send_message` | `SendMessageRequest` | Посты «начало», «Завершён», «перезапущен» |
+| `telegram/send_message` | `SendMessageRequest` | Посты «начало», «Завершён», «перезапущен»; яркие моменты и клипы-ссылки (с `parse_mode`/`inline_buttons`) |
 | `telegram/send_photo` | `SendPhotoRequest` | AI-стикеры (TG-сервис сам скачивает файл по URL) |
-| `telegram/send_video` | `SendVideoRequest` | Клипы (режим video) |
+| `telegram/send_video` | `SendVideoRequest` | Клипы (режим video; при любой ошибке видео TG-сервис шлёт тот же пост ссылкой) |
 | `telegram/send_document` | `SendDocumentRequest` | Стикеры/клипы документом |
 | `telegram/delete_message` | `DeleteMessageRequest` | offline-`delete` |
 | `telegram/edit_message` | `EditMessageRequest` (+ `fallback_message_text`) | Редактирование сообщений; при неудаче TG-сервис шлёт fallback как новое |
@@ -323,7 +356,7 @@ twibot-tg — на `twibot/telegram/+`.
 
 | Топик | Payload | Для чего |
 |---|---|---|
-| `telegram/result/{request_id}` | `SendResult` (`request_id`, `success`, `message_id`, `error`) | Результат любой отправки; `handle_telegram_result` сохраняет message_id в БД |
+| `telegram/result/{request_id}` | `SendResult` (`request_id`, `success`, `message_id`, `error`, `message_link`?) | Результат любой отправки; `handle_telegram_result` сохраняет message_id в БД. `message_link` (`t.me/<username>/<id>` или `t.me/c/<id>/<id>`) заполняется для сообщений и видео — ссылка на пост в истории клипов |
 | `telegram/chat_connected` | `{user_id, scope, chat_id, chat_type, chat_title, username?}` | Привязка чата (scope: stream/clips/stickers); создаёт EventSub-подписки; `username` — только для приватных чатов (Telegram username юзера) |
 | `telegram/chat_disconnected` | `{user_id, scope, chat_id}` | Бота кикнули/он ушёл: очистка привязки, снятие EventSub |
 
@@ -337,6 +370,9 @@ twibot-tg — на `twibot/telegram/+`.
   выполнять» у награды (`user_id` — twitch_id); результат доставки
   не обрабатывается;
 - `sticker:{user_id}:{sticker_id}` — AI-стикеры;
+- `clip:{delivery_id}` — клип/яркий момент: `delivery_id` — id строки журнала
+  `clip_deliveries`; `handle_telegram_result` применяет результат к журналу
+  (успех/пауза повтора, `clips.md`);
 - `uuid4` — прочие одиночные команды (delete/edit без сохранения id).
 
 Значения не содержат `/` — request_id безопасен как один уровень топика

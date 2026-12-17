@@ -141,3 +141,24 @@ class MemealertsDepositError(StrEnum):
     MA_UNAVAILABLE = "ma_unavailable"
     # Всё остальное
     UNEXPECTED = "unexpected"
+
+
+class ClipDeliveryKind(StrEnum):
+    """Что доставляется в Telegram (clip_deliveries.kind)."""
+
+    CLIP = "clip"
+    HIGHLIGHT = "highlight"
+
+
+class ClipDeliveryStatus(StrEnum):
+    """Статус доставки в Telegram (clip_deliveries.status), спека — docs/clips.md.
+
+    ``pending`` — брокер ещё не принял команду (или строка ждёт паузу после
+    ошибки); ``sent`` — PUBACK получен, ждём результат TG-сервиса;
+    ``success`` / ``failed`` — финальные.
+    """
+
+    PENDING = "pending"
+    SENT = "sent"
+    SUCCESS = "success"
+    FAILED = "failed"
