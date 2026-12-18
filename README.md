@@ -67,21 +67,25 @@ MQTT/EMQX, APScheduler, Jinja2 + Vanilla JS. Менеджер зависимос
 
 ## Схема обработки сообщений
 
+События EventSub принимает этот же процесс. По умолчанию (флаги `direct_*` в
+`config.AppSettings`) чат-сообщения, выкупы наград и рейды обрабатываются в нём
+напрямую, а в MQTT публикуются копии для внешних подписчиков. Через брокер ходят
+вебхук словотрона и всё общение с TG-микросервисом.
+
 ```mermaid
 flowchart TD
-    Twitch1 --"EventSub Webhook with Chat Message"--> ESRoute --"Publish MQTT with data"--> MQTT1
-    Twitch1(["Twitch Server\n*sends eventsub webhook*"])
-    ESRoute(["EventSub Route\n*validation and parsing schema*"])
-    MQTT1(["MQTT Server"])
-
-    MQTT2 --"Receiving subscribed topic"--> MQTTCallback --"Sends message to handling"--> ChatBot --> CommandsManager --"Sends answer message"--> Twitch2
-    MQTT2(["MQTT Server"])
-    MQTTCallback(["Callback of MQTT message"])
-    ChatBot(["Chat Bot Service"])
+    Twitch1 --"EventSub Webhook с chat.message"--> ESRoute
+    Twitch1(["Twitch Server\n*присылает eventsub-webhook*"])
+    ESRoute(["EventSub Route\n*проверка подписи, парсинг*"])
+    ESRoute --"напрямую, фоновой задачей"--> ChatBot
+    ChatBot(["Chat Bot Service\n*on_message*"])
+    ChatBot --> CommandsManager --"Sends answer message"--> Twitch2
     CommandsManager(["Commands Manager\n*handles message, finds command, calls processing message, gets an answer*"])
     HandlersManager(["Handlers Manager\n*doing the same*"])
     Twitch2(["Twitch Server"])
     ChatBot --> HandlersManager --> Twitch2
+    ESRoute --"публикация twitch/*"--> MQTT1(["MQTT Server\n*внешним подписчикам*"])
+    MQTT1 --"slovotron/*, telegram/*"--> Handlers(["Обработчики сервиса\n*словотрон, twibot-tg*"])
 ```
 
 ## Структура проекта

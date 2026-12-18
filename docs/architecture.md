@@ -12,9 +12,11 @@
   чат-бота (`services.redis_state_manager.RedisStateManager`, ключи `sm:*`), бакеты
   статистики (`statistics:bucket:*`), кулдауны/дедупы. Два клиента: обычный и binary.
   Какие ключи для чего и сколько живут, сброс по группам из `/admin` — `docs/redis.md`.
-- **MQTT/EMQX** (`services.mqtt.MQTTClient`, aiomqtt) — развязка компонентов:
-  вебхуки EventSub публикуются в топики, обработчики подписаны; через топики
-  `telegram/*` общение с TG-микросервисом.
+- **MQTT/EMQX** (`services.mqtt.MQTTClient`, aiomqtt) — шина для внешних потребителей:
+  сервис публикует в `twibot/twitch/*` копии входящих событий EventSub, вебхук
+  словотрона маршрутизируется через `slovotron/*`, через `telegram/*` идёт общение
+  с TG-микросервисом. Собственные публикации обратно не приходят (`noLocal=True`),
+  поэтому Twitch-события обрабатываются напрямую, без круга через брокера.
 - **twibot-tg** (соседний репозиторий `../twibot-tg`, aiogram 3, сервер vds-ams) —
   единственный, кто ходит в Telegram Bot API; прямой доступ к Telegram из этого
   сервиса отсутствует.
@@ -31,9 +33,15 @@
 ## Поток сообщений чата
 
 Бот не держит IRC-соединение: Twitch присылает каждое сообщение чата вебхуком
-EventSub `channel.chat.message` → `routers/api/twitch_eventsub.py` (валидация,
-парсинг) → публикация в MQTT → колбэк → `ChatBot.on_message()` → команды/хендлеры →
-ответ через Helix `send_chat_message`. Схема — в `README.md`.
+EventSub `channel.chat.message` → `routers/api/twitch_eventsub.py` (проверка HMAC,
+парсинг) → при `AppSettings.direct_handle_messages=True` (дефолт) роутер сам запускает
+`ChatBot.on_message()` фоновой задачей → команды/хендлеры → ответ через Helix
+`send_chat_message` (`direct_sending_messages=True`; отправка через брокер не
+реализована). Так же напрямую обрабатываются выкупы наград (`direct_handle_rewards`,
+`TwitchEventSubService`) и рейды; параллельно роутер публикует копии событий в MQTT.
+MQTT-подписки на чат и reward включаются только при выключенных флагах и в
+однопроцессной поставке не срабатывают (подписка с `noLocal=True`).
+Схема — в `README.md`.
 
 ## Жизненный цикл (dependencies.py: lifespan)
 
@@ -49,9 +57,10 @@ EventSub `channel.chat.message` → `routers/api/twitch_eventsub.py` (валид
    (регистрация команд и хендлеров) + `chat_bot.update_bot_channels()` (сверка
    подписок `channel.chat.message` с юзерами `enable_chat_bot`), `ai.startup()`,
    `tts_service.startup()`, фоновый поток `stickers_processor` (rembg).
-6. MQTT-подписки: чат-сообщения → `chat_bot.on_message`; redemption →
-   `eventsub_service.handle_reward_redemption`; slovotron; `telegram/*`
-   (результаты доставок, chat_connected/disconnected).
+6. MQTT-подписки: slovotron; `telegram/*` (результаты доставок,
+   chat_connected/disconnected); чат-сообщения → `chat_bot.on_message` и redemption →
+   `eventsub_service.handle_reward_redemption` — только при выключенных
+   `direct_handle_messages` / `direct_handle_rewards` (по умолчанию их вызывает сам роутер).
 7. Регистрация APScheduler-джоб (таблица ниже), `scheduler.start()`.
 8. Супервизоры на время жизни приложения: `mqtt.lifespan()` (реконнект backoff
    1..60с, деградированный режим без брокера) и `state_manager.lifespan()`
