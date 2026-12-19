@@ -30,7 +30,8 @@ TTL ключа — по фактическому сроку жизни знач�
 
 | Ключ | TTL | Что |
 |---|---|---|
-| `cache:as_cached:{функция}:{hash}` | 2 мин | ответы функций через `Cache.as_cached` (профиль: стрим, число фолловеров) |
+| `cache:profile:is_live:{twitch_id}` / `cache:profile:followers:{twitch_id}` | 2 мин | профиль: онлайн-статус и число фолловеров из Helix (`routers/web/pages.py`) |
+| `cache:profile:tt_rank:{login}` | 1 ч (5 мин при сбое twitchtracker) | ранг TwitchTracker в профиле (`services/twitchtracker.py`); `unavailable` — сервис не ответил |
 | `cache:twitch:rewards:{twitch_id}` | 10 мин | награды канала |
 | `cache:online_streams` | 5 мин | множество логинов онлайн-стримов |
 | `cache:steam:app_is_utility:{app_id}` | 30 дней | признак «стримерская утилита» в Steam |
@@ -45,7 +46,7 @@ TTL ключа — по фактическому сроку жизни знач�
 | `cache:shoutout:cd:{twitch_id}` / `:target:{twitch_id}` | 2 мин / 1 ч | лимиты шаутаутов Twitch |
 | `cache:follow_admin_check:{user.id}` | 30 мин | троттл фоновой проверки фоллоу |
 | `cache:telegram:restart_notify_cd:{user.id}` | окно рестарта стрима | защита от дубля уведомления |
-| `rate_limit:{ключ}` | окно лимита (30–600 с) | счётчики `Cache.check_rate_limit` |
+| `rate_limit:{ключ}` | окно лимита (30–600 с) | счётчики `Cache.check_rate_limit` (временные команды оверлеев, кнопки док-панели словотрона) |
 | `twitch:app_access_token` | 5 мин | токен приложения |
 | `twitch:refresh:{user.id}`, `ma:refresh:{user.id}` | 60 с | локи обновления токенов |
 | `sse:grace:{twitch_id}:{channel}` | 15 с | окно переподключения SSE-клиента |
@@ -74,8 +75,8 @@ TTL ключа — по фактическому сроку жизни знач�
 | `state_channel` | Стейт команд — по каналу | `sm:{логин}:*` |
 | `state_user` | Стейт команд — по пользователю | `sm:*:*:{twitch_id или логин}:*` по всем каналам, включая `COMMON` |
 | `user_list` | Активные зрители | `UserListManager` — память процесса, не Redis |
-| `twitch_api` | Ответы API Twitch и Steam | `cache:as_cached:*`, `cache:twitch:*`, `cache:online_streams`, `twitch:app_access_token`, `cache:steam:*` |
-| `web_cache` | Кэш страниц | `cache:bans:*`, `cache:overlay_cmds:*`, `cache:landing:*` |
+| `twitch_api` | Ответы API Twitch и Steam | `cache:as_cached:*`, `cache:twitch:*`, `cache:online_streams`, `cache:profile:is_live:*`, `cache:profile:followers:*`, `twitch:app_access_token`, `cache:steam:*` |
+| `web_cache` | Кэш страниц | `cache:bans:*`, `cache:overlay_cmds:*`, `cache:landing:*`, `cache:profile:tt_rank:*` |
 | `rate_limits` | Рейт-лимиты и кулдауны | `rate_limit:*`, `cache:shoutout:*`, `cache:follow_admin_check:*`, `cache:telegram:restart_notify_cd:*` |
 | `eventsub_markers` | Маркеры EventSub | `cache:eventsub:*`, `cache:reward_redemption:*`, `cache:revocation_notified:*`, `cache:reward_autofulfill_notified:*` |
 

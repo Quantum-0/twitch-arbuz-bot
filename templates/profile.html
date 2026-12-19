@@ -151,7 +151,11 @@
                     <button style="background-color:#ff9b01" onclick="location.href='https://memealerts.com/{{ profile_user.settings.memealerts_link }}';">Memealerts</button>
                     {% endif %}
 
+                    {% if profile_user.tt_rank is not none %}
                     <button style="background-color:#18bc9c" onclick="location.href='https://twitchtracker.com/{{ profile_user.login_name }}';">Rank #{{ profile_user.tt_rank }}</button>
+                    {% else %}
+                    <button style="background-color:#18bc9c" onclick="location.href='https://twitchtracker.com/{{ profile_user.login_name }}';">TwitchTracker</button>
+                    {% endif %}
 
                     {% if profile_user.links.tiktok %}
                     <button style="background-color:#040404" onclick="location.href='https://www.tiktok.com/@{{ profile_user.links.tiktok }}';"><i class="fa fa-tiktok"></i> Tiktok</button>
@@ -223,7 +227,7 @@
 
             <div>
                 <div style="font-size: 22px; font-weight: bold;">
-                    {{ profile_user.followers_count }}
+                    {{ profile_followers_count }}
                 </div>
                 <div style="color: var(--color-text-muted);">
                     Фолловеров

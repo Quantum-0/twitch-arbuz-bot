@@ -28,7 +28,9 @@
   запросы LoL/TFT/VALORANT, кэш в Redis, лимитер; статика Data Dragon —
   `services.riot_static.py`; фича — `services.riot_integration.py` (docs/riot.md).
 - **Внешние сервисы**: aitunnel (генерация картинок, env `OPENAI_BASE_URL`),
-  внешний TTS API, Memealerts, Heat (wss-апстрим), Slovotron (вебхуки), Riot Games.
+  внешний TTS API, Memealerts, Heat (wss-апстрим), Slovotron (вебхуки), Riot Games,
+  TwitchTracker (ранг в профиле — `services/twitchtracker.py`: страница не ждёт его
+  ответа, ранг подтягивается фоновой задачей в кэш).
 
 ## Поток сообщений чата
 

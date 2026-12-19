@@ -10,7 +10,7 @@ static_url/site_url/is_staff) со StrictUndefined — рендер падает
 к несуществующей переменной шаблона, а не молча выводит пустоту.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import SimpleNamespace
@@ -20,7 +20,9 @@ from fastapi.templating import Jinja2Templates
 from jinja2 import StrictUndefined
 
 from routers.web.pages import FAQ_SECTIONS, TTS_ROLE_ICONS, TTS_ROLE_LABELS, TTS_TRIGGER_KEYS
+from schemas.profile import ProfileLinksView, ProfileSettingsView, ProfileView
 from services import cache_reset
+from services.achievements import AchievementView
 from tests.front import api_mocks
 from utils.template_globals import register_template_globals
 
@@ -325,71 +327,83 @@ def _cmdlist(base_url: str) -> dict[str, Any]:
     }
 
 
-def _profile(base_url: str) -> dict[str, Any]:
+_TWO_ACHIEVEMENTS = (
+    # Панель «Достижения»: две ачивки, одна уровневая (римская II).
+    AchievementView(
+        code="easter_dots",
+        name="Ловец точек",
+        icon="achievements/easter_dots.svg",
+        level=1,
+        roman=None,
+        unlocked_at=datetime(2026, 11, 1),
+    ),
+    AchievementView(
+        code="memecoins_sold",
+        name="Мем-магнат",
+        icon="achievements/memecoins_sold.svg",
+        level=2,
+        roman="II",
+        unlocked_at=datetime(2026, 10, 1),
+    ),
+)
+
+
+def _profile(
+    *,
+    in_beta_test: bool = False,
+    tt_rank: int | None = 42,
+    achievements: Sequence[AchievementView] | None = None,
+) -> Callable[[str], dict[str, Any]]:
     """Публичный профиль с ачивками: панель «Достижения» (server-side render).
 
-    ``in_beta_test``/``tt_rank`` и прочие вычисляемые ключи передаём явно —
-    в проде их кладёт ``profile_page`` в dict из ORM ``__dict__``, а
-    StrictUndefined роняет рендер при пропуске.
+    ``profile_user`` — та же модель, что собирает ``profile_page`` (schemas/profile.py):
+    у dataclass нет полей, которых не знает шаблон, — опечатка в ключе больше не пройдёт.
     """
-    profile_user = make_user(
+    profile_user = ProfileView(
         id=7,
         twitch_id="123456",
         login_name="mock_streamer",
+        profile_image_url=AVATAR_PNG,
         created_at=datetime(2026, 1, 15, 12, 0),
         interacted_at=datetime(2026, 11, 1, 12, 0),
         donated=0,
+        in_beta_test=in_beta_test,
         likes_count=3,
         likes_given_count=5,
         is_liked=False,
         is_live=False,
-        in_beta_test=False,
-        tt_rank=42,
+        tt_rank=tt_rank,
         memealerts_enabled=True,
         overlays_used_recently=True,
-        settings=make_settings(
+        settings=ProfileSettingsView(
             memealerts_link="mock_streamer",
             enable_chat_bot=True,
             ai_sticker_reward_id="11111111-1111-1111-1111-111111111111",
+            enable_shoutout_on_raid=False,
         ),
-        links=SimpleNamespace(
+        links=ProfileLinksView(
             tiktok="mock_tt",
             youtube="c/mock",
             telegram="mock_tg",
             discord="https://discord.gg/mock",
-            steam=None,
-            steam_id=None,
         ),
         # Панель «Достижения»: две ачивки, одна уровневая (римская II).
-        achievements=[
-            SimpleNamespace(
-                code="easter_dots",
-                name="Ловец точек",
-                icon="achievements/easter_dots.svg",
-                level=1,
-                roman=None,
-                unlocked_at=datetime(2026, 11, 1),
-            ),
-            SimpleNamespace(
-                code="memecoins_sold",
-                name="Мем-магнат",
-                icon="achievements/memecoins_sold.svg",
-                level=2,
-                roman="II",
-                unlocked_at=datetime(2026, 10, 1),
-            ),
-        ],
+        achievements=list(_TWO_ACHIEVEMENTS if achievements is None else achievements),
     )
-    return {
-        "request": MockRequest(base_url),
-        "user": None,
-        "profile_user": profile_user,
-        "profile_followers_count": 142,
-        # Стикеры выключены: их секция лениво фетчит /api/profile/... —
-        # для каталога профиля этот флоу не нужен.
-        "ai_stickers_enabled": False,
-        "reference": None,
-    }
+
+    def context(base_url: str) -> dict[str, Any]:
+        return {
+            "request": MockRequest(base_url),
+            "user": None,
+            "profile_user": profile_user,
+            "profile_followers_count": 142,
+            # Стикеры выключены: их секция лениво фетчит /api/profile/... —
+            # для каталога профиля этот флоу не нужен.
+            "ai_stickers_enabled": False,
+            "reference": None,
+        }
+
+    return context
 
 
 def _pants_channel(base_url: str) -> dict[str, Any]:
@@ -463,7 +477,9 @@ PAGES: tuple[PageSpec, ...] = (
     PageSpec("/faq", "faq.html", _faq),
     PageSpec("/kinda_roadmap", "roadmap.html", _roadmap),
     PageSpec("/cmdlist", "streamer-commands.html", _cmdlist),
-    PageSpec("/profile/mock_streamer", "profile.html", _profile),
+    PageSpec("/profile/mock_streamer", "profile.html", _profile()),
+    # Профиль бета-тестера: бейдж «β» (ранг twitchtracker ещё не подтянулся — кнопка без «Rank #»).
+    PageSpec("/profile/beta_streamer", "profile.html", _profile(in_beta_test=True, tt_rank=None)),
     PageSpec("/pants", "pants_global.html", _user_only),
     PageSpec("/pants/collection/mock_chatter", "pants_collection.html", _pants_collection),
     PageSpec("/pants/collection/nobody", "pants_collection_404.html", _pants_collection_404),
@@ -605,7 +621,9 @@ PAGE_MARKERS: dict[str, tuple[str, ...]] = {
         "Мем-магнат",
         "achievement-level",
         "data-ach-scroll",
+        "Rank #42",
     ),
+    "/profile/beta_streamer": ("Бета-тестер сервиса", "TwitchTracker</button>"),
 }
 
 

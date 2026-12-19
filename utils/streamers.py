@@ -15,6 +15,7 @@ from database.models import (
 from schemas.enums import MemealertsDepositStatus
 from services.cache import Cache
 from twitch.client.twitch import Twitch
+from utils.misc import utc_now_naive
 from utils.streamers_sort import compute_streamer_score
 
 # Окно «свежести» использования оверлеев: если последнее обращение к оверлею было
@@ -39,10 +40,13 @@ def _parse_tristate(value: str | None) -> TriState:
     return None
 
 
-def _is_overlay_used_recently(overlays_last_usage: datetime | None, *, now: datetime | None = None) -> bool:
+def is_overlay_used_recently(overlays_last_usage: datetime | None, *, now: datetime | None = None) -> bool:
+    """Обращался ли стример к оверлеям за ``OVERLAY_USAGE_FRESHNESS`` (каталог и профиль).
+
+    ``overlays_last_usage`` пишет база (``func.now()``), сверяем с тем же наивным UTC."""
     if overlays_last_usage is None:
         return False
-    now = now or datetime.now()
+    now = now or utc_now_naive()
     return (now - overlays_last_usage) < OVERLAY_USAGE_FRESHNESS
 
 
@@ -237,10 +241,10 @@ async def get_streamers_list(
     res = [row._asdict() for row in (await db.execute(_build_select_query())).all()]
 
     online_streams = await _resolve_online_streams(res, twitch, cache)
-    now = datetime.now()
+    now = utc_now_naive()
     for row in res:
         row["is_live"] = row["username"] in online_streams
-        row["overlay_used_recently"] = _is_overlay_used_recently(row["overlays_last_usage"], now=now)
+        row["overlay_used_recently"] = is_overlay_used_recently(row["overlays_last_usage"], now=now)
         row["score"] = compute_streamer_score(row)
         row["role"] = _resolve_role(row)
         row["avatar_url"] = row.get("avatar_url")[::-1].replace("003x003", "07x07", 1)[::-1]

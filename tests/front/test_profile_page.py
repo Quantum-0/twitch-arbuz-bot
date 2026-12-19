@@ -53,8 +53,7 @@ async def test_no_panel_without_achievements(front_page: Page, front_server_url:
 
     # Каталог всегда с ачивками; пустой вариант проверяем рендером шаблона
     # с achievements=[] (тег script у панели unconditional — его не трогаем).
-    context = _profile(front_server_url)
-    context["profile_user"].achievements = []
+    context = _profile(achievements=[])(front_server_url)
     html = TEMPLATES_ENV.get_template("profile.html").render(**context)
     assert "profile-achievements-strip" not in html
     assert ">Достижения<" not in html

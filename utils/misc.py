@@ -2,6 +2,7 @@ import asyncio
 import logging
 import re
 from collections.abc import Awaitable
+from datetime import UTC, datetime
 from typing import Any, TypeVar, cast
 
 import sqlalchemy as sa
@@ -17,6 +18,13 @@ logger = logging.getLogger(__name__)
 
 USERS_COUNT_CACHE_KEY = "landing:users_count"
 USERS_COUNT_CACHE_TTL = 3600
+
+
+def utc_now_naive() -> datetime:
+    """Текущее время в UTC без таймзоны — в таком виде хранятся наивные DateTime-колонки
+    (``func.now()`` / ``utcnow()``). Локальным ``datetime.now()`` с ними сравнивать нельзя:
+    вне UTC-контейнера отличие равно сдвигу часового пояса."""
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 def plural_ru(count: int, forms: tuple[str, str, str]) -> str:

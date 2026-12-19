@@ -36,6 +36,7 @@ from services.stream_notifications import StreamNotificationsService
 from services.telegram_oidc import TelegramLoginService
 from services.tts import TTSService
 from services.twitch_token_service import TwitchTokenService
+from services.twitchtracker import TwitchTrackerRankService
 from twitch.chat.bot import ChatBot
 from twitch.client.twitch import Twitch
 
@@ -99,6 +100,11 @@ class Container(containers.DeclarativeContainer):
         Cache,
         redis=redis,
         binary_redis=binary_redis,
+    )
+    # Ранг twitchtracker для профиля: кэш + фоновое обновление, рендер не ждёт.
+    twitchtracker = providers.Singleton(
+        TwitchTrackerRankService,
+        cache=cache,
     )
     bans = providers.Singleton(
         BanService,

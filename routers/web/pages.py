@@ -1,12 +1,10 @@
 import html
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
 from typing import Annotated, Any
 
-import aiohttp
 import sqlalchemy as sa
 from dependency_injector.wiring import Provide, inject
 from fastapi import APIRouter, HTTPException, Query, Security
@@ -25,6 +23,7 @@ from dependencies import get_db
 from routers.security_helpers import admin_auth, staff_auth, user_auth, user_auth_optional
 from routers.web.overlays import get_temp_commands
 from schemas.enums import ChatterRole, TTSTrigger
+from schemas.profile import ProfileLinksView, ProfileSettingsView, ProfileView
 from services import cache_reset
 from services.achievements import AchievementsService
 from services.bans import BanService
@@ -32,6 +31,7 @@ from services.cache import Cache
 from services.pants import PantsService, is_twitch_login, resolve_collection_owner
 from services.riot_integration import RiotIntegrationService
 from services.twitch_rewards import read_cached_rewards
+from services.twitchtracker import TwitchTrackerRankService
 from twitch.chat.bot import ChatBot
 from twitch.chat.commands.riot import RIOT_COMMAND_NAMES
 from twitch.client.twitch import Twitch
@@ -39,6 +39,7 @@ from twitch.state_manager import StateManager
 from utils.misc import get_users_count
 from utils.overlay_secret import ensure_overlay_secret
 from utils.reference_moderation import MIN_REFERENCE_FOLLOWERS, ensure_reference_moderator, is_reference_admin
+from utils.streamers import is_overlay_used_recently
 from utils.telegram import TG_CLIPS_BETA_USERS
 from utils.template_globals import register_template_globals
 from utils.tts import get_tts_settings
@@ -753,6 +754,34 @@ async def read_faq(request: Request):
     return templates.TemplateResponse("faq.html", {"request": request, "faq_sections": FAQ_SECTIONS})
 
 
+# Кэш данных профиля из Helix (онлайн-статус, число фолловеров): JSON-строки в Redis.
+_PROFILE_TWITCH_TTL_S = 120
+
+
+async def _cached_str(cache: Cache, key: str, fetch: Callable[[], Awaitable[str]]) -> str:
+    cached = await cache.get_str(key)
+    if cached is not None:
+        return cached
+    value = await fetch()
+    await cache.set_str(key, value, ttl=_PROFILE_TWITCH_TTL_S)
+    return value
+
+
+async def _profile_is_live(cache: Cache, twitch: Twitch, twitch_id: str, login: str) -> bool:
+    async def fetch() -> str:
+        streams = await twitch.get_streams([login])
+        return "1" if any(stream is not None for stream in streams.values()) else "0"
+
+    return await _cached_str(cache, f"profile:is_live:{twitch_id}", fetch) == "1"
+
+
+async def _profile_followers_count(cache: Cache, twitch: Twitch, profile_user: User) -> int:
+    async def fetch() -> str:
+        return str(await twitch.get_followers_count(profile_user))
+
+    return int(await _cached_str(cache, f"profile:followers:{profile_user.twitch_id}", fetch))
+
+
 @router.get(
     "/profile/{profile_user:str}",
     response_class=HTMLResponse,
@@ -769,8 +798,12 @@ async def profile_page(
     cache: Annotated[Cache, Depends(Provide[Container.cache])],
     twitch: Annotated[Twitch, Depends(Provide[Container.twitch])],
     achievements: Annotated[AchievementsService, Depends(Provide[Container.achievements])],
+    twitchtracker: Annotated[TwitchTrackerRankService, Depends(Provide[Container.twitchtracker])],
     user: Annotated[User | None, Security(user_auth_optional)],
 ):
+    """Публичный профиль стримера. Внешние сервисы не держат отдачу страницы:
+    данные Helix — из 2-минутного кэша, ранг twitchtracker — только из кэша
+    (``services/twitchtracker.py`` подтягивает его в фоне)."""
     likes_count = (
         sa.select(sa.func.count(UserLike.from_user_id))
         .where(UserLike.to_user_id == User.id)
@@ -813,44 +846,57 @@ async def profile_page(
         else None
     )
     ai_stickers_enabled = profile_user_data.settings.ai_stickers_show_in_profile
-    await db.commit()
-    profile_user_dict = profile_user_data.__dict__
-    profile_user_dict["likes_count"] = profile_likes_count
-    profile_user_dict["likes_given_count"] = profile_likes_given_count
-    profile_user_dict["is_liked"] = profile_is_liked
-    streams = await cache.as_cached(twitch.get_streams, [profile_user_data])
-    followers_count = await cache.as_cached(twitch.get_followers_count, profile_user_data)
-    profile_followers_count = (
-        followers_count if followers_count is not None else (profile_user_data.followers_count or 0)
+    # Чтение из базы закончено, и сессия больше не нужна: закрываем её сразу, чтобы не
+    # держать соединение пула во время внешних вызовов и работы второй сессии (ачивки).
+    await db.close()
+
+    profile = ProfileView(
+        id=profile_user_data.id,
+        twitch_id=profile_user_data.twitch_id,
+        login_name=profile_user_data.login_name,
+        profile_image_url=profile_user_data.profile_image_url,
+        created_at=profile_user_data.created_at,
+        interacted_at=profile_user_data.interacted_at,
+        donated=profile_user_data.donated,
+        in_beta_test=profile_user_data.in_beta_test,
+        likes_count=profile_likes_count,
+        likes_given_count=profile_likes_given_count,
+        is_liked=bool(profile_is_liked),
+        is_live=await _profile_is_live(cache, twitch, profile_user_data.twitch_id, profile_user_data.login_name),
+        # None при промахе кэша — страница не ждёт twitchtracker, ранг доедет фоном.
+        tt_rank=await twitchtracker.get_rank(profile_user_data.login_name),
+        memealerts_enabled=profile_user_data.memealerts.memealerts_reward is not None,
+        overlays_used_recently=is_overlay_used_recently(profile_user_data.overlays_last_usage),
+        settings=ProfileSettingsView(
+            memealerts_link=profile_user_data.settings.memealerts_link or "",
+            enable_chat_bot=profile_user_data.settings.enable_chat_bot,
+            ai_sticker_reward_id=(
+                str(profile_user_data.settings.ai_sticker_reward_id)
+                if profile_user_data.settings.ai_sticker_reward_id is not None
+                else None
+            ),
+            enable_shoutout_on_raid=profile_user_data.settings.enable_shoutout_on_raid,
+        ),
+        links=ProfileLinksView(
+            tiktok=profile_user_data.links.tiktok,
+            youtube=profile_user_data.links.youtube,
+            telegram=profile_user_data.links.telegram,
+            discord=profile_user_data.links.discord,
+        ),
+        # Ленивый пересчёт по незамороженным источникам (лайки уже посчитаны выше)
+        # + список полученных для панели «Достижения» (новые — первыми).
+        achievements=await achievements.evaluate_and_get(
+            profile_user_data, profile_likes_given_count, profile_likes_count
+        ),
     )
-    profile_user_dict["is_live"] = set(streams.values()) != {None}
-    # TODO
-    # profile_user_dict["followers_count"] = followers_count
-    # AND SAVE TO DB
-    profile_user_dict["memealerts_enabled"] = profile_user_data.memealerts.memealerts_reward is not None
-    profile_user_dict["overlays_used_recently"] = profile_user_data.overlays_last_usage is not None and (
-        datetime.now() - profile_user_data.overlays_last_usage
-    ) < timedelta(days=14)
-    # Ачивки: ленивый пересчёт по незамороженным источникам (лайки уже посчитаны
-    # выше) + список полученных для панели «Достижения» (новые — первыми).
-    profile_user_dict["achievements"] = await achievements.evaluate_and_get(
-        profile_user_data, profile_likes_given_count, profile_likes_count
-    )
-    try:
-        async with aiohttp.ClientSession() as http_session:
-            async with http_session.get(
-                "https://twitchtracker.com/api/channels/summary/" + profile_user_data.login_name
-            ) as http_resp:
-                rank_data = await http_resp.json()
-                profile_user_dict["tt_rank"] = rank_data.get("rank")
-    except Exception:
-        logger.debug("TwitchTracker summary fetch failed", exc_info=True)
     return templates.TemplateResponse(
         "profile.html",
         {
             "user": user,
-            "profile_user": profile_user_dict,
-            "profile_followers_count": profile_followers_count,
+            "profile_user": profile,
+            # Живое число фолловеров из Helix; в БД у пользователя — значение на момент регистрации.
+            # TODO: сохранять живое число в User.followers_count (см. TODO.md, followers_count refresh)
+            "profile_followers_count": await _profile_followers_count(cache, twitch, profile_user_data),
             "request": request,
             "ai_stickers_enabled": ai_stickers_enabled,
             "reference": reference,

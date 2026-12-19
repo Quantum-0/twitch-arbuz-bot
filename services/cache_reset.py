@@ -78,12 +78,14 @@ GROUPS: tuple[CacheGroup, ...] = (
         title="Ответы API Twitch и Steam",
         description=(
             "Кэш ответов внешних API: токен приложения, награды канала, онлайн-стримы,"
-            " данные профиля, признаки утилит Steam"
+            " данные профиля (онлайн-статус, фолловеры), признаки утилит Steam"
         ),
         patterns=(
             "cache:as_cached:*",
             "cache:twitch:*",
             "cache:online_streams",
+            "cache:profile:is_live:*",
+            "cache:profile:followers:*",
             "twitch:app_access_token",
             "cache:steam:*",
         ),
@@ -91,8 +93,11 @@ GROUPS: tuple[CacheGroup, ...] = (
     CacheGroup(
         id=AdminCacheGroupId.WEB_CACHE,
         title="Кэш страниц",
-        description="Кэш страниц сайта: баны пользователей, временные команды оверлеев, счётчик лендинга",
-        patterns=("cache:bans:*", "cache:overlay_cmds:*", "cache:landing:*"),
+        description=(
+            "Кэш страниц сайта: баны пользователей, временные команды оверлеев, счётчик лендинга,"
+            " ранг twitchtracker в профиле"
+        ),
+        patterns=("cache:bans:*", "cache:overlay_cmds:*", "cache:landing:*", "cache:profile:tt_rank:*"),
     ),
     CacheGroup(
         id=AdminCacheGroupId.RATE_LIMITS,

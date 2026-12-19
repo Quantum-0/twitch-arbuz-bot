@@ -18,10 +18,17 @@ GROUP_KEYS: dict[G, tuple[str, ...]] = {
     G.TWITCH_API: (
         "cache:as_cached:get_streams:abc",
         "cache:twitch:rewards:123",
+        "cache:profile:is_live:123",
+        "cache:profile:followers:123",
         "twitch:app_access_token",
         "cache:steam:app_is_utility:42",
     ),
-    G.WEB_CACHE: ("cache:bans:u:123", "cache:overlay_cmds:5:hi", "cache:landing:users_count"),
+    G.WEB_CACHE: (
+        "cache:bans:u:123",
+        "cache:overlay_cmds:5:hi",
+        "cache:landing:users_count",
+        "cache:profile:tt_rank:streamer",
+    ),
     G.RATE_LIMITS: (
         "rate_limit:custom_cmds:5:hi",
         "cache:shoutout:cd:123",
