@@ -390,6 +390,15 @@ async def test_unlurk_after_lurk_command(state_manager, send_message_mock, monke
     assert await state_manager.get_state(channel="streamer", user="ВАСЯ", command="lurk") is None
 
 
+async def test_unlurk_handler_follows_lurk_flag(state_manager, send_message_mock, monkeypatch):
+    """Тумблер enable_lurk управляет и авто-«с возвращением»: раньше хендлер был включён всегда."""
+    monkeypatch.setattr("container_runtime.get_container", lambda: SimpleNamespace(chat_bot=lambda: object()))
+    handler = UnlurkHandler(sm=state_manager, send_message=send_message_mock)
+
+    assert handler.is_enabled(SimpleNamespace(enable_lurk=True)) is True
+    assert handler.is_enabled(SimpleNamespace(enable_lurk=False)) is False
+
+
 async def test_pyramid_is_candidate_always_false(state_manager, send_message_mock):
     """PyramidHandler выключен хардкодом — кандидатом быть не может."""
     handler = PyramidHandler(sm=state_manager, send_message=send_message_mock)

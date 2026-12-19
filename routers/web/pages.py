@@ -1147,7 +1147,7 @@ async def command_list_page(
     )
     streamer_user = result.scalar_one_or_none()
     if not streamer_user:
-        return HTTPException(404, "Streamer not found")
+        raise HTTPException(404, "Streamer not found")
     commands = await chat_bot.get_commands(streamer_user)
     # Дисклеймер Riot (docs/riot-api.md, 3.2) — только каналам, у которых в списке
     # есть Riot-команды: они попадают в список лишь участникам закрытой беты.

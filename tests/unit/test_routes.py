@@ -334,6 +334,31 @@ async def test_cmdlist_omits_riot_commands_outside_beta(client, user_auth_mock, 
 
 
 @pytest.mark.asyncio
+async def test_cmdlist_unknown_streamer_is_404(client, user_auth_mock):
+    """Незнакомый логин — настоящий 404: раньше HTTPException возвращался из ручки и уезжал с кодом 200."""
+    import inspect
+    from types import SimpleNamespace
+
+    from main import app
+    from routers.web.pages import command_list_page
+
+    sig = inspect.signature(command_list_page)
+    overrides = {
+        sig.parameters["chat_bot"].annotation.__metadata__[0].dependency: SimpleNamespace(get_commands=None),
+        sig.parameters["cache"].annotation.__metadata__[0].dependency: SimpleNamespace(),
+    }
+    for dependency, value in overrides.items():
+        app.dependency_overrides[dependency] = _override(value)
+    try:
+        resp = await client.get("/cmdlist", params={"streamer": "ghost"})
+    finally:
+        for dependency in overrides:
+            app.dependency_overrides.pop(dependency, None)
+
+    assert resp.status_code == 404
+
+
+@pytest.mark.asyncio
 async def test_todo(client, user_auth_mock):
     resp = await client.get("/kinda_roadmap")
     assert resp.status_code == 200

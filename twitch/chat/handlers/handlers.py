@@ -282,7 +282,9 @@ class UnlurkHandler(CommonMessagesHandler):
         super().__init__(sm, send_message, db_session_factory)
 
     def is_enabled(self, streamer_settings: TwitchUserSettings) -> bool:
-        return True or streamer_settings.enable_lurk
+        # Тот же тумблер, что и у команды !lurk: выключенный лурк не приветствует
+        # вернувшихся («с возвращением») — иначе фича «выключена», а бот пишет.
+        return streamer_settings.enable_lurk
 
     async def is_candidate(self, message: ChatMessageWebhookEventSchema) -> bool:
         # Триггер — любое сообщение от юзера в лурке: без лурк-стейта handler

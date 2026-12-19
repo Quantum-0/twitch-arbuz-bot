@@ -309,7 +309,7 @@ def _cmdlist(base_url: str) -> dict[str, Any]:
 def _profile(base_url: str) -> dict[str, Any]:
     """Публичный профиль с ачивками: панель «Достижения» (server-side render).
 
-    ``is_beta_tester``/``tt_rank`` и прочие вычисляемые ключи передаём явно —
+    ``in_beta_test``/``tt_rank`` и прочие вычисляемые ключи передаём явно —
     в проде их кладёт ``profile_page`` в dict из ORM ``__dict__``, а
     StrictUndefined роняет рендер при пропуске.
     """
@@ -324,7 +324,7 @@ def _profile(base_url: str) -> dict[str, Any]:
         likes_given_count=5,
         is_liked=False,
         is_live=False,
-        is_beta_tester=False,
+        in_beta_test=False,
         tt_rank=42,
         memealerts_enabled=True,
         overlays_used_recently=True,

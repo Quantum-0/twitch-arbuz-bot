@@ -310,7 +310,8 @@ class TwitchUserSettings(Base):
         Boolean, default=False, server_default="false", nullable=False
     )
 
-    allow_shared_chat: Mapped[bool] = mapped_column(Boolean, default=True, server_default=false(), nullable=False)
+    # Серверный дефолт — true, как в миграции, добавившей колонку (b7b5e3d6f5a1), и как Python-дефолт.
+    allow_shared_chat: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true(), nullable=False)
     chatbot_default_target_behaviour: Mapped[str] = mapped_column(
         String,
         default="tip",
