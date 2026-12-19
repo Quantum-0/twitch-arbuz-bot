@@ -5,7 +5,13 @@ from database.models import User
 
 # Регистрация фикстур БД/клиента: без явного импорта модулей pytest их не видит,
 # и все роут-тесты падают с "fixture 'client' not found".
-from tests.unit.fixtures.client_fixtures import client, session_override, test_user_cookie, user_auth_mock  # noqa: F401
+from tests.unit.fixtures.client_fixtures import (  # noqa: F401
+    auth_side_effects_override,
+    client,
+    session_override,
+    test_user_cookie,
+    user_auth_mock,
+)
 from tests.unit.fixtures.database_fixtures import (  # noqa: F401
     db_session,
     migrations,

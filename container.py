@@ -37,6 +37,7 @@ from services.telegram_oidc import TelegramLoginService
 from services.tts import TTSService
 from services.twitch_token_service import TwitchTokenService
 from services.twitchtracker import TwitchTrackerRankService
+from services.user_activity import UserActivityService
 from twitch.chat.bot import ChatBot
 from twitch.client.twitch import Twitch
 
@@ -110,6 +111,11 @@ class Container(containers.DeclarativeContainer):
         BanService,
         db_session_factory=db_session_factory,
         cache=cache,
+    )
+    # Отметка interacted_at (фоновая, с троттлингом) — зависимость авторизации.
+    user_interactions = providers.Singleton(
+        UserActivityService,
+        db_session_factory=db_session_factory,
     )
     statistics = providers.Singleton(
         StatisticsService,

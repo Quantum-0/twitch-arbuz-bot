@@ -1,34 +1,30 @@
-import asyncio
 import hashlib
 import hmac
 import logging
 import secrets
-from typing import Annotated
+from collections.abc import Callable, Coroutine
+from typing import Annotated, Any
 from uuid import UUID
 
 import sqlalchemy as sa
 from fastapi import Depends, Header, HTTPException, Query, Security
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from opentelemetry import trace
-from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import joinedload
 from starlette import status
 from starlette.requests import Request
 
 from config import settings
 from container_runtime import get_container
-from database.database import AsyncSessionLocal
 from database.models import User
 from dependencies import get_db
 from exceptions import UserBannedError
 from services.bans import BanService
 from services.follow_check import refresh_followed_to_admin
+from services.users import load_user
+from utils.observability import error_throttled, spawn_logged_task
 from utils.overlay_secret import ensure_overlay_secret, overlay_secret_matches
 from utils.staff import is_staff
-
-INTERACTION_UPDATE_INTERVAL_SECONDS = 15
-INTERACTION_UPDATE_LOCK_TIMEOUT_MS = 50
 
 # Login создателя бота — для него скипаем проверку зафолловленности (отладка).
 ADMIN_LOGIN = "quantum075"
@@ -37,52 +33,47 @@ logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
 
 
-def _get_bans_service() -> BanService | None:
-    """BanService без требования инициализации контейнера ( юнит-тесты без DI)."""
-    try:
-        return get_container().bans()
-    except Exception:
-        return None
+def get_bans_service() -> BanService:
+    """BanService из контейнера — точка подмены для тестов.
+
+    Без инициализированного контейнера исключение наружу: проверка бана не должна
+    молча превращаться в «не забанен».
+    """
+    return get_container().bans()
 
 
-async def _ensure_not_banned(user: User) -> None:
-    """Редирект-блок забаненного стримера (global-бан с фичей ``site``).
+def get_user_interactor() -> Callable[[str], Coroutine[Any, Any, None]]:
+    """Отметка ``interacted_at`` (``services/user_activity.py``)."""
+    return get_container().user_interactions().touch
+
+
+def get_follow_checker() -> Callable[[int], Coroutine[Any, Any, None]]:
+    """Фоновая перепроверка зафолловленности на создателя бота."""
+    return refresh_followed_to_admin
+
+
+DbSession = Annotated[AsyncSession, Depends(get_db)]
+Bans = Annotated[BanService, Depends(get_bans_service)]
+UserInteractor = Annotated[Callable[[str], Coroutine[Any, Any, None]], Depends(get_user_interactor)]
+FollowChecker = Annotated[Callable[[int], Coroutine[Any, Any, None]], Depends(get_follow_checker)]
+
+
+async def _ensure_not_banned(bans: BanService, user: User) -> None:
+    """Редирект-блок забаненного стримера (global-бан с фичей ``site``) — fail-closed.
 
     Вызывается из user_auth / user_auth_optional после загрузки пользователя.
     HTML-запросы обработчик в main.py редиректит на /banned, API получают 403.
+    Сбой самой проверки (БД недоступна; сбой Redis гасится кэшем бан-сервиса) —
+    503: без уверенности «не забанен» сайт не открываем (docs/bans.md).
     """
-    bans = _get_bans_service()
-    if bans is None:
-        return
     try:
         if await bans.is_site_banned(user.twitch_id):
             raise UserBannedError(user.twitch_id)
     except UserBannedError:
         raise
     except Exception:
-        # Проверка бана не должна валить авторизацию целиком (Redis/БД сбои).
-        logger.exception("Ban check failed for user %s, allowing request", user.twitch_id)
-
-
-@tracer.start_as_current_span("Updating user's interacted_at")
-async def touch_user_interaction(user_id: str) -> None:
-    """Best-effort update of last user interaction without blocking request flow."""
-    async with AsyncSessionLocal() as touch_db:
-        try:
-            await touch_db.execute(sa.text(f"SET LOCAL lock_timeout = '{INTERACTION_UPDATE_LOCK_TIMEOUT_MS}ms'"))
-            await touch_db.execute(
-                sa.update(User)
-                .where(User.twitch_id == user_id)
-                # .where(
-                #     User.interacted_at
-                #     < sa.func.now()
-                #     - sa.text(f"INTERVAL '{INTERACTION_UPDATE_INTERVAL_SECONDS} seconds'")
-                # )
-                .values(interacted_at=sa.func.now())
-            )
-            await touch_db.commit()
-        except DBAPIError:
-            await touch_db.rollback()
+        error_throttled(logger, "auth:ban_check", "Ban check failed for user %s, rejecting request", user.twitch_id)
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Ban check unavailable") from None
 
 
 @tracer.start_as_current_span("Twitch signature verification")
@@ -108,50 +99,61 @@ async def verify_eventsub_signature(
     return msg_type
 
 
-@tracer.start_as_current_span("User Authentification")
-async def user_auth(
-    request: Request,
-    db: Annotated[AsyncSession, Depends(get_db)],
-) -> User:
-    user_id: str | None
-    if not request.session or not (user_id := request.session.get("user_id")):
-        raise HTTPException(status_code=401, detail="Not authorized")
-    result = await db.execute(
-        sa.select(User)
-        .where(User.twitch_id == user_id)
-        .options(
-            joinedload(User.settings),
-            joinedload(User.memealerts),
-            joinedload(User.links),
-            joinedload(User.tts),
-            joinedload(User.telegram),
-            joinedload(User.riot),
-        )
-    )
-    user: User | None = result.scalar_one_or_none()  # type: ignore
-    if not user:
-        raise HTTPException(status_code=403, detail="User not found")
+def _session_user_id(request: Request) -> str | None:
+    return request.session.get("user_id") if request.session else None
 
-    await _ensure_not_banned(user)
 
+def _set_span_attributes(attributes: dict[str, Any]) -> None:
     current_span = trace.get_current_span()
     if current_span.is_recording():
-        current_span.set_attribute("auth.authorized", True)
-        current_span.set_attribute("auth.user_id", user.id)
-        current_span.set_attribute("auth.twitch_id", user.twitch_id)
-        current_span.set_attribute("auth.twitch_name", user.login_name)
+        for name, value in attributes.items():
+            current_span.set_attribute(name, value)
 
-    asyncio.create_task(touch_user_interaction(user_id))
+
+async def _authorize(
+    user_id: str,
+    user: User,
+    bans: BanService,
+    touch: Callable[[str], Coroutine[Any, Any, None]],
+    check_follow: Callable[[int], Coroutine[Any, Any, None]],
+) -> None:
+    """Общая часть user_auth / user_auth_optional: бан-гейт, атрибуты span'а, фоновые эффекты."""
+    await _ensure_not_banned(bans, user)
+    _set_span_attributes(
+        {
+            "auth.authorized": True,
+            "auth.user_id": user.id,
+            "auth.twitch_id": user.twitch_id,
+            "auth.twitch_name": user.login_name,
+        }
+    )
+
+    spawn_logged_task(touch(user_id), name="touch_user_interaction")
 
     # Фоновая перепроверка зафолловленности на создателя бота (не админ).
     # Throttle 30 мин — внутри refresh_followed_to_admin через Redis-ключ.
     if user.login_name != ADMIN_LOGIN:
-        asyncio.create_task(refresh_followed_to_admin(user.id))
+        spawn_logged_task(check_follow(user.id), name="refresh_followed_to_admin")
 
-    # FIX:
-    # sqlalchemy.exc.InterfaceError: (sqlalchemy.dialects.postgresql.asyncpg.InterfaceError) <class 'asyncpg.exceptions._base.InterfaceError'> cannot call Transaction.rollback(): the underlying connection is closed
-    await db.commit()
 
+# Транзакцию прочитанного пользователя зависимость не закрывает: граница — у хендлера
+# и get_db. Коммит здесь был обходом «Transaction.rollback(): connection is closed»
+# (коммит 4e04d2e); с pool_pre_ping / pool_recycle пула он не нужен.
+@tracer.start_as_current_span("User Authentification")
+async def user_auth(
+    request: Request,
+    db: DbSession,
+    bans: Bans,
+    touch: UserInteractor,
+    check_follow: FollowChecker,
+) -> User:
+    user_id = _session_user_id(request)
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Not authorized")
+    user = await load_user(db, user_id)
+    if user is None:
+        raise HTTPException(status_code=403, detail="User not found")
+    await _authorize(user_id, user, bans, touch, check_follow)
     return user
 
 
@@ -171,49 +173,20 @@ async def staff_auth(user: Annotated[User, Security(user_auth)]) -> User:
 @tracer.start_as_current_span("User Optional Authentification")
 async def user_auth_optional(
     request: Request,
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: DbSession,
+    bans: Bans,
+    touch: UserInteractor,
+    check_follow: FollowChecker,
 ) -> User | None:
-    user_id: str | None
-    if not request.session or not (user_id := request.session.get("user_id")):
+    user_id = _session_user_id(request)
+    if not user_id:
+        _set_span_attributes({"auth.authorized": False})
         return None
-    result = await db.execute(
-        sa.select(User)
-        .where(User.twitch_id == user_id)
-        .options(
-            joinedload(User.settings),
-            joinedload(User.memealerts),
-            joinedload(User.links),
-            joinedload(User.tts),
-            joinedload(User.telegram),
-            joinedload(User.riot),
-        )
-    )
-    user: User | None = result.scalar_one_or_none()  # type: ignore
-    if user:
-        await _ensure_not_banned(user)
-
-        current_span = trace.get_current_span()
-        if current_span.is_recording():
-            current_span.set_attribute("auth.authorized", True)
-            current_span.set_attribute("auth.user_id", user.id)
-            current_span.set_attribute("auth.twitch_id", user.twitch_id)
-            current_span.set_attribute("auth.twitch_name", user.login_name)
-
-        asyncio.create_task(touch_user_interaction(user_id))
-
-        # Фоновая перепроверка зафолловленности на создателя бота (не админ).
-        # Throttle 30 мин — внутри refresh_followed_to_admin через Redis-ключ.
-        if user.login_name != ADMIN_LOGIN:
-            asyncio.create_task(refresh_followed_to_admin(user.id))
-    else:
-        current_span = trace.get_current_span()
-        if current_span.is_recording():
-            current_span.set_attribute("auth.authorized", False)
-
-    # FIX:
-    # sqlalchemy.exc.InterfaceError: (sqlalchemy.dialects.postgresql.asyncpg.InterfaceError) <class 'asyncpg.exceptions._base.InterfaceError'>: cannot call Transaction.rollback(): the underlying connection is closed
-    await db.commit()
-
+    user = await load_user(db, user_id)
+    if user is None:
+        _set_span_attributes({"auth.authorized": False})
+        return None
+    await _authorize(user_id, user, bans, touch, check_follow)
     return user
 
 

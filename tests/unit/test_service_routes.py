@@ -287,15 +287,11 @@ class TestBackgroundTaskNoLeak:
     async def test_callback_task_not_leaked(self):
         """Все фоновые задачи тестов завершены (нет зависших корутин).
 
-        Исключение — touch_user_interaction: продовый fire-and-forget из
-        user_auth (security_helpers.py: asyncio.create_task). У задачи свой
-        жизненный цикл (дожидается ответа БД и завершается), она не является
-        утечкой теста — но без исключения тест гоняется с её DB-запросом и
-        флакается под нагрузкой."""
+        Фоновые эффекты user_auth в тестах подменены no-op'ами
+        (client_fixtures.auth_side_effects_override) — исключений нет: реальные
+        задачи авторизации не доживают до этого теста."""
+        # Мгновенные no-op задачи авторизации завершаются за одну итерацию loop.
+        await asyncio.sleep(0)
         me = asyncio.current_task()
-        pending = [
-            t
-            for t in asyncio.all_tasks()
-            if t is not me and not t.done() and getattr(t.get_coro(), "__name__", "") != "touch_user_interaction"
-        ]
+        pending = [t for t in asyncio.all_tasks() if t is not me and not t.done()]
         assert pending == []

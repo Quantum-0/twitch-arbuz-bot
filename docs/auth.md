@@ -25,8 +25,20 @@
 
 ## Уровни доступа (`routers/security_helpers.py`)
 
-- `user_auth` — залогиненный; `user_auth_optional` — аноним или юзер.
-  Оба проверяют site-бан (см. `docs/bans.md`).
+- `user_auth` — залогиненный; `user_auth_optional` — аноним или юзер. Общий код —
+  `_authorize` (бан-гейт, атрибуты span'а, фоновые эффекты); пользователь грузится
+  одним загрузчиком `services/users.py:load_user` со связями `USER_RELATIONS`
+  (остальные копии такого запроса сводятся туда по мере рефакторинга). Оба
+  проверяют site-бан (см. `docs/bans.md`).
+- Подзависимости — точки подмены в тестах (`dependency_overrides`, фикстура
+  `auth_side_effects_override`): `get_bans_service`, `get_user_interactor`,
+  `get_follow_checker`. Catch-all «ради тестов без контейнера» нет.
+- Фоновые эффекты авторизованного запроса — через `spawn_logged_task`: отметка
+  `interacted_at` (`services/user_activity.py`: троттлинг 15 с — UPDATE только
+  если с прошлой отметки прошло больше; порог и запись — в часах БД, зона сессии
+  на проде MSK — порог от приложения в UTC давал бы окно ~3 ч) и перепроверка
+  `followed_to_admin` (троттл 30 мин по Redis). Транзакцию зависимости не
+  коммитят: граница — у хендлера и `get_db`.
 - `staff_auth` — модераторы/админ: `utils/staff.py:is_staff` (тот же список
   логинов, что у модерации референсов). Видны «Сервер», «Модерация», бейджи.
 - `admin_auth` — HTTP Basic, только админ (`ADMIN_LOGIN = quantum075`).
@@ -49,4 +61,5 @@
   `docs/riot.md`).
 
 Ключевые файлы: `routers/web/service_routes.py`, `routers/security_helpers.py`,
+`services/users.py`, `services/user_activity.py`,
 `services/twitch_token_service.py`, `database/models.py` (User, EncryptedString).
