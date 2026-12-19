@@ -172,8 +172,9 @@ sub_type)` (`asyncio.create_task` — сбой TG не влияет на 204-о�
 
 - Один реальный отзыв порождает **несколько** revocation-callback'ов
   (chat.message + redemption.add + ...) → дедуп: атомарный (SET NX EX) Redis-ключ
-  `revocation_notified:{user_id}`, TTL 24 ч (через `Cache.set_str_nx`, фактический
-  ключ в Redis — с префиксом `cache:`; при недоступном Redis дедуп пропускается).
+  `revocation_notified:{user_id}`, TTL 24 ч (через `Cache.set_str_nx` с `fail_open=True`,
+  фактический ключ в Redis — с префиксом `cache:`; при недоступном Redis дедуп пропускается:
+  дубль уведомления допустим, потеря — нет).
 - Сообщение уходит в личный чат: `telegram_user_id`; нет привязки — тихий выход.
 - `request_id = revocation:{user_id}` (без `/`); результат доставки не
   обрабатывается (`handle_telegram_result` его игнорирует — message_id
@@ -212,7 +213,8 @@ Twitch. Две причины: юзер включил у награды «ав�
 2. Уведомление в личный чат (`telegram_user_id`): «…бот не мог подтверждать и
    возвращать баллы… Мы выключили эту галочку сами…». Дедуп — атомарный
    Redis-ключ `reward_autofulfill_notified:{twitch_id}:{reward_id}` (TTL 24 ч,
-   `Cache.set_str_nx`); нет привязки — только фикс, без сообщения.
+   `Cache.set_str_nx` с `fail_open=True` — при недоступном Redis уведомление всё равно
+   уходит); нет привязки — только фикс, без сообщения.
    `request_id = reward_autofulfill:{twitch_id}` — результат доставки
    не обрабатывается.
 

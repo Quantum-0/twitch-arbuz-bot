@@ -2,6 +2,7 @@ import logging
 
 from fastapi import Header, HTTPException, Request, Security
 from pydantic import BaseModel, ValidationError
+from redis.exceptions import RedisError
 
 from routers.security_helpers import verify_eventsub_signature
 from schemas.api import StatsType
@@ -17,9 +18,25 @@ from schemas.twitch import (
     SubscriptionMessageWebhookSchema,
     TwitchChallengeSchema,
 )
+from services.cache import Cache
 from services.live_metrics import live_metrics
 
 logger = logging.getLogger(__name__)
+
+
+async def enforce_rate_limit(cache: Cache, key: str, *, limit: int, window_s: int) -> bool:
+    """Лимит с отказом при сбое Redis: True — не превышен, False — превышен.
+
+    Ответ на превышение — у вызывающего: 429 либо мягкий ``{"status": "rate_limited"}``
+    с 200 для оверлеев OBS. Сбой Redis (любая ``RedisError``: обрыв, таймаут) — 503:
+    запрос не пропускаем, лимит нужен именно тогда, когда Redis барахлит. Ошибка не
+    от Redis (баг в кэше) остаётся 500 — она не маскируется под недоступный сервис.
+    """
+    try:
+        return await cache.check_rate_limit(key, limit, window_s)
+    except RedisError:
+        raise HTTPException(status_code=503, detail="Сервис временно недоступен, попробуйте позже") from None
+
 
 # 👇 маппинг типов события -> схема
 SCHEMA_BY_TYPE: dict[str, type[BaseModel]] = {

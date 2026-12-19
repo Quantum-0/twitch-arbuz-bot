@@ -87,11 +87,6 @@ class Container(containers.DeclarativeContainer):
         init_redis,
         redis_url=settings.redis.url,
     )
-    binary_redis = providers.Singleton(
-        init_redis,
-        binary=True,
-        redis_url=settings.redis.url,
-    )
     state_manager = providers.Singleton(
         RedisStateManager,
         redis=redis,
@@ -100,7 +95,6 @@ class Container(containers.DeclarativeContainer):
     cache = providers.Singleton(
         Cache,
         redis=redis,
-        binary_redis=binary_redis,
     )
     # Ранг twitchtracker для профиля: кэш + фоновое обновление, рендер не ждёт.
     twitchtracker = providers.Singleton(

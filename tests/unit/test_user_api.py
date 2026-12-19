@@ -16,6 +16,7 @@ import httpx
 import pytest
 from jwt import DecodeError
 from memealerts.types.exceptions import MATokenExpiredError
+from redis.exceptions import RedisError
 from twitchAPI.type import TwitchAPIException, TwitchResourceNotFound
 
 from main import app
@@ -150,8 +151,21 @@ async def test_slovotron_tip_sends_hint(client, test_user):
     assert resp.status_code == 204
     chat_bot.send_message.assert_awaited_once()
     assert chat_bot.send_message.await_args.args[1] == "!подсказка"
-    # Лимит кнопки не должен пропускать запрос при недоступном Redis.
-    assert cache.check_rate_limit.await_args.kwargs["no_error"] is False
+    # Лимит — на канал и конкретную кнопку; отказ при сбое Redis — test_slovotron_tip_redis_down.
+    cache.check_rate_limit.assert_awaited_once_with(f"slovotron_button:{test_user.twitch_id}:tip", 10, 60)
+
+
+async def test_slovotron_tip_redis_down(client, test_user):
+    """Redis недоступен — 503, а не пропуск поверх лимита: сообщение в чат не уходит."""
+    chat_bot = Mock(send_message=AsyncMock())
+    cache = SimpleNamespace(check_rate_limit=AsyncMock(side_effect=RedisError("down")))
+    with provide_overrides(slovotron_tip, {"chat_bot": chat_bot, "cache": cache}):
+        resp = await client.post(
+            "/api/user/slovotron/tip", params={"channel": test_user.login_name}, headers=OWN_SECRET_HEADERS
+        )
+
+    assert resp.status_code == 503
+    chat_bot.send_message.assert_not_awaited()
 
 
 async def test_slovotron_restart_sends_command(client, test_user):

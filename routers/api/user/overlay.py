@@ -14,6 +14,7 @@ from starlette.responses import JSONResponse
 from container import Container
 from database.models import User
 from dependencies import get_db
+from routers.helpers import enforce_rate_limit
 from routers.security_helpers import user_auth, verify_overlay_secret
 from services.cache import Cache
 from utils.overlay_secret import reset_overlay_secret
@@ -59,7 +60,7 @@ async def register_custom_command(
     await verify_overlay_secret(db, user, secret_header)
 
     # Rate-limit: не чаще 1 запроса в 30с на channel_id+name.
-    if not await cache.check_rate_limit(f"custom_cmds:{payload.channel_id}:{payload.name}", limit=1, window_s=30):
+    if not await enforce_rate_limit(cache, f"custom_cmds:{payload.channel_id}:{payload.name}", limit=1, window_s=30):
         return JSONResponse({"status": "rate_limited"}, 200)
 
     key = f"overlay_cmds:{payload.channel_id}:{payload.name}"

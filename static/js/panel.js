@@ -31,7 +31,10 @@ async function fetchNotify(endpoint, options, fallbackTitle) {
     try {
         const res = await fetch(endpoint, { credentials: "same-origin", ...options });
         const data = await res.json();
-        showNotification(data.title || fallbackTitle, data.message, !res.ok);
+        // Ошибки HTTPException приходят как {detail} (401/403, 503 при сбое Redis) — на неудачном
+        // ответе показываем и его; в успешном поле detail не ожидается.
+        const message = res.ok ? data.message : (data.message || data.detail);
+        showNotification(data.title || fallbackTitle, message, !res.ok);
         return { ok: res.ok, data };
     } catch (e) {
         showNotification("Ошибка", e.message, true);

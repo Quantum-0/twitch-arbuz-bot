@@ -291,6 +291,62 @@ class FakeRedis:
         self.closed = True
 
 
+class _BrokenPipeline(FakePipeline):
+    """Pipeline недоступного Redis: как в redis-py, ошибка проявляется на ``execute()``,
+    а не при создании."""
+
+    def __init__(self, exc: Exception, redis: FakeRedis) -> None:
+        super().__init__(redis)
+        self._exc = exc
+
+    async def execute(self) -> list[Any]:
+        raise self._exc
+
+
+class BrokenRedis(FakeRedis):
+    """Недоступный Redis: все команды, которыми пользуется ``Cache`` (строки, множества,
+    удаление, ``INCR``/``EXPIRE`` лимитов, ``SCAN``), бросают — так проверяют поведение
+    кэша и лимитов при сбое. ``pipeline()`` возвращается, падает на ``execute()``."""
+
+    def __init__(self, exc: Exception) -> None:
+        super().__init__()
+        self._exc = exc
+
+    async def get(self, name: str) -> str | None:  # noqa: ARG002
+        raise self._exc
+
+    async def mget(self, keys: Any, *args: str) -> list[str | None]:  # noqa: ARG002
+        raise self._exc
+
+    async def set(self, *args: Any, **kwargs: Any) -> bool | None:  # noqa: ARG002
+        raise self._exc
+
+    async def setex(self, name: str, seconds: int, value: str) -> None:  # noqa: ARG002
+        raise self._exc
+
+    async def smembers(self, name: str) -> set[str]:  # noqa: ARG002
+        raise self._exc
+
+    async def delete(self, *names: str) -> int:  # noqa: ARG002
+        raise self._exc
+
+    async def incr(self, name: str) -> int:  # noqa: ARG002
+        raise self._exc
+
+    async def expire(self, name: str, seconds: int) -> bool:  # noqa: ARG002
+        raise self._exc
+
+    async def ttl(self, name: str) -> int:  # noqa: ARG002
+        raise self._exc
+
+    async def scan_iter(self, match: str | None = None, count: int | None = None) -> AsyncIterator[str]:  # noqa: ARG002
+        raise self._exc
+        yield ""  # делает метод асинхронным генератором, как у FakeRedis (недостижимо)
+
+    def pipeline(self, transaction: bool = False) -> FakePipeline:  # noqa: ARG002
+        return _BrokenPipeline(self._exc, self)
+
+
 class _ClosedGuardProxy:
     """Прозрачный прокси над сессией: любой доступ после выхода из контекст-менеджера
     фабрики — ошибка. Ловит реюз закрытой сессии вне её ``async with``-блока

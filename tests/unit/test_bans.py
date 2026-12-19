@@ -291,7 +291,7 @@ async def test_get_site_ban(ban_service):
 @pytest.fixture
 def fake_cache() -> tuple[Cache, FakeRedis]:
     fake = FakeRedis()
-    cache = Cache(redis=fake, binary_redis=fake)
+    cache = Cache(redis=fake)
     return cache, fake
 
 

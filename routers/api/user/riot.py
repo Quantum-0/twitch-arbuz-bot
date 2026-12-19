@@ -18,6 +18,7 @@ from config import settings
 from container import Container
 from database.models import User
 from dependencies import get_db
+from routers.helpers import enforce_rate_limit
 from routers.security_helpers import user_auth
 from schemas.api import RiotLinkRequestSchema
 from services.cache import Cache
@@ -72,7 +73,7 @@ async def riot_link(
         return JSONResponse(*_MANUAL_DISABLED)
     if not await riot.is_configured():
         return JSONResponse(*_NOT_CONFIGURED)
-    if not await cache.check_rate_limit(f"riot_link:{user.id}", LINK_ATTEMPTS, LINK_ATTEMPT_WINDOW_S):
+    if not await enforce_rate_limit(cache, f"riot_link:{user.id}", limit=LINK_ATTEMPTS, window_s=LINK_ATTEMPT_WINDOW_S):
         return JSONResponse({"title": "Подождите", "message": "Слишком много попыток — попробуйте позже."}, 429)
     result = await integration.link_by_riot_id(db, user, data.riot_id)
     if not result.ok:

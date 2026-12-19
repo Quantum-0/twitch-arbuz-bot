@@ -303,7 +303,7 @@ async def test_online_quick_restart_silent_cancels_job(fake_container):
 
 async def test_online_quick_restart_notify_respects_cooldown(fake_container):
     """behavior=notify: сообщение о рестарте не чаще одного за окно (Redis-CD)."""
-    cache = Cache(redis=FakeRedis(), binary_redis=FakeRedis())
+    cache = Cache(redis=FakeRedis())
     user = make_user(make_tg(stream_restart_behavior="notify"))
     service, _ = make_service(user, cache=cache)
     mqtt = service._mqtt

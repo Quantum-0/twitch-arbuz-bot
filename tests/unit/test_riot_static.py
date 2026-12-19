@@ -97,7 +97,7 @@ def static_http(monkeypatch) -> type[FakeStaticClient]:
 
 def make_service(redis: FakeRedis | None = None) -> RiotStaticDataService:
     redis = redis or FakeRedis()
-    return RiotStaticDataService(cache=Cache(redis=redis, binary_redis=redis))  # type: ignore[arg-type]
+    return RiotStaticDataService(cache=Cache(redis=redis))  # type: ignore[arg-type]
 
 
 class TestLolQueueInfo:

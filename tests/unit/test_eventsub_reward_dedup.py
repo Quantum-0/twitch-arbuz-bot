@@ -46,7 +46,7 @@ def clean_local_claims(monkeypatch):
 
 class DedupCache:
     """In-memory SET NX по правилам Cache.set_str_nx: ключ занимает первый записавший и живёт
-    до delete(). ``redis_down`` — недоступный Redis: исключение, если no_error=False."""
+    до delete(). ``redis_down`` — недоступный Redis: исключение в строгом режиме (fail_open=False)."""
 
     def __init__(self, redis_down: bool = False) -> None:
         self.keys: set[str] = set()
@@ -54,12 +54,12 @@ class DedupCache:
         self.nx_calls: list[tuple[str, str, int, bool]] = []
         self.redis_down = redis_down
 
-    async def set_str_nx(self, name: str, value: str, ttl: int = 3600, no_error: bool = True) -> bool:
-        self.nx_calls.append((name, value, ttl, no_error))
+    async def set_str_nx(self, name: str, value: str, ttl: int = 3600, *, fail_open: bool = False) -> bool:
+        self.nx_calls.append((name, value, ttl, fail_open))
         if self.redis_down:
-            if not no_error:
+            if not fail_open:
                 raise ConnectionError("redis down")
-            return True  # как Cache: недоступный Redis не блокирует обработку
+            return True  # как Cache с fail_open: слот считается нашим
         if name in self.keys:
             return False
         self.keys.add(name)
@@ -186,8 +186,8 @@ async def test_first_delivery_is_published_and_handled(direct: bool, monkeypatch
     assert mqtt.publish.await_count == 1
     assert mqtt.publish.await_args.args[0] == MQTT_TOPIC
     assert service.handle_reward_redemption.await_count == (1 if direct else 0)
-    # Метка дедупа — по id выкупа, на час (дольше любых ретраев Twitch); ошибка Redis
-    # должна быть видна (no_error=False) — иначе недоступный Redis молча отключал бы дедуп.
+    # Метка дедупа — по id выкупа, на час (дольше любых ретраев Twitch). Режим строгий
+    # (fail_open=False): ошибка Redis видна роуту и включает запасной дедуп в памяти.
     assert cache.nx_calls == [(DEDUP_KEY_1, "1", twitch_eventsub.REDEMPTION_DEDUP_TTL_S, False)]
     assert twitch_eventsub.REDEMPTION_DEDUP_TTL_S == 60 * 60
 

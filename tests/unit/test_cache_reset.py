@@ -16,7 +16,6 @@ from tests.unit.fixtures.fake_redis import FakeRedis
 # По ключу на каждый вид из реестра GROUPS
 GROUP_KEYS: dict[G, tuple[str, ...]] = {
     G.TWITCH_API: (
-        "cache:as_cached:get_streams:abc",
         "cache:twitch:rewards:123",
         "cache:profile:is_live:123",
         "cache:profile:followers:123",

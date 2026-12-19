@@ -1,8 +1,7 @@
 # Redis: что лежит, сроки жизни и сброс из админки
 
-Один инстанс (`settings.redis.url`), два клиента в `container.py`: `redis`
-(`decode_responses=True`) и `binary_redis` (pickle для `Cache.as_cached`). Персистентности
-нет (`redis.conf`: `save ""`, `appendonly no`) — перезапуск Redis оставляет пустой инстанс,
+Один инстанс (`settings.redis.url`), один клиент в `container.py`: `redis` (`decode_responses=True`).
+Персистентности нет (`redis.conf`: `save ""`, `appendonly no`) — перезапуск Redis оставляет пустой инстанс,
 приложение это переживает. Всё, что обязано жить дольше, лежит в PostgreSQL.
 
 ## Стейт чат-бота
@@ -46,10 +45,24 @@ TTL ключа — по фактическому сроку жизни знач�
 | `cache:shoutout:cd:{twitch_id}` / `:target:{twitch_id}` | 2 мин / 1 ч | лимиты шаутаутов Twitch |
 | `cache:follow_admin_check:{user.id}` | 30 мин | троттл фоновой проверки фоллоу |
 | `cache:telegram:restart_notify_cd:{user.id}` | окно рестарта стрима | защита от дубля уведомления |
-| `rate_limit:{ключ}` | окно лимита (30–600 с) | счётчики `Cache.check_rate_limit` (временные команды оверлеев, кнопки док-панели словотрона) |
+| `rate_limit:{ключ}` | окно лимита (30–600 с) | счётчики `Cache.check_rate_limit`: временные команды оверлеев, обрыв звёздочки, кнопки док-панели словотрона, привязка Riot, выдача бана, чат расширения. Недоступный Redis — 503, запрос не пропускается |
 | `twitch:app_access_token` | 5 мин | токен приложения |
 | `twitch:refresh:{user.id}`, `ma:refresh:{user.id}` | 60 с | локи обновления токенов |
 | `sse:grace:{twitch_id}:{channel}` | 15 с | окно переподключения SSE-клиента |
+
+### Недоступный Redis
+
+`Cache` (`services/cache.py`, полная таблица — в docstring класса) различает кэш и защиту:
+
+- Чтение и запись кэша глушат ошибку (промах / запись, которая пересоздастся);
+  `no_error=False` — исключение наружу.
+- `check_rate_limit` и `set_str_nx` (дедуп) бросают: лимит, перестающий действовать
+  именно при сбое, не защищает. Роуты с лимитом отвечают через
+  `routers.helpers.enforce_rate_limit`: превышение — 429 (для оверлеев OBS — мягкий
+  `{"status": "rate_limited"}` с 200), сбой Redis — 503, защищаемое действие не выполняется.
+- `set_str_nx(..., fail_open=True)` — только уведомления (revocation, autofulfill): дубль
+  уведомления допустим, потеря — нет. Дедуп доставок наград — строгий: при сбое роут ведёт
+  его в памяти процесса (`docs/overlays.md`).
 
 ## Что сбрасывать нельзя
 
@@ -75,7 +88,7 @@ TTL ключа — по фактическому сроку жизни знач�
 | `state_channel` | Стейт команд — по каналу | `sm:{логин}:*` |
 | `state_user` | Стейт команд — по пользователю | `sm:*:*:{twitch_id или логин}:*` по всем каналам, включая `COMMON` |
 | `user_list` | Активные зрители | `UserListManager` — память процесса, не Redis |
-| `twitch_api` | Ответы API Twitch и Steam | `cache:as_cached:*`, `cache:twitch:*`, `cache:online_streams`, `cache:profile:is_live:*`, `cache:profile:followers:*`, `twitch:app_access_token`, `cache:steam:*` |
+| `twitch_api` | Ответы API Twitch и Steam | `cache:twitch:*`, `cache:online_streams`, `cache:profile:is_live:*`, `cache:profile:followers:*`, `twitch:app_access_token`, `cache:steam:*` |
 | `web_cache` | Кэш страниц | `cache:bans:*`, `cache:overlay_cmds:*`, `cache:landing:*`, `cache:profile:tt_rank:*` |
 | `rate_limits` | Рейт-лимиты и кулдауны | `rate_limit:*`, `cache:shoutout:*`, `cache:follow_admin_check:*`, `cache:telegram:restart_notify_cd:*` |
 | `eventsub_markers` | Маркеры EventSub | `cache:eventsub:*`, `cache:reward_redemption:*`, `cache:revocation_notified:*`, `cache:reward_autofulfill_notified:*` |
@@ -103,6 +116,8 @@ TTL ключа — по фактическому сроку жизни знач�
 
 ## Тесты
 
+`tests/unit/test_cache.py` (кэш, дедуп и лимиты — в том числе при недоступном Redis),
+`test_rate_limit.py` (помощник `enforce_rate_limit` и роуты с лимитом),
 `tests/unit/test_redis_state_manager.py` (сброс стейта и чистка индексов),
 `test_cache_reset.py` (классификация ключей, счётчики, сброс), `test_admin_cache_api.py`
 (ручки), `tests/front/test_admin_page.py` (страница).

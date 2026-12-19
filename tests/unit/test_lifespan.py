@@ -81,7 +81,6 @@ class FakeContainer:
         self.wired = False
         self.unwired = False
         self.redis_inst = FakeRedis()
-        self.binary_redis_inst = FakeRedis()
         self.twitch_svc = SimpleNamespace(
             startup=AsyncMock(),
             unsubscribe_event_sub=AsyncMock(),
@@ -125,9 +124,6 @@ class FakeContainer:
 
     def redis(self):
         return self.redis_inst
-
-    def binary_redis(self):
-        return self.binary_redis_inst
 
     def twitch(self):
         return self.twitch_svc
@@ -206,10 +202,9 @@ class TestLifespanStartup:
         await run_lifespan(app)
 
         c = fake_container
-        # Fail-fast Redis: keyspace-events + пинги обоих клиентов
+        # Fail-fast Redis: keyspace-events + пинг клиента; клиент один, его и закрываем
         assert c.redis_inst.config_sets["notify-keyspace-events"] == "Egx"
         assert c.redis_inst.closed
-        assert c.binary_redis_inst.closed
         # Стартапы сервисов
         c.twitch_svc.startup.assert_awaited_once()
         c.chat_bot_svc.startup.assert_awaited_once_with(c.twitch_svc)

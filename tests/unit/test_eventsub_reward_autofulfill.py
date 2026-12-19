@@ -5,9 +5,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from redis.exceptions import RedisError
 from twitchAPI.type import TwitchResourceNotFound
 
+from services.cache import Cache
 from services.eventsub_service import TwitchEventSubService
+from tests.unit.fixtures.fake_redis import BrokenRedis
 
 REWARD_ID = "aaaabbbb-cccc-dddd-eeee-ffff00001111"
 
@@ -43,7 +46,20 @@ async def test_autofulfill_fixes_and_notifies() -> None:
     assert payload["request_id"] == "reward_autofulfill:654179372"
     assert payload["chat_id"] == "42"
     assert "автоматически выполнять" in payload["message_text"]
-    cache.set_str_nx.assert_awaited_once_with(f"reward_autofulfill_notified:654179372:{REWARD_ID}", "1", ttl=86400)
+    cache.set_str_nx.assert_awaited_once_with(
+        f"reward_autofulfill_notified:654179372:{REWARD_ID}", "1", ttl=86400, fail_open=True
+    )
+
+
+@pytest.mark.asyncio
+async def test_autofulfill_notifies_when_redis_is_down() -> None:
+    """Дедуп с fail_open: при недоступном Redis уведомление уходит — дубль допустим, потеря нет."""
+    service, user = build_service("42", fixed=True, cache=Cache(BrokenRedis(RedisError("down"))))
+
+    await TwitchEventSubService.notify_reward_autofulfill(service, user, REWARD_ID)
+
+    service._twitch.fix_reward_autofulfill.assert_awaited_once()
+    service._mqtt.publish.assert_awaited_once()
 
 
 @pytest.mark.asyncio

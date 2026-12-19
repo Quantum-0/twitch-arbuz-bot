@@ -389,18 +389,18 @@ class CountingRedis(Redis):
         )
 
 
-def init_redis(redis_url: str, binary: bool = False) -> Redis:
+def init_redis(redis_url: str) -> Redis:
     """Синхронная фабрика Redis-клиента (from_url ленивый, соединение не ставит).
 
     Синхронность принципиальна: async Resource в DI-контейнере делает async-вызываемыми
     все зависимые Singleton'ы. Fail-fast ping и keyspace-events настраиваются в lifespan
     (dependencies.py).
 
-    Возвращает ``CountingRedis`` — оба клиента приложения создаются только здесь,
+    Возвращает ``CountingRedis`` — единственный клиент приложения создаётся только здесь,
     поэтому субкласс прозрачен для всех сервисов и считает 100 % команд Redis
     (метрика ``redis_ops`` для карты потоков /flowviz, см. services/live_metrics.py).
     """
-    return CountingRedis.from_url(redis_url, decode_responses=not binary)
+    return CountingRedis.from_url(redis_url, decode_responses=True)
 
 
 #

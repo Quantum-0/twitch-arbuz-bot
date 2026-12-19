@@ -19,6 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, Security
 
 from container import Container
 from database.models import Ban, User
+from routers.helpers import enforce_rate_limit
 from routers.security_helpers import user_auth
 from schemas.ban_schemas import BanCreatedSchema, BanCreateSchema, BanOutSchema, BansListSchema
 from schemas.enums import VIEWER_BAN_FEATURES, BanFeature, BanScope
@@ -97,8 +98,8 @@ async def create_ban(
 ) -> BanCreatedSchema:
     staff = is_staff(user)
 
-    if not await cache.check_rate_limit(
-        f"bans_create:{user.twitch_id}", _BAN_CREATE_RATE_LIMIT, _BAN_CREATE_RATE_WINDOW_S
+    if not await enforce_rate_limit(
+        cache, f"bans_create:{user.twitch_id}", limit=_BAN_CREATE_RATE_LIMIT, window_s=_BAN_CREATE_RATE_WINDOW_S
     ):
         raise HTTPException(status_code=429, detail="Слишком много банов подряд — попробуйте через минуту")
     if payload.scope == BanScope.GLOBAL and not staff:

@@ -10,7 +10,7 @@
 - **PostgreSQL** — asyncpg + SQLAlchemy 2.x async, миграции Alembic.
 - **Redis** — универсальный кэш (`services.cache.Cache`, префикс `cache:`), стейт
   чат-бота (`services.redis_state_manager.RedisStateManager`, ключи `sm:*`), бакеты
-  статистики (`statistics:bucket:*`), кулдауны/дедупы. Два клиента: обычный и binary.
+  статистики (`statistics:bucket:*`), кулдауны/дедупы. Один клиент (`decode_responses=True`).
   Какие ключи для чего и сколько живут, сброс по группам из `/admin` — `docs/redis.md`.
 - **MQTT/EMQX** (`services.mqtt.MQTTClient`, aiomqtt) — шина для внешних потребителей:
   сервис публикует в `twibot/twitch/*` копии входящих событий EventSub, вебхук

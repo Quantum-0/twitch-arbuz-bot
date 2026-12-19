@@ -42,8 +42,9 @@ logger = logging.getLogger(__name__)
 REDEMPTION_DEDUP_TTL_S = 60 * 60
 
 # Запасной дедуп в памяти процесса на время, пока Redis недоступен (Cache.set_str_nx при
-# ошибке отвечает «ключ записан»). Сервис однопроцессный: обе доставки выкупа приходят
-# в один процесс, поэтому его хватает. id выкупа → момент (monotonic), до которого он «в работе».
+# ошибке бросает — дубль выкупа означал бы повторную обработку). Сервис однопроцессный: обе
+# доставки выкупа приходят в один процесс, поэтому его хватает. id выкупа → момент (monotonic),
+# до которого он «в работе».
 _local_claims: dict[str, float] = {}
 _LOCAL_CLAIMS_PRUNE_AT = 1024
 
@@ -80,7 +81,7 @@ async def _claim_delivery(cache: Cache, redemption_id: UUID) -> Callable[[], Awa
     """
     dedup_key = f"reward_redemption:{redemption_id}"
     try:
-        claimed = await cache.set_str_nx(dedup_key, "1", ttl=REDEMPTION_DEDUP_TTL_S, no_error=False)
+        claimed = await cache.set_str_nx(dedup_key, "1", ttl=REDEMPTION_DEDUP_TTL_S)
     except Exception:
         logger.warning("Redis недоступен: дедуп доставок наград ведётся в памяти процесса", exc_info=True)
         return _claim_local(redemption_id)

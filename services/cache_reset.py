@@ -81,7 +81,6 @@ GROUPS: tuple[CacheGroup, ...] = (
             " данные профиля (онлайн-статус, фолловеры), признаки утилит Steam"
         ),
         patterns=(
-            "cache:as_cached:*",
             "cache:twitch:*",
             "cache:online_streams",
             "cache:profile:is_live:*",

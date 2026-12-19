@@ -23,8 +23,8 @@
     если все выключены — сцена-заглушка `try_command_unavailable`.
 - `POST /chat/{channel_id}` — отправка сообщения в чат от имени расширения:
   whitelist-регулярка (только `!кусь|!лизь|!банан` + `кого-нибудь|стримера|
-  @Quantum075Bot`), rate-limit 12 сообщений/мин на канал (Redis), Helix
-  `send_extension_chat_message`.
+  @Quantum075Bot`), rate-limit 12 сообщений/мин на канал (Redis; при недоступном
+  Redis — 503, сообщение не отправляется), Helix `send_extension_chat_message`.
 
 Аутентификация запросов — EBS-токен Twitch: Bearer JWT, подпись HS256
 (`settings.twitch.extension_secret`), проверка совпадения `channel_id`

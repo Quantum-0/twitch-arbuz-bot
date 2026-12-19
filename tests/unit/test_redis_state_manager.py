@@ -486,17 +486,11 @@ class TestResetState:
 
 
 class TestInitRedis:
-    async def test_decode_responses_default(self):
+    async def test_single_text_client(self):
+        """Один клиент приложения, с decode_responses: binary-клиент был только для pickle-кэша."""
         client = init_redis("redis://localhost:6379/0")
         try:
             assert isinstance(client, Redis)
             assert client.connection_pool.connection_kwargs["decode_responses"] is True
-        finally:
-            await client.aclose()
-
-    async def test_binary_mode(self):
-        client = init_redis("redis://localhost:6379/0", binary=True)
-        try:
-            assert client.connection_pool.connection_kwargs["decode_responses"] is False
         finally:
             await client.aclose()

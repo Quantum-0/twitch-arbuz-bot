@@ -7,9 +7,12 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import sqlalchemy as sa
+from redis.exceptions import RedisError
 
 from database.models import BalanceOperation, MemealertsDeposit, TTSSettings, UserAchievement
 from main import app
@@ -24,6 +27,7 @@ from services.cache import Cache
 from tests.unit.fixtures.fake_redis import FakeRedis, SessionCtx
 from twitch.chat.commands.pants import pants_achievement_earned
 from utils.achievements import ACHIEVEMENTS, level_for, to_roman
+from utils.overlay_secret import ensure_overlay_secret
 
 
 def make_service(db_session) -> AchievementsService:
@@ -313,10 +317,8 @@ async def test_easter_dots_api_idempotent(client, db_session, test_user, user_au
 
 
 async def test_star_break_api_flow(client, db_session, test_user):
-    from utils.overlay_secret import ensure_overlay_secret
-
     service = make_service(db_session)
-    cache = Cache(redis=FakeRedis(), binary_redis=FakeRedis())
+    cache = Cache(redis=FakeRedis())
     secret = str(await ensure_overlay_secret(db_session, test_user))
     channel_id = int(test_user.twitch_id)
 
@@ -358,6 +360,25 @@ async def test_star_break_api_flow(client, db_session, test_user):
 
     rows = await _rows(db_session, test_user.twitch_id)
     assert list(rows) == ["star_torn"]
+
+
+async def test_star_break_redis_down_is_503(client, db_session, test_user):
+    """Redis недоступен — 503, а не пропуск поверх лимита: репорт не принят, ачивки нет."""
+    service = make_service(db_session)
+    cache = SimpleNamespace(check_rate_limit=AsyncMock(side_effect=RedisError("down")))
+    secret = str(await ensure_overlay_secret(db_session, test_user))
+
+    dep_cache = _dep(achievements_module.star_break, "cache")
+    dep_service = _dep(achievements_module.star_break, "achievements")
+    with _override(dep_cache, lambda: cache), _override(dep_service, lambda: service):
+        resp = await client.post(
+            "/api/user/achievements/star-break",
+            json={"channel_id": int(test_user.twitch_id)},
+            headers={"X-Overlay-Secret": secret},
+        )
+
+    assert resp.status_code == 503
+    assert list(await _rows(db_session, test_user.twitch_id)) == []
 
 
 # ----------------------------------------------------------------------

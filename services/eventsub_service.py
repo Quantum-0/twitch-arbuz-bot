@@ -538,8 +538,9 @@ class TwitchEventSubService:
                 return
 
             dedup_key = f"{self._REVOCATION_NOTIFIED_REDIS_KEY}:{user_id}"
+            # fail_open: при недоступном Redis дубль уведомления допустим, потеря — нет.
             if self._cache is not None and not await self._cache.set_str_nx(
-                dedup_key, "1", ttl=self._REVOCATION_TTL_SECONDS
+                dedup_key, "1", ttl=self._REVOCATION_TTL_SECONDS, fail_open=True
             ):
                 logger.info("Revocation-уведомление для user_id=%s уже отправлялось (дедуп)", user_id)
                 return
@@ -768,8 +769,9 @@ class TwitchEventSubService:
                 return
 
             dedup_key = f"{self._REWARD_AUTOFULFILL_REDIS_KEY}:{user.twitch_id}:{reward_id}"
+            # fail_open: при недоступном Redis дубль уведомления допустим, потеря — нет.
             if self._cache is not None and not await self._cache.set_str_nx(
-                dedup_key, "1", ttl=self._REWARD_AUTOFULFILL_TTL_SECONDS
+                dedup_key, "1", ttl=self._REWARD_AUTOFULFILL_TTL_SECONDS, fail_open=True
             ):
                 return
 

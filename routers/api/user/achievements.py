@@ -18,6 +18,7 @@ from starlette.responses import JSONResponse
 from container import Container
 from database.models import User
 from dependencies import get_db
+from routers.helpers import enforce_rate_limit
 from routers.security_helpers import user_auth, verify_overlay_secret
 from services.achievements import AchievementsService
 from services.cache import Cache
@@ -75,7 +76,9 @@ async def star_break(
 
     await verify_overlay_secret(db, user, secret_header)
 
-    if not await cache.check_rate_limit(f"ach_star_break:{payload.channel_id}", limit=1, window_s=STAR_BREAK_WINDOW_S):
+    if not await enforce_rate_limit(
+        cache, f"ach_star_break:{payload.channel_id}", limit=1, window_s=STAR_BREAK_WINDOW_S
+    ):
         return JSONResponse({"status": "rate_limited"}, 200)
 
     await achievements.unlock(user.twitch_id, "star_torn")

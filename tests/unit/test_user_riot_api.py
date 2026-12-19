@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 import sqlalchemy as sa
 from pydantic import SecretStr
+from redis.exceptions import RedisError
 from sqlalchemy.exc import IntegrityError
 
 from config import settings
@@ -393,6 +394,17 @@ async def test_link_is_throttled_per_user(client, user_auth_mock, db_session, be
         resp = await link(client)
     assert resp.status_code == 429
     cache.check_rate_limit.assert_awaited_once()
+    assert riot.calls == []
+
+
+async def test_link_is_503_when_redis_down(client, user_auth_mock, db_session, beta):
+    """Redis недоступен — 503, а не пропуск поверх лимита: каждый неизвестный Riot ID — до
+    четырёх запросов к Riot, лимит у ключа общий."""
+    cache = SimpleNamespace(check_rate_limit=AsyncMock(side_effect=RedisError("down")))
+    riot = FakeRiot(found=found_account())
+    with provide_riot(db_session, riot, cache):
+        resp = await link(client)
+    assert resp.status_code == 503
     assert riot.calls == []
 
 

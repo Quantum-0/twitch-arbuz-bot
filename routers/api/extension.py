@@ -15,6 +15,7 @@ from config import settings
 from container import Container
 from database.models import MemealertsSettings, TwitchUserSettings, User
 from dependencies import get_db
+from routers.helpers import enforce_rate_limit
 from services.cache import Cache
 from twitch.client.twitch import Twitch
 from utils.streamers_sort import compute_streamer_score
@@ -453,7 +454,7 @@ async def send_extension_chat(
             detail="Message must be one of: '!кусь|!лизь|!банан кого-нибудь|стримера|@Quantum075Bot'",
         )
 
-    if not await cache.check_rate_limit(f"ext_chat:{channel_id}", 12, 60):
+    if not await enforce_rate_limit(cache, f"ext_chat:{channel_id}", limit=12, window_s=60):
         raise HTTPException(status_code=429, detail="Rate limit: 12 msgs/min/channel")
 
     resp = await twitch.send_extension_chat_message(

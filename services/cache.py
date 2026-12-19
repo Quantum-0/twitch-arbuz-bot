@@ -1,61 +1,29 @@
-import hashlib
 import logging
-import pickle
-from collections.abc import Awaitable, Callable
-from typing import Any, TypeVar
 
 import redis.asyncio as aioredis
-from opentelemetry import trace
 
 from utils.observability import error_throttled
 
 logger = logging.getLogger(__name__)
-tracer = trace.get_tracer(__name__)
-
-T = TypeVar("T")
 
 
 class Cache:
-    def __init__(
-        self,
-        redis: aioredis.Redis,
-        binary_redis: aioredis.Redis,
-        default_ttl: int = 4 * 60 * 60,
-    ):
+    """Строки и множества в Redis (префикс ``cache:``) и счётчики лимитов (``rate_limit:``).
+
+    Поведение при недоступном Redis:
+
+    - ``get_str`` / ``get_set`` — пустой результат (как промах); ``no_error=False`` — исключение;
+    - ``set_str`` / ``set_set`` / ``delete`` / ``delete_by_pattern`` — ошибка глушится
+      (кэш пересоздастся); ``no_error=False`` — исключение;
+    - ``set_str_nx`` — исключение; ``fail_open=True`` — ``True`` (слот дедупа считается нашим);
+    - ``check_rate_limit`` — всегда исключение: лимит, перестающий действовать при сбое,
+      не защищает. Ответ на сбой — у вызывающего (``routers.helpers.enforce_rate_limit``).
+
+    Ошибки логируются через ``error_throttled``: error раз в 30 с, повторы — debug.
+    """
+
+    def __init__(self, redis: aioredis.Redis):
         self._r = redis
-        self._rb = binary_redis
-        self._default_ttl = default_ttl
-
-    @staticmethod
-    def _generate_key(func: Callable[..., Any], args: tuple, kwargs: dict) -> str:
-        """Генерация уникального ключа на основе имени функции и её аргументов."""
-        func_name = func.__name__
-        # Сериализуем аргументы в байты для создания хеша
-        data_to_hash = pickle.dumps((args, kwargs))
-        args_hash = hashlib.md5(data_to_hash).hexdigest()  # noqa: S324
-        return f"cache:as_cached:{func_name}:{args_hash}"
-
-    async def as_cached(self, func: Callable[..., Awaitable[T]], *args, cache_ttl: int = 120, **kwargs) -> T:
-        """
-        Получает значение из кеша или выполняет функцию и сохраняет результат.
-        """
-        # Генерируем ключ
-        cache_key = self._generate_key(func, args, kwargs)
-
-        # Проверяем наличие в Redis
-        cached_data = await self._rb.get(cache_key)
-
-        if cached_data:
-            # Если данные есть, десериализуем и возвращаем
-            logger.debug(f"Data for {func.__name__} loaded from cache")
-            return pickle.loads(cached_data)  # type: ignore[arg-type]  # noqa: S301
-
-        # Если данных нет, выполняем исходную функцию
-        result = await func(*args, **kwargs)
-
-        # Сохраняем результат в Redis с переданным TTL (дефолт 120с)
-        await self._rb.setex(cache_key, cache_ttl, pickle.dumps(result))
-        return result
 
     async def set_set(self, name: str, values: set[str], ttl: int = 3600, no_error: bool = True) -> None:
         try:
@@ -103,18 +71,21 @@ class Cache:
             if not no_error:
                 raise
 
-    async def set_str_nx(self, name: str, value: str, ttl: int = 3600, no_error: bool = True) -> bool:
+    async def set_str_nx(self, name: str, value: str, ttl: int = 3600, *, fail_open: bool = False) -> bool:
         """Атомарно записать строку, только если ключа ещё нет (SET NX EX).
 
         True — ключ записан (слот дедупа занят нами), False — ключ уже существует
-        (кто-то уже занял). При недоступном Redis возвращает True — дедуп
-        пропускается (лучше редкий дубль, чем потерянное уведомление).
+        (кто-то уже занял). При недоступном Redis — исключение: как поступить с
+        дедупом, решает вызывающий. ``fail_open=True`` — вместо исключения ``True``:
+        слот считается нашим, запрос проходит без дедупа. Допустимо только там, где
+        дубль безвреден — лишнее уведомление; но не там, где он означает повторную
+        обработку: например, дубль выкупа награды означал бы повторное начисление.
         """
         try:
             return bool(await self._r.set(f"cache:{name}", value, ex=ttl, nx=True))
         except Exception:
             error_throttled(logger, "redis:cache_write_nx", "Error writing str (nx) to redis")
-            if not no_error:
+            if not fail_open:
                 raise
             return True
 
@@ -142,10 +113,12 @@ class Cache:
                 raise
         return 0
 
-    async def check_rate_limit(self, key: str, limit: int, window_s: int, *, no_error: bool = True) -> bool:
-        """True — лимит не превышен. При недоступности Redis по умолчанию пропускаем
-        запрос (fail-open); ``no_error=False`` — исключение наружу, для лимитов,
-        пропускать которые нельзя (сообщения бота по кнопке без сессии)."""
+    async def check_rate_limit(self, key: str, limit: int, window_s: int) -> bool:
+        """True — лимит не превышен, False — превышен.
+
+        Недоступный Redis — исключение наружу, без fail-open: иначе лимит переставал
+        действовать именно при сбоях. Ответ на сбой — у вызывающего.
+        """
         key = "rate_limit:" + key
         try:
             count = await self._r.incr(key)
@@ -157,14 +130,4 @@ class Cache:
             return count <= limit
         except Exception:
             error_throttled(logger, "redis:cache_rate_limit", "Error checking rate limit in redis")
-            if not no_error:
-                raise
-            return True
-
-
-# RESULT of optimization with cache
-# Type	Name                # Requests	# Fails	Median (ms)	95%ile (ms)	99%ile (ms)	Average (ms)	Min (ms)	Max (ms)	Average size (bytes)	Current RPS	Current Failures/s
-# GET	/profile/quantum075	239	        0	    460	        830	        1100	    502.39	        368	        1828	    27648.66	            0.4	        0
-# GET	/streamers	        247	        0	    1200	    1600	    1800	    1235.98	        952	        1861	    179760	                0.7	        0
-# GET	/profile/quantum075	1516	    0	    420	        870	        1100	    473.73	        157	        6728	    27647.37	            15.1	    0
-# GET	/streamers	        1529	    0	    190	        500	        790	        228.87	        51	        1376	    179661	                14.9	    0
+            raise

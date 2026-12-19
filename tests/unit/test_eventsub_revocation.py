@@ -3,9 +3,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from redis.exceptions import RedisError
 
 from schemas.twitch import EventSubRevocationSchema
+from services.cache import Cache
 from services.eventsub_service import TwitchEventSubService
+from tests.unit.fixtures.fake_redis import BrokenRedis
 
 # Реальный payload из прода (GlitchTip): Twitch ретраил его из-за 422,
 # потому что схемы ждали поле event.
@@ -221,7 +224,17 @@ async def test_notify_revocation_sends_message_and_sets_dedup() -> None:
     assert args[1]["message_text"] == (
         "Чат-бот отключён: Twitch отозвал авторизацию. Переавторизуйтесь на bot.quantum0.ru"
     )
-    cache.set_str_nx.assert_awaited_once_with("revocation_notified:654179372", "1", ttl=86400)
+    cache.set_str_nx.assert_awaited_once_with("revocation_notified:654179372", "1", ttl=86400, fail_open=True)
+
+
+@pytest.mark.asyncio
+async def test_notify_revocation_notifies_when_redis_is_down() -> None:
+    """Дедуп с fail_open: при недоступном Redis уведомление уходит — дубль допустим, потеря нет."""
+    service = build_notify_service("42", cache=Cache(BrokenRedis(RedisError("down"))))
+
+    await TwitchEventSubService.notify_revocation(service, 654179372, "channel.chat.message")
+
+    service._mqtt.publish.assert_awaited_once()
 
 
 @pytest.mark.asyncio

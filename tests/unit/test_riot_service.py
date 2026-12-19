@@ -136,7 +136,7 @@ def service(monkeypatch, clock) -> RiotService:
         monkeypatch.setattr(settings.riot, name, SecretStr(""))
     redis = FakeRedis()
     return RiotService(
-        cache=Cache(redis=redis, binary_redis=redis),  # type: ignore[arg-type]
+        cache=Cache(redis=redis),  # type: ignore[arg-type]
         limiter=RiotRateLimiter(clock=clock),
         clock=clock,
     )
@@ -722,7 +722,7 @@ class TestLimiterWait:
         # Заголовки лимитов в фейковых ответах подменили бы окна лимитера на 20/с
         monkeypatch.setattr(sys.modules[__name__], "LIMIT_HEADERS", {})
         redis = FakeRedis()
-        realtime = RiotService(cache=Cache(redis=redis, binary_redis=redis), limiter=RiotRateLimiter(specs=((1, 0.1),)))
+        realtime = RiotService(cache=Cache(redis=redis), limiter=RiotRateLimiter(specs=((1, 0.1),)))
         monkeypatch.setattr(riot_mod.httpx, "AsyncClient", fake_client_factory)
         FakeHttpClient.queue = [ok(ACCOUNT_BODY)] * 3
         FakeHttpClient.requests = []

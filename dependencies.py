@@ -308,13 +308,11 @@ async def lifespan(app: "FastAPI | None" = None):
     set_container(container)
     container.wire()
 
-    # Fail-fast: пингуем оба Redis-клиента и включаем keyspace-events
+    # Fail-fast: пингуем Redis-клиент и включаем keyspace-events
     # ('Egx' — ловим и DEL, и TTL-истечения; настройка серверная, применяется один раз).
     redis = container.redis()
-    binary_redis = container.binary_redis()
     await redis.config_set("notify-keyspace-events", "Egx")
     await redis.ping()
-    await binary_redis.ping()
 
     twitch = container.twitch()
     chat_bot = container.chat_bot()
@@ -384,6 +382,5 @@ async def lifespan(app: "FastAPI | None" = None):
     await stickers_processor.stop()
     await async_engine.dispose()
     await redis.aclose()
-    await binary_redis.aclose()
     container.unwire()
     set_container(None)
