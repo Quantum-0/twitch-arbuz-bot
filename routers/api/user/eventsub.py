@@ -23,9 +23,9 @@ from starlette.responses import JSONResponse
 from container import Container
 from database.models import User
 from dependencies import get_db
+from routers.security_helpers import verify_overlay_secret
 from services.cache import Cache
 from twitch.client.twitch import Twitch
-from utils.overlay_secret import ensure_overlay_secret
 
 logger = logging.getLogger(__name__)
 
@@ -63,9 +63,7 @@ async def _get_user_by_secret(db: AsyncSession, request: Request, channel_id: in
     if not user:
         raise HTTPException(404, "User not found")
 
-    secret = await ensure_overlay_secret(db, user)
-    if secret_header != str(secret):
-        raise HTTPException(403, "Invalid overlay secret")
+    await verify_overlay_secret(db, user, secret_header)
     return user
 
 

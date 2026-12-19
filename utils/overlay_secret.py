@@ -7,12 +7,24 @@
 
 from __future__ import annotations
 
+import secrets
 from uuid import UUID, uuid3, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import settings
 from database.models import User
+
+
+def overlay_secret_matches(provided: str | UUID | None, expected: UUID | None) -> bool:
+    """Сверить переданный секрет с overlay_secret за постоянное время.
+
+    ``None`` с любой стороны — всегда False. Единственное место, где секрет
+    сравнивается: обычное ``!=`` досрочным выходом раскрывал бы значение по времени ответа.
+    """
+    if provided is None or expected is None:
+        return False
+    return secrets.compare_digest(str(provided).encode(), str(expected).encode())
 
 
 def compute_legacy_overlay_secret(login_name: str) -> UUID:

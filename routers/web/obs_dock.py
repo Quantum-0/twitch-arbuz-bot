@@ -9,7 +9,7 @@ from starlette.templating import Jinja2Templates
 
 from database.models import User
 from dependencies import get_db
-from utils.overlay_secret import ensure_overlay_secret
+from routers.security_helpers import verify_overlay_secret
 from utils.template_globals import register_template_globals
 
 templates = Jinja2Templates(directory="templates")
@@ -32,8 +32,7 @@ async def slovotron_dock(
     ).scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
-    if secret != await ensure_overlay_secret(db, user):
-        raise HTTPException(403, "Invalid secret")
+    await verify_overlay_secret(db, user, secret)
     return templates.TemplateResponse(
         "docks/slovotron.html",
         {

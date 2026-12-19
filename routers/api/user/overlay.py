@@ -14,9 +14,9 @@ from starlette.responses import JSONResponse
 from container import Container
 from database.models import User
 from dependencies import get_db
-from routers.security_helpers import user_auth
+from routers.security_helpers import user_auth, verify_overlay_secret
 from services.cache import Cache
-from utils.overlay_secret import ensure_overlay_secret, reset_overlay_secret
+from utils.overlay_secret import reset_overlay_secret
 
 logger = logging.getLogger(__name__)
 
@@ -56,9 +56,7 @@ async def register_custom_command(
     if not user:
         raise HTTPException(404, "User not found")
 
-    secret = await ensure_overlay_secret(db, user)
-    if secret_header != str(secret):
-        raise HTTPException(403, "Invalid overlay secret")
+    await verify_overlay_secret(db, user, secret_header)
 
     # Rate-limit: не чаще 1 запроса в 30с на channel_id+name.
     if not await cache.check_rate_limit(f"custom_cmds:{payload.channel_id}:{payload.name}", limit=1, window_s=30):

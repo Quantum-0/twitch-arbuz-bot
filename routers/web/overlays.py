@@ -22,6 +22,7 @@ from config import settings
 from container import Container
 from database.models import User
 from dependencies import get_db
+from routers.security_helpers import verify_overlay_secret
 from schemas.api import PairCardSchema, PairDeckSchema
 from services.cache import Cache
 from services.tts import TTSService, TTSServiceError
@@ -183,8 +184,7 @@ async def overlay_water(
     user = await db.scalar(sa.select(User).where(User.twitch_id == str(channel_id)))
     if not user or not is_water_enabled(user.login_name):
         raise HTTPException(status_code=404, detail="Overlay not found")
-    if secret != await ensure_overlay_secret(db, user):
-        raise HTTPException(status_code=403, detail="Invalid secret")
+    await verify_overlay_secret(db, user, secret)
     # Полные шесть цифр: Color.as_hex() сокращает до «#f00», а water.js разбирает по парам.
     rgb = color.as_rgb_tuple(alpha=False)
     return templates.TemplateResponse(

@@ -1,4 +1,5 @@
 import asyncio
+from collections import Counter
 from collections.abc import AsyncGenerator
 from typing import Annotated
 from uuid import UUID
@@ -13,12 +14,12 @@ from starlette.responses import StreamingResponse
 from container import Container
 from database.models import User
 from dependencies import get_db
+from routers.security_helpers import verify_overlay_secret
 from services import reward_eventsub
 from services.cache import Cache
 from services.sse_manager import SSEManager
 from twitch.client.twitch import Twitch
 from utils.enums import SSEChannel
-from utils.overlay_secret import ensure_overlay_secret
 from utils.water_overlay import is_water_enabled
 
 router = APIRouter(prefix="/sse", tags=["SSE"])
@@ -29,28 +30,64 @@ router = APIRouter(prefix="/sse", tags=["SSE"])
 SSE_HEARTBEAT_S = 15
 
 # Каналы, доступные только с overlay_secret владельца (проверка — _secret_channel_user).
+# Остальные публичны, в том числе ai-sticker — намеренно: ссылки оверлея стикеров в OBS
+# заведены без секрета, и сервер не может добавить секрет в уже сохранённую ссылку
+# (docs/overlays.md, «SSE-инфраструктура»).
 SECRET_CHANNELS = frozenset({SSEChannel.SLOVOTRON, SSEChannel.REWARD})
+
+# Лимит одновременных SSE-соединений с одного адреса — от исчерпания очередей и
+# дескрипторов потоком подключений. ОБС с десятком оверлеев в предел не упирается.
+# Лимит мягкий: проверка идёт до connect(), инкремент — после, поэтому одновременные
+# подключения с одного адреса могут кратковременно превысить предел.
+SSE_MAX_CONNECTIONS_PER_IP = 100
+_active_by_ip: Counter[str] = Counter()
+
+
+def _forwarded_client_ip(request: Request) -> str | None:
+    """Адрес клиента за прокси — последний ``X-Forwarded-For`` (его дописывает прокси,
+    подделать нельзя). Без заголовка адреса нет: peer — сам прокси, и лимит по нему
+    собрал бы всех клиентов в одну корзину, поэтому лимит не применяется.
+    """
+    forwarded = request.headers.get("x-forwarded-for")
+    if not forwarded:
+        return None
+    return forwarded.split(",")[-1].strip() or None
+
+
+def _ip_slot(request: Request) -> str | None:
+    """Адрес клиента, если он известен и не исчерпал лимит; сверх лимита — 429."""
+    ip = _forwarded_client_ip(request)
+    if ip is not None and _active_by_ip[ip] >= SSE_MAX_CONNECTIONS_PER_IP:
+        raise HTTPException(429, "Too many SSE connections")
+    return ip
+
+
+def _release_ip_slot(ip: str | None) -> None:
+    if ip is None:
+        return
+    remaining = _active_by_ip[ip] - 1
+    if remaining:
+        _active_by_ip[ip] = remaining
+    else:
+        del _active_by_ip[ip]
 
 
 async def _secret_channel_user(db: AsyncSession, user_id: int, secret: UUID | None, channel: SSEChannel) -> User | None:
-    """Каналы с проверкой overlay_secret: slovotron и reward.
+    """Проверка overlay_secret для закрытых каналов.
 
-    Возвращает пользователя канала (``None`` — канал без секрета). Канал reward
-    отдаёт выкупы наград и держит подписку EventSub «на все награды»
-    (docs/overlays.md) — он доступен только каналам из списка приватного оверлея."""
+    Возвращает пользователя канала (``None`` — канал без секрета). Закрыты ``slovotron``
+    (в событии уходит загаданное слово) и ``reward`` — выкупы наград, только каналам
+    приватного оверлея «Вода».
+    """
     if channel not in SECRET_CHANNELS:
         return None
+    # Без секрета отказываем сразу, не ходя в базу.
     if secret is None:
         raise HTTPException(401, "No secret provided")
-    user: User = (
-        await db.execute(  # type: ignore
-            sa.select(User).where(User.twitch_id == str(user_id))
-        )
-    ).scalar_one_or_none()
+    user: User | None = (await db.execute(sa.select(User).where(User.twitch_id == str(user_id)))).scalar_one_or_none()
     if not user or (channel == SSEChannel.REWARD and not is_water_enabled(user.login_name)):
         raise HTTPException(404, "User not found")
-    if secret != await ensure_overlay_secret(db, user):
-        raise HTTPException(403, "Invalid secret")
+    await verify_overlay_secret(db, user, secret)
     return user
 
 
@@ -68,7 +105,13 @@ async def sse(
     filter_pattern: Annotated[str | None, Query(max_length=500, alias="filter")] = None,
 ):
     secret_user = await _secret_channel_user(db, user_id, secret, channel)
+
+    # Лимит с одного адреса проверяем до connect(): лишнее соединение не занимает
+    # очередь в SSEManager. Слот адреса живёт столько же, сколько соединение.
+    client_ip = _ip_slot(request)
     conn = await ssem.connect(user_id, channel, filter_pattern=filter_pattern)
+    if client_ip is not None:
+        _active_by_ip[client_ip] += 1
 
     # Канал reward: подключение оверлея держит подписку «на все награды»
     # (services/reward_eventsub.py) — она создаётся здесь и продлевается в цикле.
@@ -105,6 +148,7 @@ async def sse(
             # Действует и для обрыва сразу после первого yield: «зависшее» в памяти
             # соединение навсегда считало бы канал живым.
             await ssem.disconnect(user_id, channel, conn)
+            _release_ip_slot(client_ip)
 
     return StreamingResponse(
         event_generator(),
@@ -113,7 +157,5 @@ async def sse(
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
-            "Access-Control-Allow-Origin": "http://0.0.0.0:8000",
-            "Access-Control-Allow-Credentials": "true",
         },
     )

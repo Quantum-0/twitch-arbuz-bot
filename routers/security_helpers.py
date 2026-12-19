@@ -4,6 +4,7 @@ import hmac
 import logging
 import secrets
 from typing import Annotated
+from uuid import UUID
 
 import sqlalchemy as sa
 from fastapi import Depends, Header, HTTPException, Security
@@ -23,6 +24,7 @@ from dependencies import get_db
 from exceptions import UserBannedError
 from services.bans import BanService
 from services.follow_check import refresh_followed_to_admin
+from utils.overlay_secret import ensure_overlay_secret, overlay_secret_matches
 from utils.staff import is_staff
 
 INTERACTION_UPDATE_INTERVAL_SECONDS = 15
@@ -235,3 +237,16 @@ def admin_auth(
             headers={"WWW-Authenticate": "Basic"},
         )
     return credentials.username
+
+
+@tracer.start_as_current_span("Overlay Secret Check")
+async def verify_overlay_secret(db: AsyncSession, user: User, provided: str | UUID | None) -> None:
+    """Проверить overlay_secret канала в запросе без сессии (оверлей, dock, внешний сервис).
+
+    Общая точка для всех роутов с секретом: 401 — не передан, 403 — не совпадает.
+    Сравнение за постоянное время — ``utils.overlay_secret.overlay_secret_matches``.
+    """
+    if provided is None or not str(provided):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="No overlay secret provided")
+    if not overlay_secret_matches(provided, await ensure_overlay_secret(db, user)):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid overlay secret")

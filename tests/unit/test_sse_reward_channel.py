@@ -1,15 +1,17 @@
 # ruff: noqa: S101, S105, S106, S107, ARG001, ARG002, ARG005, PT011, SLF001
 
-"""SSE-канал reward (routers/sse.py): доступ по overlay_secret только каналам приватного
-оверлея «Вода», подписка «на все награды» привязана к соединению (services/reward_eventsub.py)."""
+"""SSE-каналы (routers/sse.py): какие закрыты overlay_secret, а какие публичны (docs/overlays.md);
+канал reward держит подписку «на все награды» (services/reward_eventsub.py); лимит на адрес."""
 
 import asyncio
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
 from fastapi import HTTPException
+from starlette.requests import Request
 
 import routers.sse as sse_module
 from routers.sse import sse
@@ -27,6 +29,13 @@ class FakeDb:
         return SimpleNamespace(scalar_one_or_none=lambda: self.user)
 
 
+class NoDb:
+    """База, к которой роут обращаться не должен."""
+
+    async def execute(self, stmt):  # noqa: ARG002
+        raise AssertionError("public channel must not query the database")
+
+
 class FakeSseManager:
     def __init__(self) -> None:
         self.conns: list[tuple[int, SSEChannel, SimpleNamespace]] = []
@@ -42,16 +51,20 @@ def make_user(login: str = "quantum075", secret: UUID | None = SECRET) -> Simple
     return SimpleNamespace(twitch_id=str(OWNER_ID), login_name=login, overlay_secret=secret)
 
 
-def make_world(user, *, monkeypatch, tick: AsyncMock | None = None, real_attach: bool = False):
+def make_world(user, *, monkeypatch, tick: AsyncMock | None = None, real_attach: bool = False, ip: str | None = None):
     """Зависимости роута. По умолчанию reward_eventsub.attach/on_heartbeat_tick — моки;
-    real_attach оставляет настоящий attach (для сценария «Twitch недоступен»)."""
+    real_attach оставляет настоящий attach (для сценария «Twitch недоступен»).
+    ip — адрес клиента в X-Forwarded-For (без него лимит на адрес не считается)."""
     attach = AsyncMock()
     if not real_attach:
         monkeypatch.setattr(sse_module.reward_eventsub, "attach", attach)
     monkeypatch.setattr(sse_module.reward_eventsub, "on_heartbeat_tick", tick or AsyncMock())
     monkeypatch.setattr(sse_module, "SSE_HEARTBEAT_S", 0.01)
     ssem = FakeSseManager()
-    request = SimpleNamespace(is_disconnected=AsyncMock(return_value=False))
+    request = SimpleNamespace(
+        is_disconnected=AsyncMock(return_value=False),
+        headers={"x-forwarded-for": ip} if ip else {},
+    )
     deps = {
         "ssem": ssem,
         "db": FakeDb(user),
@@ -64,6 +77,29 @@ def make_world(user, *, monkeypatch, tick: AsyncMock | None = None, real_attach:
 
 async def open_reward_channel(deps, *, user_id: int = OWNER_ID, secret: UUID | None = SECRET, channel=None):
     return await sse(user_id=user_id, channel=channel or SSEChannel.REWARD, secret=secret, filter_pattern=None, **deps)
+
+
+async def open_and_close(deps, *, secret: UUID | None = SECRET, channel: SSEChannel) -> None:
+    """Открыть канал, запустить генератор и закрыть: только так отрабатывает finally с disconnect."""
+    response = await open_reward_channel(deps, secret=secret, channel=channel)
+    await anext(response.body_iterator)
+    await response.body_iterator.aclose()
+
+
+def attach_mock() -> AsyncMock:
+    """reward_eventsub.attach после make_world — AsyncMock (mypy видит тип настоящей функции)."""
+    return cast("AsyncMock", sse_module.reward_eventsub.attach)
+
+
+@pytest.fixture(autouse=True)
+def clean_ip_counters():
+    """Счётчик лимита глобальный: тест не должен оставлять в нём слоты соседним, даже упав."""
+    sse_module._active_by_ip.clear()
+    yield
+    sse_module._active_by_ip.clear()
+
+
+WRONG_SECRET = UUID("99999999-9999-4999-8999-999999999999")
 
 
 # ── Доступ ──────────────────────────────────────────────────────────────────
@@ -85,7 +121,7 @@ async def test_reward_channel_closed_for_channels_outside_allowlist(monkeypatch)
         await open_reward_channel(deps)
 
     assert exc.value.status_code == 404
-    sse_module.reward_eventsub.attach.assert_not_awaited()
+    attach_mock().assert_not_awaited()
 
 
 async def test_reward_channel_rejects_wrong_secret(monkeypatch) -> None:
@@ -113,7 +149,7 @@ async def test_public_channel_needs_no_secret_and_manages_no_subscription(monkey
     response = await open_reward_channel(deps, secret=None, channel=SSEChannel.TWITCH_EVENTS)
     await response.body_iterator.aclose()
 
-    sse_module.reward_eventsub.attach.assert_not_awaited()
+    attach_mock().assert_not_awaited()
 
 
 async def test_slovotron_channel_keeps_secret_check_without_reward_subscription(monkeypatch) -> None:
@@ -122,7 +158,7 @@ async def test_slovotron_channel_keeps_secret_check_without_reward_subscription(
     response = await open_reward_channel(deps, channel=SSEChannel.SLOVOTRON)
     await response.body_iterator.aclose()
 
-    sse_module.reward_eventsub.attach.assert_not_awaited()
+    attach_mock().assert_not_awaited()
     with pytest.raises(HTTPException) as exc:
         await open_reward_channel(deps, secret=None, channel=SSEChannel.SLOVOTRON)
     assert exc.value.status_code == 401
@@ -135,6 +171,89 @@ async def test_http_without_secret_is_401(client) -> None:
     assert resp.status_code == 401
 
 
+# ── Какие каналы закрыты (docs/overlays.md, «SSE-инфраструктура») ────────────
+
+
+@pytest.mark.parametrize("channel", [SSEChannel.MESSAGE, SSEChannel.TTS, SSEChannel.HEAT, SSEChannel.TWITCH_EVENTS])
+async def test_public_channels_need_no_secret(monkeypatch, channel) -> None:
+    """Публичные каналы (их данные и так видны всем в чате и в Twitch) открываются без
+    секрета и с любым секретом — установленные у стримеров ссылки на оверлеи не ломаются."""
+    ssem, _, deps = make_world(None, monkeypatch=monkeypatch)
+
+    await open_and_close(deps, secret=None, channel=channel)
+    await open_and_close(deps, secret=WRONG_SECRET, channel=channel)
+
+    assert [c[1] for c in ssem.conns] == [channel, channel]
+
+
+async def test_ai_sticker_channel_stays_public_for_hidden_gallery(monkeypatch) -> None:
+    """Канал стикеров публичен и при скрытой из профиля галерее: ссылки оверлея в OBS
+    заведены без секрета, проверка остановила бы показ стикеров у подключённых стримеров
+    (docs/overlays.md). Настройки канала не читаются — база не нужна."""
+    ssem, _, deps = make_world(None, monkeypatch=monkeypatch)
+    deps["db"] = NoDb()
+
+    await open_and_close(deps, secret=None, channel=SSEChannel.AI_STICKER)
+
+    assert [conn[1] for conn in ssem.conns] == [SSEChannel.AI_STICKER]
+
+
+# ── Лимит соединений с одного адреса ─────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        ({}, None),
+        ({"x-forwarded-for": "203.0.113.7"}, "203.0.113.7"),
+        # Последний адрес дописывает прокси — его и берём (первый мог прислать клиент).
+        ({"x-forwarded-for": "198.51.100.1, 203.0.113.7"}, "203.0.113.7"),
+        ({"x-forwarded-for": "  "}, None),
+    ],
+)
+def test_forwarded_client_ip(headers, expected) -> None:
+    assert sse_module._forwarded_client_ip(cast("Request", SimpleNamespace(headers=headers))) == expected
+
+
+async def test_sse_limit_per_client_ip(monkeypatch) -> None:
+    """С одного адреса — не больше SSE_MAX_CONNECTIONS_PER_IP одновременно: лишнее
+    соединение получает 429 до connect(), слот освобождается после разрыва."""
+    _, _, deps = make_world(None, monkeypatch=monkeypatch, ip="203.0.113.7")
+    limit = sse_module.SSE_MAX_CONNECTIONS_PER_IP
+
+    opened = [await open_reward_channel(deps, secret=None, channel=SSEChannel.TWITCH_EVENTS) for _ in range(limit)]
+    assert sse_module._active_by_ip["203.0.113.7"] == limit
+
+    with pytest.raises(HTTPException) as exc:
+        await open_reward_channel(deps, secret=None, channel=SSEChannel.TWITCH_EVENTS)
+    assert exc.value.status_code == 429
+
+    # Каждый разрыв освобождает свой слот.
+    for response in opened:
+        await anext(response.body_iterator)
+        await response.body_iterator.aclose()
+    assert "203.0.113.7" not in sse_module._active_by_ip
+
+
+async def test_sse_ip_slot_released_on_disconnect(monkeypatch) -> None:
+    _, _, deps = make_world(None, monkeypatch=monkeypatch, ip="203.0.113.8")
+
+    await open_and_close(deps, secret=None, channel=SSEChannel.TWITCH_EVENTS)
+
+    assert "203.0.113.8" not in sse_module._active_by_ip
+
+
+async def test_sse_response_has_no_cors_headers(monkeypatch) -> None:
+    """SSE читают только наши же страницы (тот же origin): CORS-заголовков с чужим
+    адресом и credentials в ответе быть не должно."""
+    _, _, deps = make_world(make_user(), monkeypatch=monkeypatch)
+
+    response = await open_reward_channel(deps, channel=SSEChannel.SLOVOTRON)
+    await response.body_iterator.aclose()
+
+    assert not any(header.lower().startswith("access-control-") for header in response.headers)
+
+
 # ── Соединение: подписка, heartbeat-тики, сообщения ─────────────────────────
 
 
@@ -144,7 +263,7 @@ async def test_reward_channel_attaches_subscription_for_channel(monkeypatch) -> 
     response = await open_reward_channel(deps)
     await response.body_iterator.aclose()
 
-    sse_module.reward_eventsub.attach.assert_awaited_once_with(deps["cache"], deps["twitch"], str(OWNER_ID))
+    attach_mock().assert_awaited_once_with(deps["cache"], deps["twitch"], str(OWNER_ID))
 
 
 async def test_reward_channel_survives_subscription_failure(monkeypatch) -> None:

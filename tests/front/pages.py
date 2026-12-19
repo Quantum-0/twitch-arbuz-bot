@@ -266,6 +266,16 @@ def _overlay_water(base_url: str) -> dict[str, Any]:
     }
 
 
+def _overlay_ai_sticker(base_url: str) -> dict[str, Any]:
+    """Оверлей ИИ-стикеров — без секрета, как заведены ссылки в OBS у стримеров."""
+    return {
+        "request": MockRequest(base_url),
+        "channel_id": 42,
+        "sticker_lifetime": 30,
+        "sticker_size": 192,
+    }
+
+
 def _ui_demo(base_url: str) -> dict[str, Any]:
     return {"request": MockRequest(base_url), "user": None}
 
@@ -430,6 +440,7 @@ PAGES: tuple[PageSpec, ...] = (
     PageSpec("/panel/tts", "tts.html", _tts),
     PageSpec("/panel/ai-stickers", "ai_stickers.html", _ai_stickers),
     PageSpec("/overlay/water", "overlays/water.html", _overlay_water),
+    PageSpec("/overlay/ai-sticker", "overlays/imggen.html", _overlay_ai_sticker),
     PageSpec("/ui-demo", "ui-demo.html", _ui_demo),
     PageSpec("/streamers", "streamers.html", _streamers),
     PageSpec("/stats", "stats.html", _user_only),
@@ -491,6 +502,7 @@ PAGE_MARKERS: dict[str, tuple[str, ...]] = {
     "/panel/tts": ("toggle-switch", "tts.js"),
     "/panel/ai-stickers": ("balance-card", "ai-stickers.js"),
     "/overlay/water": ("static/js/water.js", "sse/${CHANNEL_ID}/reward", "background: transparent"),
+    "/overlay/ai-sticker": ("/sse/42/ai-sticker", "api/user/not-shown-sticker-id?channel=42"),
     "/ui-demo": ("q0ui-switch", "q0ui-slider", "ui/index.js"),
     "/streamers": ("streamerCardTemplate",),
     "/stats": ("chart", "stats.js"),

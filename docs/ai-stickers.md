@@ -37,6 +37,9 @@
 7. PNG в S3 (`services/s3.py`) + метаданные в `GeneratedImage` → broadcast
    `sticker_file_id` в SSE `ai-sticker` → показ на оверлее `/overlay/ai-sticker`.
    `get_unshown`/`get_sticker` — выдача неотображённых (после перезагрузки оверлея).
+   SSE `ai-sticker` и `not-shown-sticker-id` публичны и без секрета — даже при скрытой
+   из профиля галерее (`ai_stickers_show_in_profile=False`): почему, см.
+   `docs/overlays.md` («SSE-инфраструктура»).
 
 ## Референсы персонажей (`CharacterInfo`)
 
