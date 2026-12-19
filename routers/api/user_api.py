@@ -37,7 +37,7 @@ from routers.api.user.stats import router as stats_router
 from routers.api.user.steam import router as steam_router
 from routers.api.user.streamers import router as streamers_router
 from routers.api.user.telegram import router as telegram_router
-from routers.security_helpers import user_auth
+from routers.security_helpers import streamer_by_overlay_secret, user_auth
 from schemas.api import (
     BoolResponseSchema,
     TTSExternalSpeechSchema,
@@ -48,6 +48,7 @@ from schemas.api import (
     UUIDResponseSchema,
 )
 from schemas.enums import FileStorageDir
+from services.cache import Cache
 from services.memes import MemealertsService
 from services.moderation import ModerationService
 from services.riot_integration import RiotIntegrationService
@@ -123,37 +124,58 @@ async def get_not_shown_sticker_id(
     channel: int,
     stickers: Annotated[StickersService, Depends(Provide[Container.stickers_service])],
 ) -> UUIDResponseSchema:
+    """Неотображённый стикер канала — догоняющий опрос оверлея ИИ-стикеров (imggen.html).
+
+    Публичный, как и SSE-канал ``ai-sticker``: ссылки оверлея в OBS заведены без секрета,
+    и его проверка остановила бы показ стикеров у уже подключённых стримеров.
+    """
     if unshown := await stickers.get_unshown(channel):
         return UUIDResponseSchema(id=unshown)
     raise HTTPException(404, "No stickers are not shown")
 
 
+# Кнопки док-панели словотрона: каждое нажатие — сообщение бота в чат канала,
+# поэтому лимит на канал, а при недоступном Redis — отказ (no_error=False), не пропуск.
+_SLOVOTRON_TIP_LIMIT_PER_MIN = 10
+_SLOVOTRON_RESTART_LIMIT_PER_MIN = 3
+
+
+async def _check_slovotron_button_limit(cache: Cache, streamer: User, button: str, limit_per_min: int) -> None:
+    if not await cache.check_rate_limit(
+        f"slovotron_button:{streamer.twitch_id}:{button}", limit=limit_per_min, window_s=60, no_error=False
+    ):
+        raise HTTPException(429, "Too many requests")
+
+
 @router.post("/slovotron/tip", status_code=204)
 @inject
 async def slovotron_tip(
-    db: Annotated[AsyncSession, Depends(get_db)],
+    streamer: Annotated[User, Depends(streamer_by_overlay_secret)],
     chat_bot: Annotated[ChatBot, Depends(Provide[Container.chat_bot])],
-    channel: Annotated[str, Query(...)],
+    cache: Annotated[Cache, Depends(Provide[Container.cache])],
 ):
-    q = sa.select(User).where(User.login_name == channel)
-    res: User | None = await db.scalar(q)
-    if not res:
-        raise HTTPException(status_code=404, detail="User not found")
-    await chat_bot.send_message(res, "!подсказка")
+    """Кнопка «Подсказка» док-панели словотрона: бот пишет ``!подсказка`` в чат.
+
+    Вызывается из OBS без сессии — по заголовку ``X-Overlay-Secret`` канала:
+    без секрета 401, с чужим 403, чаще лимита 429.
+    """
+    await _check_slovotron_button_limit(cache, streamer, "tip", _SLOVOTRON_TIP_LIMIT_PER_MIN)
+    await chat_bot.send_message(streamer, "!подсказка")
 
 
 @router.post("/slovotron/restart", status_code=204)
 @inject
 async def slovotron_restart(
-    db: Annotated[AsyncSession, Depends(get_db)],
+    streamer: Annotated[User, Depends(streamer_by_overlay_secret)],
     chat_bot: Annotated[ChatBot, Depends(Provide[Container.chat_bot])],
-    channel: Annotated[str, Query(...)],
+    cache: Annotated[Cache, Depends(Provide[Container.cache])],
 ):
-    q = sa.select(User).where(User.login_name == channel)
-    res: User | None = await db.scalar(q)
-    if not res:
-        raise HTTPException(status_code=404, detail="User not found")
-    await chat_bot.send_message(res, "!словотрон-рестарт")
+    """Кнопка «Рестарт» док-панели словотрона: бот пишет ``!словотрон-рестарт`` в чат.
+
+    Авторизация и лимит — как у ``slovotron_tip``.
+    """
+    await _check_slovotron_button_limit(cache, streamer, "restart", _SLOVOTRON_RESTART_LIMIT_PER_MIN)
+    await chat_bot.send_message(streamer, "!словотрон-рестарт")
 
 
 @router.get("/install-heat")

@@ -9,9 +9,11 @@ Provide-зависимости подменяем через dependency_override
 import inspect
 import uuid
 from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import httpx
+import pytest
 from jwt import DecodeError
 from memealerts.types.exceptions import MATokenExpiredError
 from twitchAPI.type import TwitchAPIException, TwitchResourceNotFound
@@ -24,6 +26,7 @@ from routers.api.user_api import (
     setup_ai_stickers,
     setup_memealert,
     setup_tts,
+    slovotron_restart,
     slovotron_tip,
     tts_external_speech,
     update_settings,
@@ -31,6 +34,7 @@ from routers.api.user_api import (
 )
 from services.twitch_token_service import TwitchTokenExpiredError
 from utils.enums import SSEChannel
+from utils.overlay_secret import compute_legacy_overlay_secret
 
 
 def _make_override(fake):
@@ -93,41 +97,111 @@ PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"0" * 64
 
 # ── not-shown-sticker-id / slovotron / install-heat ────────────────────────
 
+# test_user без overlay_secret: его секрет — legacy-значение (utils/overlay_secret.py).
+SLOVOTRON_SECRET = str(compute_legacy_overlay_secret("test_user"))
+WRONG_SECRET = str(uuid.uuid4())
+OWN_SECRET_HEADERS = {"X-Overlay-Secret": SLOVOTRON_SECRET}
 
-async def test_not_shown_sticker_id_found(client, user_auth_mock):
-    import uuid
 
+def _fake_cache(allowed: bool = True) -> SimpleNamespace:
+    return SimpleNamespace(check_rate_limit=AsyncMock(return_value=allowed))
+
+
+async def test_not_shown_sticker_id_found(client, test_user):
     sticker_id = uuid.uuid4()
     stickers = Mock(get_unshown=AsyncMock(return_value=sticker_id))
     with provide_overrides(get_not_shown_sticker_id, {"stickers": stickers}):
-        resp = await client.get("/api/user/not-shown-sticker-id", params={"channel": 1})
+        resp = await client.get("/api/user/not-shown-sticker-id", params={"channel": test_user.twitch_id})
 
     assert resp.status_code == 200
     assert resp.json()["id"] == str(sticker_id)
 
 
-async def test_not_shown_sticker_id_empty(client, user_auth_mock):
+async def test_not_shown_sticker_id_empty(client, test_user):
     stickers = Mock(get_unshown=AsyncMock(return_value=None))
     with provide_overrides(get_not_shown_sticker_id, {"stickers": stickers}):
-        resp = await client.get("/api/user/not-shown-sticker-id", params={"channel": 1})
+        resp = await client.get("/api/user/not-shown-sticker-id", params={"channel": test_user.twitch_id})
 
     assert resp.status_code == 404
 
 
-async def test_slovotron_tip_sends_hint(client, user_auth_mock, test_user):
+async def test_not_shown_sticker_id_stays_public_for_hidden_gallery(client, test_user):
+    """Стикеры скрыты из профиля — эндпоинт всё равно публичен: ссылка оверлея в OBS
+    заведена без секрета, проверка остановила бы показ стикеров у подключённых стримеров
+    (docs/overlays.md, «SSE-инфраструктура»)."""
+    test_user.settings.ai_stickers_show_in_profile = False
+    sticker_id = uuid.uuid4()
+    stickers = Mock(get_unshown=AsyncMock(return_value=sticker_id))
+    with provide_overrides(get_not_shown_sticker_id, {"stickers": stickers}):
+        resp = await client.get("/api/user/not-shown-sticker-id", params={"channel": test_user.twitch_id})
+
+    assert resp.status_code == 200
+    assert resp.json()["id"] == str(sticker_id)
+
+
+async def test_slovotron_tip_sends_hint(client, test_user):
     chat_bot = Mock(send_message=AsyncMock())
-    with provide_overrides(slovotron_tip, {"chat_bot": chat_bot}):
-        resp = await client.post("/api/user/slovotron/tip", params={"channel": test_user.login_name})
+    cache = _fake_cache()
+    with provide_overrides(slovotron_tip, {"chat_bot": chat_bot, "cache": cache}):
+        resp = await client.post(
+            "/api/user/slovotron/tip", params={"channel": test_user.login_name}, headers=OWN_SECRET_HEADERS
+        )
 
     assert resp.status_code == 204
     chat_bot.send_message.assert_awaited_once()
     assert chat_bot.send_message.await_args.args[1] == "!подсказка"
+    # Лимит кнопки не должен пропускать запрос при недоступном Redis.
+    assert cache.check_rate_limit.await_args.kwargs["no_error"] is False
 
 
-async def test_slovotron_tip_unknown_channel(client, user_auth_mock):
+async def test_slovotron_restart_sends_command(client, test_user):
     chat_bot = Mock(send_message=AsyncMock())
-    with provide_overrides(slovotron_tip, {"chat_bot": chat_bot}):
-        resp = await client.post("/api/user/slovotron/tip", params={"channel": "ghost"})
+    with provide_overrides(slovotron_restart, {"chat_bot": chat_bot, "cache": _fake_cache()}):
+        resp = await client.post(
+            "/api/user/slovotron/restart", params={"channel": test_user.login_name}, headers=OWN_SECRET_HEADERS
+        )
+
+    assert resp.status_code == 204
+    assert chat_bot.send_message.await_args.args[1] == "!словотрон-рестарт"
+
+
+@pytest.mark.parametrize("button", ["tip", "restart"])
+@pytest.mark.parametrize(
+    ("headers", "expected_status"),
+    [
+        ({}, 401),  # без секрета раньше любой мог заставить бота писать в чужом чате
+        ({"X-Overlay-Secret": WRONG_SECRET}, 403),
+        ({"X-Overlay-Secret": SLOVOTRON_SECRET}, 204),
+    ],
+)
+async def test_slovotron_buttons_need_channel_secret(client, test_user, button, headers, expected_status):
+    chat_bot = Mock(send_message=AsyncMock())
+    route = slovotron_tip if button == "tip" else slovotron_restart
+    with provide_overrides(route, {"chat_bot": chat_bot, "cache": _fake_cache()}):
+        resp = await client.post(
+            f"/api/user/slovotron/{button}", params={"channel": test_user.login_name}, headers=headers
+        )
+
+    assert resp.status_code == expected_status
+    assert chat_bot.send_message.await_count == (1 if expected_status == 204 else 0)
+
+
+async def test_slovotron_tip_rate_limited(client, test_user):
+    """Лимит кнопки: 429, сообщение в чат не уходит."""
+    chat_bot = Mock(send_message=AsyncMock())
+    with provide_overrides(slovotron_tip, {"chat_bot": chat_bot, "cache": _fake_cache(allowed=False)}):
+        resp = await client.post(
+            "/api/user/slovotron/tip", params={"channel": test_user.login_name}, headers=OWN_SECRET_HEADERS
+        )
+
+    assert resp.status_code == 429
+    chat_bot.send_message.assert_not_awaited()
+
+
+async def test_slovotron_tip_unknown_channel(client, test_user):
+    chat_bot = Mock(send_message=AsyncMock())
+    with provide_overrides(slovotron_tip, {"chat_bot": chat_bot, "cache": _fake_cache()}):
+        resp = await client.post("/api/user/slovotron/tip", params={"channel": "ghost"}, headers=OWN_SECRET_HEADERS)
 
     assert resp.status_code == 404
 

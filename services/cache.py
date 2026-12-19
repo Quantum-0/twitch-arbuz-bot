@@ -142,7 +142,10 @@ class Cache:
                 raise
         return 0
 
-    async def check_rate_limit(self, key: str, limit: int, window_s: int) -> bool:
+    async def check_rate_limit(self, key: str, limit: int, window_s: int, *, no_error: bool = True) -> bool:
+        """True — лимит не превышен. При недоступности Redis по умолчанию пропускаем
+        запрос (fail-open); ``no_error=False`` — исключение наружу, для лимитов,
+        пропускать которые нельзя (сообщения бота по кнопке без сессии)."""
         key = "rate_limit:" + key
         try:
             count = await self._r.incr(key)
@@ -154,6 +157,8 @@ class Cache:
             return count <= limit
         except Exception:
             error_throttled(logger, "redis:cache_rate_limit", "Error checking rate limit in redis")
+            if not no_error:
+                raise
             return True
 
 

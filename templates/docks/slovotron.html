@@ -222,56 +222,43 @@
         }
     };
 
-    document.getElementById('btn-tip').addEventListener('click', function() {
-        fetch("{{request.base_url}}api/user/slovotron/tip?channel={{user.login_name}}", {
+    // Кнопки док-панели вызывают API без сессии: секрет — тот же, что у SSE-канала
+    // (сервер сверяет его с overlay_secret канала по заголовку X-Overlay-Secret).
+    function sendSlovotronCommand(url) {
+        fetch(url, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
+                'X-Overlay-Secret': '{{secret}}',
             },
             body: JSON.stringify({})
         })
         .then(response => {
-            // Проверяем, успешен ли ответ (статус 200-299)
-            if (!response.ok) {
-                throw new Error('Сетевая ошибка');
+            if (response.status === 429) {
+                // Нажали чаще лимита кнопки.
+                alert('Слишком часто! Подождите немного.');
+                return;
             }
-            return response.json(); // Преобразуем ответ в JSON
-        })
-        .then(data => {
-            // 3. Обработка успешного ответа
-            console.log('Успех:', data);
+            if (!response.ok) {
+                // 401/403 — секрет канала сброшен в панели (ссылку dock-панели нужно перевзять), 5xx — сбой сервиса.
+                alert('Запрос не отправлен (код ' + response.status + ').');
+                return;
+            }
+            // Успех — 204 без тела.
             alert('Запрос успешно отправлен!');
         })
         .catch(error => {
-            // Обработка ошибок
             console.error('Ошибка:', error);
+            alert('Сетевая ошибка: запрос не отправлен.');
         });
+    }
+
+    document.getElementById('btn-tip').addEventListener('click', function() {
+        sendSlovotronCommand("{{request.base_url}}api/user/slovotron/tip?channel={{user.login_name}}");
     });
 
     document.getElementById('btn-restart').addEventListener('click', function() {
-        fetch("{{request.base_url}}api/user/slovotron/restart?channel={{user.login_name}}", {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({})
-        })
-        .then(response => {
-            // Проверяем, успешен ли ответ (статус 200-299)
-            if (!response.ok) {
-                throw new Error('Сетевая ошибка');
-            }
-            return response.json(); // Преобразуем ответ в JSON
-        })
-        .then(data => {
-            // 3. Обработка успешного ответа
-            console.log('Успех:', data);
-            alert('Запрос успешно отправлен!');
-        })
-        .catch(error => {
-            // Обработка ошибок
-            console.error('Ошибка:', error);
-        });
+        sendSlovotronCommand("{{request.base_url}}api/user/slovotron/restart?channel={{user.login_name}}");
     });
 </script>
 </body>

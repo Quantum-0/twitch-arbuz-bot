@@ -7,7 +7,7 @@ from typing import Annotated
 from uuid import UUID
 
 import sqlalchemy as sa
-from fastapi import Depends, Header, HTTPException, Security
+from fastapi import Depends, Header, HTTPException, Query, Security
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from opentelemetry import trace
 from sqlalchemy.exc import DBAPIError
@@ -250,3 +250,17 @@ async def verify_overlay_secret(db: AsyncSession, user: User, provided: str | UU
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="No overlay secret provided")
     if not overlay_secret_matches(provided, await ensure_overlay_secret(db, user)):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid overlay secret")
+
+
+async def streamer_by_overlay_secret(
+    db: Annotated[AsyncSession, Depends(get_db)],
+    channel: Annotated[str, Query(description="Логин канала")],
+    secret: Annotated[str | None, Header(alias="X-Overlay-Secret")] = None,
+) -> User:
+    """Зависимость для API, которые вызываются без сессии с ``channel`` в query:
+    канал по логину + заголовок ``X-Overlay-Secret``."""
+    user: User | None = (await db.execute(sa.select(User).where(User.login_name == channel))).scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    await verify_overlay_secret(db, user, secret)
+    return user

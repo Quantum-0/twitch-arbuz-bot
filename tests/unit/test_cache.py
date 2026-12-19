@@ -218,6 +218,13 @@ class TestRateLimit:
         cache._r = BrokenRedis(RedisError("down"))
         assert await cache.check_rate_limit("rl", limit=1, window_s=60) is True
 
+    async def test_redis_error_can_raise(self):
+        """no_error=False — для лимитов, которые пропускать нельзя: исключение наружу."""
+        cache = Cache(FakeRedis(), FakeRedis())
+        cache._r = BrokenRedis(RedisError("down"))
+        with pytest.raises(RedisError):
+            await cache.check_rate_limit("rl", limit=1, window_s=60, no_error=False)
+
 
 class TestPickleRoundtrip:
     async def test_complex_object_cached(self, cache, binary_redis):

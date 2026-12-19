@@ -207,6 +207,9 @@ Twitch доставляет события «хотя бы один раз» (п
 `POST /api/webhook/slovotron` (auth по overlay_secret канала): `game-new` (новое
 слово) и `game-win` (победитель) → SSE-канал `slovotron`; при победе бот пишет в
 чат «@победитель угадывает слово «X»! Поздравляем!». Dock-панель для OBS:
-`/dock/{channel}/slovotron`. API-кнопки `/api/user/slovotron/tip|restart` — бот
-пишет `!подсказка` / `!словотрон-рестарт` в чат. Файлы: `services/slovotron.py`,
-`routers/api/slovotron_webhook.py`, `schemas/slovotron.py`.
+`/dock/{channel}/slovotron` (страница — только с `?secret=` владельца). Кнопки
+док-панели `/api/user/slovotron/tip|restart` (`?channel=<логин>` + заголовок
+`X-Overlay-Secret`) — бот пишет `!подсказка` / `!словотрон-рестарт` в чат. Без секрета —
+401, с чужим — 403; чаще лимита (10 подсказок и 3 рестарта в минуту на канал) — 429;
+при недоступном Redis кнопка отвечает ошибкой, а не пропускает (`check_rate_limit(no_error=False)`).
+Файлы: `services/slovotron.py`, `routers/api/slovotron_webhook.py`, `schemas/slovotron.py`.
