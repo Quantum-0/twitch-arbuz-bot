@@ -6,7 +6,6 @@ handle_chat_connected (приватные чаты) покрыт в test_telegra
 здесь stream-флоу, результаты доставок, сверка подписок и очистка привязок.
 """
 
-import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -186,9 +185,6 @@ async def test_result_non_stream_request_id_ignored(db_session, test_user):
 
 async def test_result_non_stream_failure_logged(db_session, test_user, caplog):
     """Неудачи прочих доставок (не stream, не клипы) больше не пропадают молча."""
-    # alembic (fileConfig в env.py, миграции тестовой БД) disable'ит существующие логгеры.
-    logger = logging.getLogger("services.telegram_integration")
-    logger.disabled = False
     await add_tg_settings(db_session, test_user.id)
     payload = {"request_id": "sticker:1:2", "success": False, "error": "chat not found"}
 
@@ -227,9 +223,6 @@ async def test_result_clip_delivery_applied_to_ledger(db_session, test_user):
 
 
 async def test_result_clip_delivery_unknown_row_ignored(db_session, test_user, caplog):
-    # См. test_result_non_stream_failure_logged: логгер disable'ится миграциями тестовой БД.
-    logger = logging.getLogger("services.clips_ledger")
-    logger.disabled = False
     with caplog.at_level("WARNING", logger="services.clips_ledger"):
         await handle_telegram_result(
             {"request_id": "clip:999999", "success": True, "message_id": "1"}, lambda: SessionCtx(db_session)

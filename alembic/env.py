@@ -17,8 +17,10 @@ db_sync_url = os.getenv("DB_SYNC_URL")
 assert db_sync_url
 config.set_main_option("sqlalchemy.url", db_sync_url)
 
-# Interpret the config file for Python logging.
-fileConfig(config.config_file_name)
+# Настройка логирования из alembic.ini. Существующие логгеры не отключаем: в тестах
+# миграции выполняются внутри процесса pytest, и с дефолтным disable_existing_loggers=True
+# все логгеры, созданные до первой миграции, молчали бы до конца сессии (caplog их не видел).
+fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 # add your model's MetaData object here
 # for 'autogenerate' support
