@@ -20,6 +20,7 @@ from services.bans import MAX_BAN_DURATION, BanService, looks_like_duration, par
 from twitch.chat.base.base_command import Command
 from twitch.client.twitch import Twitch
 from twitch.state_manager import SMParam, StateManager, cooldown_ttl
+from twitch.user_list_manager import UserListManager
 from utils.chat_roles import is_streamer_or_moderator
 
 logger = logging.getLogger(__name__)
@@ -41,19 +42,30 @@ def _format_duration(delta: timedelta) -> str:
     return " ".join(parts) or "меньше минуты"
 
 
-class BanCommand(Command):
-    command_name = "ban"
-    command_aliases = ["бан", "ban"]
-    command_description = "Бан зрителя на канале (только для стримера и модераторов)"
+class _ModerationCommand(Command):
+    """Общее для ``!бан`` и ``!разбан``: Twitch (поиск пользователя) и сервис банов."""
 
     cooldown_timer_per_user = _MODERATION_COMMAND_COOLDOWN
 
-    def __init__(self, sm: StateManager, send_message, db_session_factory=None):
-        super().__init__(sm, send_message, db_session_factory)
-        from container_runtime import get_container
+    def __init__(
+        self,
+        sm: StateManager,
+        send_message,
+        db_session_factory=None,
+        *,
+        chatters: UserListManager | None = None,
+        twitch: Twitch,
+        bans: BanService,
+    ):
+        super().__init__(sm, send_message, db_session_factory, chatters=chatters)
+        self._twitch: Twitch = twitch
+        self._bans: BanService = bans
 
-        self._twitch: Twitch = get_container().twitch()
-        self._bans: BanService = get_container().bans()
+
+class BanCommand(_ModerationCommand):
+    command_name = "ban"
+    command_aliases = ["бан", "ban"]
+    command_description = "Бан зрителя на канале (только для стримера и модераторов)"
 
     def is_enabled(self, streamer_settings: TwitchUserSettings) -> bool:
         return True
@@ -173,19 +185,10 @@ class BanCommand(Command):
         await self.send_response(chat=streamer, message=f"{target.display_name} забанен{term}{tail}")
 
 
-class UnbanCommand(Command):
+class UnbanCommand(_ModerationCommand):
     command_name = "unban"
     command_aliases = ["разбан", "unban"]
     command_description = "Снять бан зрителя на канале (только для стримера и модераторов)"
-
-    cooldown_timer_per_user = _MODERATION_COMMAND_COOLDOWN
-
-    def __init__(self, sm: StateManager, send_message, db_session_factory=None):
-        super().__init__(sm, send_message, db_session_factory)
-        from container_runtime import get_container
-
-        self._twitch: Twitch = get_container().twitch()
-        self._bans: BanService = get_container().bans()
 
     def is_enabled(self, streamer_settings: TwitchUserSettings) -> bool:
         return True

@@ -10,6 +10,7 @@ from schemas.twitch import ChatMessageWebhookEventSchema
 from services.statistics import StatisticsService
 from twitch.chat.base.base_command import Command
 from twitch.state_manager import StateManager
+from twitch.user_list_manager import UserListManager
 
 logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
@@ -38,6 +39,7 @@ class CommandsManager:
         send_message: Callable[..., Awaitable[None]],
         db_session_factory: Callable[[], AsyncSession] | None = None,
         statistics: StatisticsService | None = None,
+        chatters: UserListManager | None = None,
     ):
         self.commands: list[Command] = []
         self._aliases: set[str] = set()
@@ -45,9 +47,11 @@ class CommandsManager:
         self._send_message = send_message
         self._db_session_factory = db_session_factory
         self._statistics = statistics
+        self._chatters = chatters
 
-    def register(self, command: type[Command]):
-        cmd = command(self._sm, self._send_message, self._db_session_factory)
+    def register(self, command: type[Command], **services):
+        """Создать команду; ``services`` — её явные зависимости (см. ChatBot.startup)."""
+        cmd = command(self._sm, self._send_message, self._db_session_factory, chatters=self._chatters, **services)
         self.commands.append(cmd)
         self._aliases.update(f"!{alias}".lower() for alias in cmd.command_aliases)
         logger.info(f"Command {command} was registered")

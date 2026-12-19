@@ -16,7 +16,8 @@ from schemas.twitch import ChatMessageWebhookEventSchema
 from services.riot import RiotError, RiotUnsupportedGameError
 from services.riot_integration import VALORANT_UNSUPPORTED_REPLY, RiotIntegrationService
 from twitch.chat.handlers.handlers import CommonMessagesHandler, HandlerResult
-from twitch.state_manager import SMParam
+from twitch.state_manager import SMParam, StateManager
+from twitch.user_list_manager import UserListManager
 from utils.chat_roles import classify_chatter
 
 logger = logging.getLogger(__name__)
@@ -72,12 +73,6 @@ _RE_LAST = re.compile(
 )
 
 
-def integration() -> RiotIntegrationService:
-    from container_runtime import get_container
-
-    return get_container().riot_integration()
-
-
 class RiotQuestionHandler(CommonMessagesHandler):
     """Базовый хендлер вопроса: адресация стримеру, привязка, КД на канал."""
 
@@ -85,6 +80,18 @@ class RiotQuestionHandler(CommonMessagesHandler):
     cooldown_key: str
     setting: str
     pattern: re.Pattern[str]
+
+    def __init__(
+        self,
+        sm: StateManager,
+        send_message,
+        db_session_factory=None,
+        *,
+        chatters: UserListManager | None = None,
+        riot_integration: RiotIntegrationService,
+    ):
+        super().__init__(sm, send_message, db_session_factory, chatters=chatters)
+        self._riot = riot_integration
 
     def is_enabled(self, streamer_settings: TwitchUserSettings) -> bool:
         return getattr(streamer_settings, self.setting)
@@ -159,7 +166,7 @@ class RiotPartyHandler(RiotQuestionHandler):
     pattern = _RE_PARTY
 
     async def answer(self, account: RiotAccount) -> str | None:
-        return await integration().party_text(account)
+        return await self._riot.party_text(account)
 
 
 class RiotMainsQuestionHandler(RiotQuestionHandler):
@@ -170,11 +177,10 @@ class RiotMainsQuestionHandler(RiotQuestionHandler):
     pattern = _RE_MAINS
 
     async def answer(self, account: RiotAccount) -> str | None:
-        service = integration()
         # Вопрос про текущую игру: вне игры не отвечаем (docs/riot.md).
-        if await service.live_game(account) is None:
+        if await self._riot.live_game(account) is None:
             return None
-        return await service.mains_text(account)
+        return await self._riot.mains_text(account)
 
 
 class RiotLastGameQuestionHandler(RiotQuestionHandler):
@@ -185,4 +191,4 @@ class RiotLastGameQuestionHandler(RiotQuestionHandler):
     pattern = _RE_LAST
 
     async def answer(self, account: RiotAccount) -> str | None:
-        return await integration().last_game_text(account)
+        return await self._riot.last_game_text(account)

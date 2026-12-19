@@ -9,8 +9,9 @@ import logging
 
 from database.models import TwitchUserSettings, User
 from schemas.twitch import ChatMessageWebhookEventSchema
-from services.stream_category import ApplyResult
+from services.stream_category import ApplyResult, StreamCategoryService
 from twitch.chat.base.base_command import Command
+from twitch.user_list_manager import UserListManager
 from utils.chat_roles import is_streamer_or_moderator
 
 logger = logging.getLogger(__name__)
@@ -21,14 +22,24 @@ class CategoryCommand(Command):
     command_aliases = ["сменитьигру", "категория", "игра", "game", "category", "cat"]
     command_description = "Какая игра сейчас на стриме; !сменитьигру <игра> — сменить категорию (стример/модераторы)"
 
+    def __init__(
+        self,
+        sm,
+        send_message,
+        db_session_factory=None,
+        *,
+        chatters: UserListManager | None = None,
+        stream_category: StreamCategoryService,
+    ):
+        super().__init__(sm, send_message, db_session_factory, chatters=chatters)
+        self._stream_category = stream_category
+
     def is_enabled(self, streamer_settings: TwitchUserSettings) -> bool:
         return streamer_settings.enable_category
 
     async def handle(self, streamer: User, message: ChatMessageWebhookEventSchema):
         await super().handle(streamer, message)
-        from container_runtime import get_container
-
-        service = get_container().stream_category()
+        service = self._stream_category
         issuer = message.chatter_user_name
         _, _, query = message.message.text.partition(" ")
         query = query.strip()

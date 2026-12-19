@@ -5,9 +5,12 @@ from opentelemetry import trace
 
 from database.models import TwitchUserSettings, User
 from schemas.twitch import ChatMessageWebhookEventSchema
+from services.achievements import AchievementsService
+from services.pants import PantsService
 from twitch.chat.base.base_command import Command
 from twitch.chat.commands.pants import PantsRaffleMixin, get_live_raffle_target
-from twitch.state_manager import SMParam, cooldown_ttl
+from twitch.state_manager import SMParam, StateManager, cooldown_ttl
+from twitch.user_list_manager import UserListManager
 
 logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
@@ -33,6 +36,20 @@ class PantsChangeCommand(PantsRaffleMixin, Command):
     command_name = "pants_change"
     command_aliases = ["сменитьтрусы", "сменатрусов", "changepants"]
     command_description = "Сменить свои трусы и разыграть старые"
+
+    def __init__(
+        self,
+        sm: StateManager,
+        send_message,
+        db_session_factory=None,
+        *,
+        chatters: UserListManager | None = None,
+        pants: PantsService,
+        achievements: AchievementsService,
+    ):
+        super().__init__(sm, send_message, db_session_factory, chatters=chatters)
+        self._pants = pants
+        self._achievements = achievements
 
     def is_enabled(self, streamer_settings: TwitchUserSettings) -> bool:
         return streamer_settings.enable_pants
@@ -75,16 +92,12 @@ class PantsChangeCommand(PantsRaffleMixin, Command):
         if pants_user:
             return f"Невозможно поменять трусы, пока не разыграли трусы @{pants_user}"
 
-        target = await self.chat_bot.get_active_chatter(streamer.login_name, user)
+        target = await self.chatters.get_active_chatter(streamer.login_name, user)
         if target is None:
             return "Не вижу тебя в чате :<"
 
-        from container_runtime import get_container
-
         try:
-            old_style, new_style = (
-                await get_container().pants().change_style(target.twitch_id, target.login, target.name)
-            )
+            old_style, new_style = await self._pants.change_style(target.twitch_id, target.login, target.name)
         except Exception:
             logger.warning("Pants: change_style failed", exc_info=True)
             return "Что-то сломалось в стиралке, и трусы не поменялись :с Попробуй ещё раз чуть позже!"

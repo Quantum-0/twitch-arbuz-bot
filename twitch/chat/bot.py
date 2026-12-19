@@ -1,11 +1,11 @@
 import asyncio
 import json
 import logging.config
-import random
 from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from time import monotonic, time
 from typing import Any
 from uuid import UUID
@@ -22,12 +22,19 @@ from exceptions import ToManyChatUnsubscribesStartupException, UserNotFoundInDat
 from schemas.api import StatsType
 from schemas.enums import BanFeature, ChatterRole
 from schemas.twitch import ChatMessageWebhookEventSchema
+from services.achievements import AchievementsService
 from services.bans import BanService
+from services.moderation import ModerationService
 from services.mqtt import MQTTClient
+from services.pants import PantsService
+from services.riot_integration import RiotIntegrationService
 from services.sse_manager import SSEManager
 from services.statistics import StatisticsService
+from services.stream_category import StreamCategoryService
 from twitch.chat.command_manager import CommandsManager
 from twitch.chat.commands import *  # noqa: F403
+from twitch.chat.commands.pants import PantsCommand
+from twitch.chat.commands.pants_change import PantsChangeCommand
 from twitch.chat.commands.riot import RIOT_COMMANDS
 from twitch.chat.handlers import GameQuestionHandler, GiveMemesHandler, PantsRaffleHandler, ThanksHandler
 from twitch.chat.handlers.handlers import (
@@ -41,9 +48,9 @@ from twitch.chat.handlers.riot_questions import RiotLastGameQuestionHandler, Rio
 from twitch.chat.handlers.tts import TTSHandler
 from twitch.client.twitch import Twitch
 from twitch.state_manager import StateManager
-from twitch.user_list_manager import ActiveChatter, UserListManager
+from twitch.user_list_manager import UserListManager
 from twitch.utils import delay_to_seconds
-from utils.chat_roles import THIS_BOT_NAME, classify_chatter
+from utils.chat_roles import classify_chatter
 from utils.enums import SSEChannel
 from utils.logging_conf import LOGGING_CONFIG
 
@@ -65,6 +72,24 @@ _message_processing_start: ContextVar[float | None] = ContextVar("_message_proce
 _message_processing_task: ContextVar[int | None] = ContextVar("_message_processing_task", default=None)
 
 
+@dataclass(frozen=True)
+class ChatServices:
+    """Сервисы, которые нужны командам и хендлерам чата, а не самому ``ChatBot``.
+
+    Собираются контейнером (``Container.chat_services``) и выдаются при регистрации
+    в ``ChatBot.startup`` — вместо ``get_container()`` внутри команд, из-за которого
+    команды нельзя было собрать с явными зависимостями. Ни один из этих сервисов
+    не зависит от чата, цикла нет. ``Twitch``, ``bans``, ``sse_manager`` и
+    ``statistics`` командам достаются из самого ``ChatBot``.
+    """
+
+    pants: PantsService
+    achievements: AchievementsService
+    riot_integration: RiotIntegrationService
+    stream_category: StreamCategoryService
+    moderation: ModerationService
+
+
 class ChatBot:
     _chat: Chat = None  # type: ignore
     _joined_channels: list[str] = []
@@ -78,6 +103,8 @@ class ChatBot:
         statistics: StatisticsService | None = None,
         sse_manager: SSEManager | None = None,
         bans: BanService | None = None,
+        *,
+        services: ChatServices,
     ) -> None:
         self._user_list_manager = UserListManager()
         self._twitch: Twitch = None  # type: ignore
@@ -85,11 +112,16 @@ class ChatBot:
         self._statistics = statistics
         self._sse_manager = sse_manager
         self._bans = bans
+        self._services = services
         self._handler_manager: MessagesHandlerManager = MessagesHandlerManager(
-            state_manager, self.send_message, self._db_session_factory
+            state_manager, self.send_message, self._db_session_factory, chatters=self._user_list_manager
         )
         self._command_manager = CommandsManager(
-            state_manager, self.send_message, self._db_session_factory, statistics=statistics
+            state_manager,
+            self.send_message,
+            self._db_session_factory,
+            statistics=statistics,
+            chatters=self._user_list_manager,
         )
         self._msg_q: deque[UUID] = deque(maxlen=32)
         self._mqtt = mqtt
@@ -97,6 +129,7 @@ class ChatBot:
     async def startup(self, twitch: Twitch):
         chat = await twitch.build_chat_client()
         self._twitch = twitch
+        services = self._services
 
         async def on_message(msg: ChatMessageWebhookEventSchema):
             # asyncio.run_coroutine_threadsafe(self.on_message(msg), event_loop)
@@ -106,16 +139,21 @@ class ChatBot:
         self._handler_manager.register(PantsRaffleHandler)
         self._handler_manager.register(UnlurkHandler)
         # До HelloHandler: иначе «привет, а что за игра?» в адрес бота съедается приветствием.
-        self._handler_manager.register(GameQuestionHandler)
+        self._handler_manager.register(GameQuestionHandler, stream_category=services.stream_category)
         # Вопросы про Riot-аккаунт — после «что за игра», чтобы «во что играешь» не перехватывалось.
-        self._handler_manager.register(RiotPartyHandler)
-        self._handler_manager.register(RiotMainsQuestionHandler)
-        self._handler_manager.register(RiotLastGameQuestionHandler)
+        for question_handler in (RiotPartyHandler, RiotMainsQuestionHandler, RiotLastGameQuestionHandler):
+            self._handler_manager.register(question_handler, riot_integration=services.riot_integration)
         self._handler_manager.register(HelloHandler)
         self._handler_manager.register(IAmBotHandler)
         self._handler_manager.register(ThanksHandler)
         self._handler_manager.register(GiveMemesHandler)
-        self._handler_manager.register(TTSHandler)
+        self._handler_manager.register(
+            TTSHandler,
+            sse_manager=self._sse_manager,
+            bans=self._bans,
+            moderation=services.moderation,
+            statistics=self._statistics,
+        )
         self._command_manager.register(CmdlistCommand)  # noqa: F405
         self._command_manager.register(DiceCommand)  # noqa: F405
         self._command_manager.register(BiteCommand)  # noqa: F405
@@ -133,12 +171,12 @@ class ChatBot:
         self._command_manager.register(PastaCommand)  # noqa: F405
         self._command_manager.register(HugCommand)  # noqa: F405
         self._command_manager.register(LurkCommand)  # noqa: F405
-        self._command_manager.register(PantsCommand)  # noqa: F405
+        self._command_manager.register(PantsCommand, pants=services.pants, achievements=services.achievements)
         self._command_manager.register(PantsDenyCommand)  # noqa: F405
-        self._command_manager.register(PantsChangeCommand)  # noqa: F405
-        self._command_manager.register(MyPantsCommand)  # noqa: F405
-        self._command_manager.register(PantsCollectionCommand)  # noqa: F405
-        self._command_manager.register(PantsChannelTopCommand)  # noqa: F405
+        self._command_manager.register(PantsChangeCommand, pants=services.pants, achievements=services.achievements)
+        self._command_manager.register(MyPantsCommand, pants=services.pants)  # noqa: F405
+        self._command_manager.register(PantsCollectionCommand, pants=services.pants)  # noqa: F405
+        self._command_manager.register(PantsChannelTopCommand, pants=services.pants)  # noqa: F405
         self._command_manager.register(PantsRatingCommand)  # noqa: F405
         self._command_manager.register(WhoAmICommand)  # noqa: F405
         self._command_manager.register(LinkDisCommand)  # noqa: F405
@@ -148,11 +186,11 @@ class ChatBot:
         self._command_manager.register(LinksCommand)  # noqa: F405
         self._command_manager.register(MemealertsLinkCommand)  # noqa: F405
         self._command_manager.register(SteamCommand)  # noqa: F405
-        self._command_manager.register(BanCommand)  # noqa: F405
-        self._command_manager.register(UnbanCommand)  # noqa: F405
-        self._command_manager.register(CategoryCommand)  # noqa: F405
+        self._command_manager.register(BanCommand, twitch=twitch, bans=self._bans)  # noqa: F405
+        self._command_manager.register(UnbanCommand, twitch=twitch, bans=self._bans)  # noqa: F405
+        self._command_manager.register(CategoryCommand, stream_category=services.stream_category)  # noqa: F405
         for riot_command in RIOT_COMMANDS:
-            self._command_manager.register(riot_command)
+            self._command_manager.register(riot_command, riot_integration=services.riot_integration)
 
         # chat.register_event(ChatEvent.MESSAGE, on_message)
         logger.debug("On_message handler registered")
@@ -497,64 +535,3 @@ class ChatBot:
         ):
             result.append((name, delay_to_seconds(dt - last_active) + " назад"))
         return result
-
-    async def get_last_active_users_with_ids(self, user: User | str) -> list[tuple[str, int]]:
-        """Активные чаттеры канала: (display_name, twitch_id). Для ключей стейта по id
-        (коллизии/смены display name, см. TARGET_COOLDOWN PantsCommand)."""
-        return [
-            (entry.name, entry.twitch_id)
-            for entry in self._user_list_manager.get_active_entries(user.login_name if isinstance(user, User) else user)
-        ]
-
-    async def get_active_chatter(self, channel: User | str, name: str) -> ActiveChatter | None:
-        """Активный чаттер по display name (case-insensitive) — тройка id/login/name."""
-        return next(
-            (
-                entry
-                for entry in self._user_list_manager.get_active_entries(
-                    channel.login_name if isinstance(channel, User) else channel
-                )
-                if entry.name.lower() == name.lower()
-            ),
-            None,
-        )
-
-    async def get_user_last_active(self, channel: str, user: str) -> float | None:
-        return self._user_list_manager.get_last_active(channel, user)
-
-    async def get_random_active_user(self, channel: User | str, max_period_sec: float = 30 * 60) -> str:
-        users = self._user_list_manager.get_active_users(
-            channel.login_name if isinstance(channel, User) else channel,
-            timeout=max_period_sec,
-        )
-        return random.choice(users)[0]
-
-    async def get_random_active_bot(self, channel: User | str, include_self: bool = True) -> str | None:
-        """Случайный активный бот канала (роль BOT по бейджам/KNOWN_BOTS).
-
-        ``include_self=True`` — пул всегда дополнен нашим ботом (для таргет-команд
-        вроде «!кусь бота»: он не попадает в собственный список активных, потому
-        что его исходящие сообщения не приходят вебхуком). ``None`` — ботов нет.
-        """
-        bots = self._user_list_manager.get_active_by_roles(
-            channel.login_name if isinstance(channel, User) else channel,
-            roles=(ChatterRole.BOT,),
-            timeout=30 * 60,
-        )
-        if include_self:
-            bots.append(THIS_BOT_NAME)
-        if not bots:
-            return None
-        return random.choice(bots)
-
-    async def get_random_active_mod(self, channel: User | str) -> str | None:
-        """Случайный активный модератор канала (moderator/lead_moderator);
-        ``None`` — модераторов в чате нет."""
-        mods = self._user_list_manager.get_active_by_roles(
-            channel.login_name if isinstance(channel, User) else channel,
-            roles=(ChatterRole.MODERATOR,),
-            timeout=30 * 60,
-        )
-        if not mods:
-            return None
-        return random.choice(mods)

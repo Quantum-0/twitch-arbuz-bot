@@ -1,14 +1,12 @@
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Sequence
 
 import sqlalchemy as sa
 from opentelemetry import trace
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.models import PantsDeny, TwitchUserSettings, User
 from twitch.chat.base.cooldown_command import SimpleCDCommand
-from twitch.state_manager import StateManager
 from twitch.utils import delay_to_seconds
 
 logger = logging.getLogger(__name__)
@@ -22,14 +20,6 @@ class PantsDenyCommand(SimpleCDCommand):
 
     cooldown_timer_per_chat = 1
     cooldown_timer_per_user = 600
-
-    def __init__(
-        self,
-        sm: StateManager,
-        send_message: Callable[..., Awaitable[None]],
-        db_session_factory: Callable[[], AsyncSession] | None = None,
-    ) -> None:
-        super().__init__(sm, send_message, db_session_factory)
 
     async def check_denied(self, *names: str) -> Sequence[PantsDeny]:
         async with self.db_session() as session:

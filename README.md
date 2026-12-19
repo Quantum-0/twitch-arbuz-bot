@@ -93,7 +93,8 @@ flowchart TD
 ```
 main.py                  # FastAPI entry point, роутеры, lifespan
 container.py             # DI-контейнер и wiring_config
-dependencies.py          # get_db, lifespan, get_container
+container_runtime.py     # get_container/set_container: доступ к контейнеру вне роутеров
+dependencies.py          # get_db, lifespan
 database/models.py       # SQLAlchemy-модели
 routers/
     routers.py           # сборка api_router и user_router

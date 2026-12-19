@@ -91,7 +91,7 @@ def _msg(text: str, *, login: str = "viewer") -> ChatMessageWebhookEventSchema:
 
 
 @pytest.fixture
-def service(monkeypatch):
+def service():
     fake = SimpleNamespace(
         rank_text=AsyncMock(return_value="Ранг: Золото IV, 86 LP (34W/49L)"),
         opgg_text=AsyncMock(return_value="Eat Me OwO#MEOW — https://op.gg/ru/lol/summoners/ru/Eat%20Me%20OwO-MEOW"),
@@ -100,8 +100,6 @@ def service(monkeypatch):
         mains_text=AsyncMock(return_value="Мейны: Ахри (7)"),
         last_game_text=AsyncMock(return_value="Каток пока не было"),
     )
-    container = SimpleNamespace(chat_bot=lambda: object(), riot_integration=lambda: fake)
-    monkeypatch.setattr("container_runtime.get_container", lambda: container)
     return fake
 
 
@@ -110,15 +108,14 @@ def streamer():
     return SimpleNamespace(login_name="streamer", riot=ACCOUNT)
 
 
-def _command(command_cls, state_manager, send_message_mock):
-    return command_cls(sm=state_manager, send_message=send_message_mock)
+def _command(command_cls, state_manager, send_message_mock, service):
+    return command_cls(sm=state_manager, send_message=send_message_mock, riot_integration=service)
 
 
-@pytest.mark.usefixtures("service")  # конструктор команды ходит в контейнер за chat_bot
 class TestDefinitions:
     @pytest.mark.parametrize("spec", SPECS, ids=SPEC_IDS)
-    def test_names_flags_and_cooldowns(self, state_manager, send_message_mock, spec):
-        command = _command(spec.command, state_manager, send_message_mock)
+    def test_names_flags_and_cooldowns(self, state_manager, send_message_mock, service, spec):
+        command = _command(spec.command, state_manager, send_message_mock, service)
 
         assert command.command_name == spec.name
         assert command.command_aliases == spec.aliases
@@ -146,11 +143,10 @@ class TestDefinitions:
                 seen.add(alias)
 
 
-@pytest.mark.usefixtures("service")  # конструктор команды ходит в контейнер за chat_bot
 class TestAnswers:
     @pytest.mark.parametrize("spec", SPECS, ids=SPEC_IDS)
     async def test_answers_from_integration(self, state_manager, send_message_mock, service, streamer, spec):
-        command = _command(spec.command, state_manager, send_message_mock)
+        command = _command(spec.command, state_manager, send_message_mock, service)
 
         await command.handle(streamer, _msg("!x"))
 
@@ -160,7 +156,7 @@ class TestAnswers:
 
     async def test_not_linked(self, state_manager, send_message_mock, service):
         streamer = SimpleNamespace(login_name="streamer", riot=None)
-        command = _command(RiotRankCommand, state_manager, send_message_mock)
+        command = _command(RiotRankCommand, state_manager, send_message_mock, service)
 
         await command.handle(streamer, _msg("!ранг"))
 
@@ -181,7 +177,7 @@ class TestAnswers:
     ):
         """Сбой Riot: КД команды не сгорает — после короткой паузы ответ придёт."""
         service.rank_text.side_effect = exc
-        command = _command(RiotRankCommand, state_manager, send_message_mock)
+        command = _command(RiotRankCommand, state_manager, send_message_mock, service)
 
         await command.handle(streamer, _msg("!ранг"))
         send_message_mock.assert_sent(reply)
@@ -200,14 +196,14 @@ class TestAnswers:
         """VALORANT без ключа — не сбой: любая команда отвечает заглушкой."""
         getattr(service, spec.method).side_effect = RiotUnsupportedGameError(RiotGame.VAL)
 
-        await _command(spec.command, state_manager, send_message_mock).handle(streamer, _msg("!x"))
+        await _command(spec.command, state_manager, send_message_mock, service).handle(streamer, _msg("!x"))
 
         send_message_mock.assert_sent(UNSUPPORTED)
 
     async def test_unsupported_game_is_not_a_riot_failure(self, state_manager, send_message_mock, service, streamer):
         """Заглушка — штатный ответ: КД сбоя Riot не ставится."""
         service.rank_text.side_effect = RiotUnsupportedGameError(RiotGame.VAL)
-        command = _command(RiotRankCommand, state_manager, send_message_mock)
+        command = _command(RiotRankCommand, state_manager, send_message_mock, service)
 
         await command.handle(streamer, _msg("!ранг"))
 
@@ -220,7 +216,7 @@ class TestAnswers:
     async def test_failure_cooldown_stops_spam(self, state_manager, send_message_mock, service, streamer):
         """Пока Riot лежит, каждый вызов не ходит в Riot и не строчит в чат."""
         service.rank_text.side_effect = RiotUnavailableError("503")
-        command = _command(RiotRankCommand, state_manager, send_message_mock)
+        command = _command(RiotRankCommand, state_manager, send_message_mock, service)
 
         for _ in range(6):
             await command.handle(streamer, _msg("!ранг"))
@@ -233,14 +229,14 @@ class TestAnswers:
         monkeypatch.setattr(settings.riot, "beta_users", "somebody")
 
         for spec in SPECS:
-            await _command(spec.command, state_manager, send_message_mock).handle(streamer, _msg("!x"))
+            await _command(spec.command, state_manager, send_message_mock, service).handle(streamer, _msg("!x"))
 
         for spec in SPECS:
             getattr(service, spec.method).assert_not_awaited()
         send_message_mock.assert_not_sent()
 
     async def test_cooldown_is_silent(self, state_manager, send_message_mock, service, streamer):
-        command = _command(RiotTagCommand, state_manager, send_message_mock)
+        command = _command(RiotTagCommand, state_manager, send_message_mock, service)
 
         await command.handle(streamer, _msg("!тег"))
         await command.handle(streamer, _msg("!тег"))
@@ -252,17 +248,16 @@ class TestAnswers:
         service.opgg_text.assert_awaited_once()
 
 
-@pytest.mark.usefixtures("service")  # конструктор команды ходит в контейнер за chat_bot
 class TestAvailability:
     """Закрытая бета на уровне менеджера команд: вне RIOT_BETA_USERS команд словно нет —
 
     они не попадают ни в /cmdlist, ни в диспетчер, даже если тумблеры остались включены."""
 
     @pytest.fixture
-    def manager(self, state_manager, send_message_mock) -> CommandsManager:
+    def manager(self, state_manager, send_message_mock, service) -> CommandsManager:
         manager = CommandsManager(state_manager, send_message_mock, None)
         for spec in SPECS:
-            manager.register(spec.command)
+            manager.register(spec.command, riot_integration=service)
         return manager
 
     @pytest.fixture

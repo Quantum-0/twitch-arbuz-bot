@@ -309,7 +309,6 @@ async def test_cmdlist_omits_riot_commands_outside_beta(client, user_auth_mock, 
     from twitch.chat.commands.riot import RIOT_COMMANDS
     from twitch.state_manager import InMemoryStateManager
 
-    monkeypatch.setattr("container_runtime.get_container", lambda: SimpleNamespace(chat_bot=lambda: object()))
     async with db_session.begin_nested():
         for flag in RIOT_FLAGS:
             setattr(test_user.settings, flag, True)
@@ -318,8 +317,8 @@ async def test_cmdlist_omits_riot_commands_outside_beta(client, user_auth_mock, 
         pass
 
     manager = CommandsManager(InMemoryStateManager(), send, None)
-    for command in RIOT_COMMANDS:
-        manager.register(command)
+    for command in RIOT_COMMANDS:  # команды только перечисляются, не выполняются
+        manager.register(command, riot_integration=object())
 
     sig = inspect.signature(command_list_page)
     overrides = {

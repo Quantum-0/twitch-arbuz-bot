@@ -1,13 +1,15 @@
 import logging
+import random
 from collections import defaultdict, deque
 from time import time
 from typing import NamedTuple
 
 from opentelemetry import trace
 
+from database.models import User
 from schemas.enums import ChatterRole
 from schemas.twitch import ChatMessageWebhookEventSchema
-from utils.chat_roles import classify_chatter
+from utils.chat_roles import THIS_BOT_NAME, classify_chatter
 
 logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
@@ -23,7 +25,20 @@ class ActiveChatter(NamedTuple):
     role: ChatterRole
 
 
+def _login(channel: User | str) -> str:
+    """Логин канала: объект пользователя из БД или уже логин."""
+    return channel.login_name if isinstance(channel, User) else channel
+
+
 class UserListManager:
+    """Активные чаттеры каналов (память процесса) и выбор целей для команд.
+
+    Наполняется в ``ChatBot.on_message``; команды и хендлеры получают экземпляр
+    параметром ``chatters`` и выбирают из него цели («кого-нибудь», «бота»,
+    «модера», «все») — общий для всего конвейера чата, поэтому у всех команд
+    список один и тот же.
+    """
+
     def __init__(self, max_users_per_channel: int = 300, forget_timeout: float = 3600):
         # twitch_id/login храним рядом с display name: ключи стейта по имени
         # коллизят (одинаковые display name, смена ника), см. TARGET_COOLDOWN в
@@ -121,3 +136,44 @@ class UserListManager:
     ) -> list[str]:
         """Display names активных чаттеров с любой из ролей (для «бота»/«модера»)."""
         return [entry.name for entry in self.get_active_entries(channel, timeout) if entry.role in roles]
+
+    async def get_last_active_users_with_ids(self, channel: User | str) -> list[tuple[str, int]]:
+        """Активные чаттеры канала: (display_name, twitch_id). Для ключей стейта по id
+        (коллизии/смены display name, см. TARGET_COOLDOWN PantsCommand)."""
+        return [(entry.name, entry.twitch_id) for entry in self.get_active_entries(_login(channel))]
+
+    async def get_active_chatter(self, channel: User | str, name: str) -> ActiveChatter | None:
+        """Активный чаттер по display name (case-insensitive) — тройка id/login/name."""
+        return next(
+            (entry for entry in self.get_active_entries(_login(channel)) if entry.name.lower() == name.lower()),
+            None,
+        )
+
+    async def get_user_last_active(self, channel: str, user: str) -> float | None:
+        return self.get_last_active(channel, user)
+
+    async def get_random_active_user(self, channel: User | str, max_period_sec: float = 30 * 60) -> str:
+        users = self.get_active_users(_login(channel), timeout=max_period_sec)
+        return random.choice(users)[0]
+
+    async def get_random_active_bot(self, channel: User | str, include_self: bool = True) -> str | None:
+        """Случайный активный бот канала (роль BOT по бейджам/KNOWN_BOTS).
+
+        ``include_self=True`` — пул всегда дополнен нашим ботом (для таргет-команд
+        вроде «!кусь бота»: он не попадает в собственный список активных, потому
+        что его исходящие сообщения не приходят вебхуком). ``None`` — ботов нет.
+        """
+        bots = self.get_active_by_roles(_login(channel), roles=(ChatterRole.BOT,), timeout=30 * 60)
+        if include_self:
+            bots.append(THIS_BOT_NAME)
+        if not bots:
+            return None
+        return random.choice(bots)
+
+    async def get_random_active_mod(self, channel: User | str) -> str | None:
+        """Случайный активный модератор канала (moderator/lead_moderator);
+        ``None`` — модераторов в чате нет."""
+        mods = self.get_active_by_roles(_login(channel), roles=(ChatterRole.MODERATOR,), timeout=30 * 60)
+        if not mods:
+            return None
+        return random.choice(mods)

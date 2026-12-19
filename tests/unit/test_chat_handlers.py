@@ -346,14 +346,12 @@ async def test_pants_raffle_is_candidate_reply_prefix(state_manager, send_messag
     assert await handler.is_candidate(_msg("vasya", "Vasya", "@Vasya ++", reply_parent_name="Vasya")) is False
 
 
-async def test_unlurk_is_candidate(state_manager, send_message_mock, monkeypatch):
+async def test_unlurk_is_candidate(state_manager, send_message_mock):
     """Кандидат — сообщение от юзера с лурк-стейтом (и не командой лурка).
 
     Ключ стейта — display name (так его пишет LurkCommand): юзер с display «ВАСЯ»
     и логином vasya должен находиться — регрессия, чтение по логину его теряло.
     """
-    fake_container = SimpleNamespace(chat_bot=lambda: object())
-    monkeypatch.setattr("container_runtime.get_container", lambda: fake_container)
     handler = UnlurkHandler(sm=state_manager, send_message=send_message_mock)
 
     assert not await handler.is_candidate(_msg("vasya", "ВАСЯ", "привет"))
@@ -364,16 +362,13 @@ async def test_unlurk_is_candidate(state_manager, send_message_mock, monkeypatch
     assert not await handler.is_candidate(_msg("vasya", "ВАСЯ", "!лурк"))
 
 
-async def test_unlurk_after_lurk_command(state_manager, send_message_mock, monkeypatch):
+async def test_unlurk_after_lurk_command(state_manager, send_message_mock):
     """Сквозной сценарий с display ≠ логин: !лурк → сообщение через >5 минут → авто-анлурк."""
     from twitch.chat.commands.lurk import LurkCommand
 
-    class FakeChatBot:
+    class FakeChatters:
         async def get_user_last_active(self, channel, user):  # noqa: ARG002
             return time() - 400  # неактивен дольше UNLURK_AFTER (300с)
-
-    fake_container = SimpleNamespace(chat_bot=lambda: FakeChatBot())
-    monkeypatch.setattr("container_runtime.get_container", lambda: fake_container)
 
     streamer = _streamer("streamer")
     lurk_cmd = LurkCommand(state_manager, send_message_mock)
@@ -382,7 +377,7 @@ async def test_unlurk_after_lurk_command(state_manager, send_message_mock, monke
     # Имитируем прошествие 5+ минут с момента захода в лурк
     await state_manager.set_state(channel="streamer", user="ВАСЯ", command="lurk", value=time() - 400)
 
-    handler = UnlurkHandler(sm=state_manager, send_message=send_message_mock)
+    handler = UnlurkHandler(sm=state_manager, send_message=send_message_mock, chatters=FakeChatters())
     result = await handler.handle(streamer, _msg("vasya", "ВАСЯ", "снова здесь"))
 
     assert result.name == "HANDLED_AND_CONTINUE"
@@ -390,9 +385,8 @@ async def test_unlurk_after_lurk_command(state_manager, send_message_mock, monke
     assert await state_manager.get_state(channel="streamer", user="ВАСЯ", command="lurk") is None
 
 
-async def test_unlurk_handler_follows_lurk_flag(state_manager, send_message_mock, monkeypatch):
+async def test_unlurk_handler_follows_lurk_flag(state_manager, send_message_mock):
     """Тумблер enable_lurk управляет и авто-«с возвращением»: раньше хендлер был включён всегда."""
-    monkeypatch.setattr("container_runtime.get_container", lambda: SimpleNamespace(chat_bot=lambda: object()))
     handler = UnlurkHandler(sm=state_manager, send_message=send_message_mock)
 
     assert handler.is_enabled(SimpleNamespace(enable_lurk=True)) is True
@@ -413,14 +407,18 @@ class _FakeSSEManager:
         return self._has
 
 
-async def test_tts_is_candidate(state_manager, send_message_mock, monkeypatch):
+async def test_tts_is_candidate(state_manager, send_message_mock):
     """Кандидат — только при подключённом TTS-оверлее; редемпшны наград не озвучиваются."""
     from twitch.chat.handlers.tts import TTSHandler
 
     sse = _FakeSSEManager(has_clients=False)
-    fake_container = SimpleNamespace(sse_manager=lambda: sse)
-    monkeypatch.setattr("container_runtime.get_container", lambda: fake_container)
-    handler = TTSHandler(sm=state_manager, send_message=send_message_mock)
+    handler = TTSHandler(
+        sm=state_manager,
+        send_message=send_message_mock,
+        sse_manager=sse,
+        bans=object(),  # в is_candidate не участвуют
+        moderation=object(),
+    )
 
     assert not await handler.is_candidate(_msg("vasya", "Vasya", "привет"))
 
@@ -432,10 +430,8 @@ async def test_tts_is_candidate(state_manager, send_message_mock, monkeypatch):
     assert not await handler.is_candidate(reward_msg)
 
 
-async def test_handler_manager_is_any_candidate(state_manager, send_message_mock, monkeypatch):
+async def test_handler_manager_is_any_candidate(state_manager, send_message_mock):
     """Менеджер: кандидат, если хотя бы один хендлер кандидат (Thanks — да, Pyramid — нет)."""
-    fake_container = SimpleNamespace(chat_bot=lambda: object())
-    monkeypatch.setattr("container_runtime.get_container", lambda: fake_container)
     manager = MessagesHandlerManager(state_manager, send_message_mock)
     manager.register(ThanksHandler)
     manager.register(PyramidHandler)

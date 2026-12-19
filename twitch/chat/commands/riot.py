@@ -14,19 +14,14 @@ from schemas.twitch import ChatMessageWebhookEventSchema
 from services.riot import RiotAuthError, RiotError, RiotNotConfiguredError, RiotUnsupportedGameError
 from services.riot_integration import VALORANT_UNSUPPORTED_REPLY, RiotIntegrationService
 from twitch.chat.base.cooldown_command import SimpleCDCommand
-from twitch.state_manager import SMParam
+from twitch.state_manager import SMParam, StateManager
+from twitch.user_list_manager import UserListManager
 
 logger = logging.getLogger(__name__)
 
 # После сбоя Riot отвечаем в канал не чаще раза в столько секунд: иначе каждый вызов
 # платит живым запросом к Riot и строчит «Riot не отвечает».
 FAILURE_COOLDOWN_S = 15
-
-
-def integration() -> RiotIntegrationService:
-    from container_runtime import get_container
-
-    return get_container().riot_integration()
 
 
 class RiotCommand(SimpleCDCommand):
@@ -42,6 +37,18 @@ class RiotCommand(SimpleCDCommand):
 
     # Имя тумблера в TwitchUserSettings, включающего команду.
     setting: str
+
+    def __init__(
+        self,
+        sm: StateManager,
+        send_message,
+        db_session_factory=None,
+        *,
+        chatters: UserListManager | None = None,
+        riot_integration: RiotIntegrationService,
+    ):
+        super().__init__(sm, send_message, db_session_factory, chatters=chatters)
+        self._riot = riot_integration
 
     def is_enabled(self, streamer_settings: TwitchUserSettings) -> bool:
         return getattr(streamer_settings, self.setting)
@@ -106,7 +113,7 @@ class RiotRankCommand(RiotCommand):
     setting = "enable_riot_rank"
 
     async def _answer(self, account: RiotAccount) -> str | None:
-        return await integration().rank_text(account)
+        return await self._riot.rank_text(account)
 
 
 class RiotTagCommand(RiotCommand):
@@ -118,7 +125,7 @@ class RiotTagCommand(RiotCommand):
     setting = "enable_riot_tag"
 
     async def _answer(self, account: RiotAccount) -> str | None:
-        return await integration().opgg_text(account)
+        return await self._riot.opgg_text(account)
 
 
 class RiotMatchCommand(RiotCommand):
@@ -130,7 +137,7 @@ class RiotMatchCommand(RiotCommand):
     setting = "enable_riot_match"
 
     async def _answer(self, account: RiotAccount) -> str | None:
-        return await integration().match_text(account)
+        return await self._riot.match_text(account)
 
 
 class RiotRecentCommand(RiotCommand):
@@ -142,7 +149,7 @@ class RiotRecentCommand(RiotCommand):
     setting = "enable_riot_recent"
 
     async def _answer(self, account: RiotAccount) -> str | None:
-        return await integration().recent_text(account)
+        return await self._riot.recent_text(account)
 
 
 class RiotMainsCommand(RiotCommand):
@@ -154,7 +161,7 @@ class RiotMainsCommand(RiotCommand):
     setting = "enable_riot_mains"
 
     async def _answer(self, account: RiotAccount) -> str | None:
-        return await integration().mains_text(account)
+        return await self._riot.mains_text(account)
 
 
 class RiotLastGameCommand(RiotCommand):
@@ -166,7 +173,7 @@ class RiotLastGameCommand(RiotCommand):
     setting = "enable_riot_last"
 
     async def _answer(self, account: RiotAccount) -> str | None:
-        return await integration().last_game_text(account)
+        return await self._riot.last_game_text(account)
 
 
 # Все команды Riot одним списком: регистрация в ChatBot и страница /cmdlist (по ней

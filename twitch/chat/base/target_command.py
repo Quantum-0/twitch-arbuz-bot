@@ -49,10 +49,10 @@ class SimpleTargetCommand(Command, ABC):
                     message.message.text,
                     message.broadcaster_user_name,
                     message.chatter_user_name,
-                    partial(self.chat_bot.get_random_active_user, streamer),
-                    partial(self.chat_bot._user_list_manager.get_active_users, streamer.login_name),
-                    partial(self.chat_bot.get_random_active_bot, streamer),
-                    partial(self.chat_bot.get_random_active_mod, streamer),
+                    partial(self.chatters.get_random_active_user, streamer),
+                    partial(self.chatters.get_active_users, streamer.login_name),
+                    partial(self.chatters.get_random_active_bot, streamer),
+                    partial(self.chatters.get_random_active_mod, streamer),
                 )
             )
             if len(targets) == 0:
@@ -63,7 +63,7 @@ class SimpleTargetCommand(Command, ABC):
                 if streamer.settings.chatbot_default_target_behaviour == ChatbotDefaultTargetBehaviour.STREAMER:
                     targets = [f"@{message.broadcaster_user_name}"]
                 elif streamer.settings.chatbot_default_target_behaviour == ChatbotDefaultTargetBehaviour.RANDOM:
-                    targets = ["@" + await self.chat_bot.get_random_active_user(streamer)]
+                    targets = ["@" + await self.chatters.get_random_active_user(streamer)]
 
         last_command_call = await self._state_manager.get_state(
             channel=streamer.login_name,

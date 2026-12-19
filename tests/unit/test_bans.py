@@ -354,7 +354,7 @@ def _chat_message(chatter_id: int = 777, chatter_login: str = "vasya", text: str
 
 @pytest.fixture
 def chat_bot(db_session, state_manager, ban_service):
-    from twitch.chat.bot import ChatBot
+    from twitch.chat.bot import ChatBot, ChatServices
 
     class _ManagerStub(SimpleNamespace):
         """Стаб менеджера: handle + префильтр is_candidate (всё кандидат)."""
@@ -372,6 +372,10 @@ def chat_bot(db_session, state_manager, ban_service):
         statistics=None,
         sse_manager=None,
         bans=ban_service,
+        # Команды здесь не регистрируются: менеджеры ниже — стабы
+        services=ChatServices(
+            pants=None, achievements=None, riot_integration=None, stream_category=None, moderation=None
+        ),
     )
     calls: list[str] = []
 
@@ -548,8 +552,7 @@ class _FakeBans:
 
 @pytest.fixture
 def tts_harness():
-    """TTSHandler с фейковым контейнером: (banned) → (handler, bans, sse, stats)."""
-    import container_runtime
+    """TTSHandler с явными фейками: (banned) → (handler, bans, sse, stats)."""
     from twitch.chat.handlers.tts import TTSHandler
 
     class _FakeSSE:
@@ -572,22 +575,19 @@ def tts_harness():
     def _make(banned: bool):
         bans = _FakeBans(banned)
         sse, stats = _FakeSSE(), _FakeStats()
-        fake_container = SimpleNamespace(
-            bans=lambda: bans,
-            sse_manager=lambda: sse,
-            statistics=lambda: stats,
-            moderation_service=lambda: SimpleNamespace(validate=lambda _text: SimpleNamespace(is_banned=False)),
-        )
-        old = container_runtime._container  # noqa: SLF001
-        container_runtime._container = fake_container
 
         async def _send(*_args: Any, **_kwargs: Any) -> None:
             return None
 
-        try:
-            handler = TTSHandler(None, _send, None)
-        finally:
-            container_runtime._container = old
+        handler = TTSHandler(
+            None,
+            _send,
+            None,
+            sse_manager=sse,
+            bans=bans,
+            statistics=stats,
+            moderation=SimpleNamespace(validate=lambda _text: SimpleNamespace(is_banned=False)),
+        )
         return handler, bans, sse, stats
 
     return _make

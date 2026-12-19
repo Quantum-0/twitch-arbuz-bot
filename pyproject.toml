@@ -138,6 +138,8 @@ select = [
 "utils/streamers_sort.py" = ["S311"]
 # Реестр трусов: игровой рандом видов
 "utils/pants.py" = ["S311"]
+# Список активных чаттеров: игровой рандом целей команд (не криптография)
+"twitch/user_list_manager.py" = ["S311"]
 # Методы протокола SQLAlchemy TypeDecorator: аргументы продиктованы интерфейсом
 "database/encrypted_string.py" = ["ARG002"]
 # CLI-скрипты: print уместен

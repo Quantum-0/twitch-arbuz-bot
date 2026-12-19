@@ -197,15 +197,13 @@ def beta(monkeypatch):
 
 
 @pytest.fixture
-def service(monkeypatch):
+def service():
     fake = SimpleNamespace(
         party_text=AsyncMock(return_value="Играем с @a и @b"),
         mains_text=AsyncMock(return_value="Мейны: Ахри (7)"),
         last_game_text=AsyncMock(return_value="Последняя: Ранговая соло/дуо — победа, чемпион Ахри, 8/3/12, 24:15"),
         live_game=AsyncMock(return_value=SimpleNamespace(game="lol")),
     )
-    container = SimpleNamespace(chat_bot=lambda: object(), riot_integration=lambda: fake)
-    monkeypatch.setattr("container_runtime.get_container", lambda: container)
     return fake
 
 
@@ -214,8 +212,8 @@ def streamer():
     return SimpleNamespace(login_name="streamer", riot=ACCOUNT)
 
 
-def _handler(handler_cls, state_manager, send_message_mock):
-    return handler_cls(sm=state_manager, send_message=send_message_mock)
+def _handler(handler_cls, state_manager, send_message_mock, service):
+    return handler_cls(sm=state_manager, send_message=send_message_mock, riot_integration=service)
 
 
 class TestPatterns:
@@ -250,14 +248,14 @@ class TestAddressing:
 
     @pytest.mark.parametrize("text", ["@Streamer с кем играешь?", "с кем играешь? @friend", "кто в пати? спасибо @x"])
     async def test_mentions_are_ignored(self, state_manager, send_message_mock, service, streamer, text):
-        handler = _handler(RiotPartyHandler, state_manager, send_message_mock)
+        handler = _handler(RiotPartyHandler, state_manager, send_message_mock, service)
 
         assert await handler.is_candidate(_msg(text)) is False
         assert await handler.handle(streamer, _msg(text)) is HandlerResult.SKIPED
         service.party_text.assert_not_awaited()
 
     async def test_reply_to_other_message_is_ignored(self, state_manager, send_message_mock, service, streamer):
-        handler = _handler(RiotLastGameQuestionHandler, state_manager, send_message_mock)
+        handler = _handler(RiotLastGameQuestionHandler, state_manager, send_message_mock, service)
         message = _msg("как сыграли?", reply_to="friend")
 
         assert await handler.is_candidate(message) is False
@@ -271,16 +269,15 @@ class TestAddressing:
     async def test_streamer_and_bots_are_ignored(
         self, state_manager, send_message_mock, service, streamer, login, badges
     ):
-        result = await _handler(RiotMainsQuestionHandler, state_manager, send_message_mock).handle(
+        result = await _handler(RiotMainsQuestionHandler, state_manager, send_message_mock, service).handle(
             streamer, _msg("кого мейнишь?", login=login, badges=badges)
         )
 
         assert result is HandlerResult.SKIPED
         service.mains_text.assert_not_awaited()
 
-    @pytest.mark.usefixtures("service")
-    async def test_commands_are_ignored(self, state_manager, send_message_mock, streamer):
-        result = await _handler(RiotPartyHandler, state_manager, send_message_mock).handle(
+    async def test_commands_are_ignored(self, state_manager, send_message_mock, service, streamer):
+        result = await _handler(RiotPartyHandler, state_manager, send_message_mock, service).handle(
             streamer, _msg("!с кем играешь")
         )
 
@@ -289,7 +286,7 @@ class TestAddressing:
 
 class TestAnswers:
     async def test_party(self, state_manager, send_message_mock, service, streamer):
-        result = await _handler(RiotPartyHandler, state_manager, send_message_mock).handle(
+        result = await _handler(RiotPartyHandler, state_manager, send_message_mock, service).handle(
             streamer, _msg("с кем играешь?")
         )
 
@@ -298,7 +295,7 @@ class TestAnswers:
         send_message_mock.assert_sent("@Viewer, Играем с @a и @b")
 
     async def test_mains_only_in_game(self, state_manager, send_message_mock, service, streamer):
-        handler = _handler(RiotMainsQuestionHandler, state_manager, send_message_mock)
+        handler = _handler(RiotMainsQuestionHandler, state_manager, send_message_mock, service)
 
         assert await handler.handle(streamer, _msg("кого мейнишь?")) is HandlerResult.HANDLED
         service.mains_text.assert_awaited_once_with(ACCOUNT)
@@ -306,7 +303,7 @@ class TestAnswers:
     async def test_mains_silent_outside_game(self, state_manager, send_message_mock, service, streamer):
         service.live_game.return_value = None
 
-        result = await _handler(RiotMainsQuestionHandler, state_manager, send_message_mock).handle(
+        result = await _handler(RiotMainsQuestionHandler, state_manager, send_message_mock, service).handle(
             streamer, _msg("кого мейнишь?")
         )
 
@@ -314,9 +311,8 @@ class TestAnswers:
         service.mains_text.assert_not_awaited()
         send_message_mock.assert_not_sent()
 
-    @pytest.mark.usefixtures("service")
-    async def test_last_game(self, state_manager, send_message_mock, streamer):
-        result = await _handler(RiotLastGameQuestionHandler, state_manager, send_message_mock).handle(
+    async def test_last_game(self, state_manager, send_message_mock, service, streamer):
+        result = await _handler(RiotLastGameQuestionHandler, state_manager, send_message_mock, service).handle(
             streamer, _msg("как сыграли?")
         )
 
@@ -332,7 +328,7 @@ class TestAnswers:
             (RiotMainsQuestionHandler, "кого мейнишь?"),
             (RiotLastGameQuestionHandler, "как сыграли?"),
         ):
-            result = await _handler(handler_cls, state_manager, send_message_mock).handle(streamer, _msg(text))
+            result = await _handler(handler_cls, state_manager, send_message_mock, service).handle(streamer, _msg(text))
             assert result is HandlerResult.SKIPED
 
         service.party_text.assert_not_awaited()
@@ -343,7 +339,7 @@ class TestAnswers:
     async def test_silent_without_linked_account(self, state_manager, send_message_mock, service):
         streamer = SimpleNamespace(login_name="streamer", riot=None)
 
-        result = await _handler(RiotPartyHandler, state_manager, send_message_mock).handle(
+        result = await _handler(RiotPartyHandler, state_manager, send_message_mock, service).handle(
             streamer, _msg("с кем играешь?")
         )
 
@@ -353,7 +349,7 @@ class TestAnswers:
     async def test_silent_when_riot_fails(self, state_manager, send_message_mock, service, streamer):
         service.party_text.side_effect = RiotUnavailableError("down")
 
-        result = await _handler(RiotPartyHandler, state_manager, send_message_mock).handle(
+        result = await _handler(RiotPartyHandler, state_manager, send_message_mock, service).handle(
             streamer, _msg("с кем играешь?")
         )
 
@@ -363,7 +359,7 @@ class TestAnswers:
     async def test_unsupported_game_answers_with_stub(self, state_manager, send_message_mock, service, streamer):
         """VALORANT без ключа — не сбой: вопрос получает заглушку, КД на канал остаётся."""
         service.party_text.side_effect = RiotUnsupportedGameError(RiotGame.VAL)
-        handler = _handler(RiotPartyHandler, state_manager, send_message_mock)
+        handler = _handler(RiotPartyHandler, state_manager, send_message_mock, service)
 
         result = await handler.handle(streamer, _msg("с кем играешь?"))
 
@@ -374,7 +370,7 @@ class TestAnswers:
 
 class TestCooldown:
     async def test_channel_cooldown(self, state_manager, send_message_mock, service, streamer):
-        handler = _handler(RiotPartyHandler, state_manager, send_message_mock)
+        handler = _handler(RiotPartyHandler, state_manager, send_message_mock, service)
 
         assert await handler.handle(streamer, _msg("с кем играешь?")) is HandlerResult.HANDLED
         assert await handler.handle(streamer, _msg("кто в пати?")) is HandlerResult.SKIPED
@@ -385,10 +381,11 @@ class TestCooldown:
     def test_cooldown_value(self):
         assert CHANNEL_COOLDOWN_SECONDS == 300
 
-    @pytest.mark.usefixtures("service")
-    async def test_cooldowns_are_per_question(self, state_manager, send_message_mock, streamer):
-        await _handler(RiotPartyHandler, state_manager, send_message_mock).handle(streamer, _msg("с кем играешь?"))
-        result = await _handler(RiotLastGameQuestionHandler, state_manager, send_message_mock).handle(
+    async def test_cooldowns_are_per_question(self, state_manager, send_message_mock, service, streamer):
+        await _handler(RiotPartyHandler, state_manager, send_message_mock, service).handle(
+            streamer, _msg("с кем играешь?")
+        )
+        result = await _handler(RiotLastGameQuestionHandler, state_manager, send_message_mock, service).handle(
             streamer, _msg("как сыграли?")
         )
 
@@ -398,33 +395,39 @@ class TestCooldown:
         service.party_text.return_value = None
 
         assert (
-            await _handler(RiotPartyHandler, state_manager, send_message_mock).handle(streamer, _msg("с кем играешь?"))
+            await _handler(RiotPartyHandler, state_manager, send_message_mock, service).handle(
+                streamer, _msg("с кем играешь?")
+            )
             is HandlerResult.SKIPED
         )
         service.party_text.return_value = "Играет без пати"
         assert (
-            await _handler(RiotPartyHandler, state_manager, send_message_mock).handle(streamer, _msg("с кем играешь?"))
+            await _handler(RiotPartyHandler, state_manager, send_message_mock, service).handle(
+                streamer, _msg("с кем играешь?")
+            )
             is HandlerResult.HANDLED
         )
 
     async def test_riot_error_does_not_arm_cooldown(self, state_manager, send_message_mock, service, streamer):
         service.party_text.side_effect = RiotUnavailableError("down")
 
-        result = await _handler(RiotPartyHandler, state_manager, send_message_mock).handle(
+        result = await _handler(RiotPartyHandler, state_manager, send_message_mock, service).handle(
             streamer, _msg("с кем играешь?")
         )
 
         assert result is HandlerResult.SKIPED
-        assert not await _handler(RiotPartyHandler, state_manager, send_message_mock).is_on_cooldown(streamer)
+        assert not await _handler(RiotPartyHandler, state_manager, send_message_mock, service).is_on_cooldown(streamer)
 
     async def test_send_failure_releases_cooldown(self, state_manager, service, streamer):
         async def broken_sender(chat, message):
             raise RuntimeError("twitch down")
 
         with pytest.raises(RuntimeError):
-            await _handler(RiotPartyHandler, state_manager, broken_sender).handle(streamer, _msg("с кем играешь?"))
+            await _handler(RiotPartyHandler, state_manager, broken_sender, service).handle(
+                streamer, _msg("с кем играешь?")
+            )
 
-        assert not await _handler(RiotPartyHandler, state_manager, broken_sender).is_on_cooldown(streamer)
+        assert not await _handler(RiotPartyHandler, state_manager, broken_sender, service).is_on_cooldown(streamer)
 
     async def test_concurrent_questions_answer_once(self, state_manager, send_message_mock, service, streamer):
         """Каждое сообщение обрабатывается в своей задаче: три одновременных вопроса — один ответ."""
@@ -435,7 +438,7 @@ class TestCooldown:
             return "Играем с @a"
 
         service.party_text.side_effect = slow
-        handler = _handler(RiotPartyHandler, state_manager, send_message_mock)
+        handler = _handler(RiotPartyHandler, state_manager, send_message_mock, service)
         tasks = [asyncio.ensure_future(handler.handle(streamer, _msg("с кем играешь?"))) for _ in range(3)]
         await asyncio.sleep(0)
         await asyncio.sleep(0)
@@ -451,8 +454,8 @@ class TestCooldown:
         """Вопрос и одноимённая команда не делят КД: !чемпионы не глушит «кого мейнишь?» и наоборот."""
         assert RiotMainsQuestionHandler.cooldown_key != RiotMainsCommand.command_name
         assert RiotLastGameQuestionHandler.cooldown_key != RiotLastGameCommand.command_name
-        command = RiotMainsCommand(sm=state_manager, send_message=send_message_mock)
-        handler = _handler(RiotMainsQuestionHandler, state_manager, send_message_mock)
+        command = RiotMainsCommand(sm=state_manager, send_message=send_message_mock, riot_integration=service)
+        handler = _handler(RiotMainsQuestionHandler, state_manager, send_message_mock, service)
 
         assert await handler.handle(streamer, _msg("кого мейнишь?")) is HandlerResult.HANDLED
         await command.handle(streamer, _msg("!чемпионы"))
@@ -471,7 +474,7 @@ class TestFlags:
         ],
     )
     def test_follows_own_flag(self, state_manager, send_message_mock, handler_cls, setting):
-        handler = _handler(handler_cls, state_manager, send_message_mock)
+        handler = _handler(handler_cls, state_manager, send_message_mock, service)
 
         assert handler.is_enabled(TwitchUserSettings(**{setting: True})) is True
         assert handler.is_enabled(TwitchUserSettings(**{setting: False})) is False

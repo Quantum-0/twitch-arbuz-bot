@@ -102,7 +102,7 @@ class FakePantsService:
         )
 
 
-class FakeChatBot:
+class FakeChatters:
     """Активные чаттеры: (display_name, twitch_id) + опциональные бот/модер."""
 
     def __init__(
@@ -114,13 +114,9 @@ class FakeChatBot:
         self._active = list(active)
         self._bot = bot
         self._mod = mod
-        self._user_list_manager = SimpleNamespace(get_active_users=self._get_active_users)
 
-    async def _get_active_users(self, channel: str, timeout: float | None = None) -> list[tuple[str, float]]:  # noqa: ARG002
+    async def get_active_users(self, channel: str, timeout: float | None = None) -> list[tuple[str, float]]:  # noqa: ARG002
         return [(name, time()) for name, _ in self._active]
-
-    async def get_last_active_users(self, user: Any) -> list[tuple[str, str]]:  # noqa: ARG002
-        return [(name, "только что") for name, _ in self._active]
 
     async def get_last_active_users_with_ids(self, user: Any) -> list[tuple[str, int]]:  # noqa: ARG002
         return list(self._active)
@@ -191,20 +187,25 @@ def fast_sleep(monkeypatch):
 
 
 @pytest.fixture
-def make_command(sm, send_message_mock, db_session, monkeypatch):
+def make_command(sm, send_message_mock, db_session):
     def _make(
         active: list[tuple[str, int]] | None = None,
         bot: str | None = None,
         mod: str | None = None,
-    ) -> tuple[PantsCommand, FakeChatBot, FakePantsService]:
-        bot_cls = FakeChatBot(
+    ) -> tuple[PantsCommand, FakeChatters, FakePantsService]:
+        chatters = FakeChatters(
             active if active is not None else [("User1", 101), ("User2", 102), ("User3", 103)], bot, mod
         )
         pants = FakePantsService()
-        holder = SimpleNamespace(chat_bot=lambda: bot_cls, pants=lambda: pants, achievements=lambda: None)
-        monkeypatch.setattr("container_runtime.get_container", lambda: holder)
-        cmd = PantsCommand(sm, send_message_mock, lambda: SessionCtx(db_session))
-        return cmd, bot_cls, pants
+        cmd = PantsCommand(
+            sm,
+            send_message_mock,
+            lambda: SessionCtx(db_session),
+            chatters=chatters,
+            pants=pants,
+            achievements=None,  # ачивка «Вернул своё» здесь не проверяется
+        )
+        return cmd, chatters, pants
 
     return _make
 
@@ -368,12 +369,19 @@ class TestRaffleStateTtl:
         return f"sm:{channel}:pants:-1:{param}"
 
     @pytest.fixture
-    def make_redis_command(self, send_message_mock, db_session, monkeypatch) -> tuple[PantsCommand, FakeRedis]:
-        bot = FakeChatBot([("User1", 101), ("User2", 102), ("User3", 103)])
-        holder = SimpleNamespace(chat_bot=lambda: bot, pants=lambda: FakePantsService(), achievements=lambda: None)
-        monkeypatch.setattr("container_runtime.get_container", lambda: holder)
+    def make_redis_command(self, send_message_mock, db_session) -> tuple[PantsCommand, FakeRedis]:
         fake = FakeRedis()
-        return PantsCommand(RedisStateManager(fake), send_message_mock, lambda: SessionCtx(db_session)), fake
+        return (
+            PantsCommand(
+                RedisStateManager(fake),
+                send_message_mock,
+                lambda: SessionCtx(db_session),
+                chatters=FakeChatters([("User1", 101), ("User2", 102), ("User3", 103)]),
+                pants=FakePantsService(),
+                achievements=None,
+            ),
+            fake,
+        )
 
     @staticmethod
     def target() -> ActiveChatter:
@@ -390,10 +398,9 @@ class TestRaffleStateTtl:
         assert no_background_tasks == [RAFFLE_FINISH_DELAY_SEC]
         assert RAFFLE_STATE_TTL_SEC > RAFFLE_MAX_DURATION_SEC
 
-    async def test_lock_flag_is_written_last(self, send_message_mock, streamer, monkeypatch):
+    async def test_lock_flag_is_written_last(self, send_message_mock, streamer):
         """Флаг-замок ставится после контекста: прочитавший его всегда застанет контекст
         на месте и не примет только что начатый розыгрыш за потерянный."""
-        monkeypatch.setattr("container_runtime.get_container", lambda: SimpleNamespace(chat_bot=lambda: object()))
 
         class OrderRecorder(InMemoryStateManager):
             def __init__(self) -> None:
@@ -414,7 +421,8 @@ class TestRaffleStateTtl:
                 await super().set_state(value, channel=channel, user=user, command=command, param=param, ttl=ttl)
 
         recorder = OrderRecorder()
-        await PantsCommand(recorder, send_message_mock, None).start_raffle(streamer, self.target(), None, mode="raffle")
+        cmd = PantsCommand(recorder, send_message_mock, None, pants=None, achievements=None)
+        await cmd.start_raffle(streamer, self.target(), None, mode="raffle")
         await asyncio.sleep(0)
 
         assert recorder.order == [SMParam.PARTICIPANTS, SMParam.RAFFLE_INFO, SMParam.USER]
@@ -933,12 +941,7 @@ class TestFinishRaffle:
         """Ачивка «Вернул своё» не выдаётся за выигрыш своей сменённой пары."""
         cmd, _, _ = make_command(active=[("User2", 102), ("Streamer", 100)])
         unlocks: list[tuple[str, str]] = []
-        holder = SimpleNamespace(
-            chat_bot=lambda: None,
-            pants=lambda: None,
-            achievements=lambda: SimpleNamespace(unlock=lambda twitch_id, code: unlocks.append((twitch_id, code))),
-        )
-        monkeypatch.setattr("container_runtime.get_container", lambda: holder)
+        cmd._achievements = SimpleNamespace(unlock=lambda twitch_id, code: unlocks.append((twitch_id, code)))
         monkeypatch.setattr("twitch.chat.commands.pants.random.choice", lambda seq: seq[0])
 
         # change-режим: стример выиграл свою старую пару при 5+ участниках

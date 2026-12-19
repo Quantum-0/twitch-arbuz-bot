@@ -1,8 +1,10 @@
 import logging
 
 from database.models import TwitchUserSettings, User
-from services.pants import TopEntry
+from services.pants import PantsService, TopEntry
 from twitch.chat.base.cooldown_command import SimpleCDCommand
+from twitch.state_manager import StateManager
+from twitch.user_list_manager import UserListManager
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +51,23 @@ def _join_top(entries: list[TopEntry]) -> str:
     return ", ".join(items[:-1]) + " и " + items[-1]
 
 
-class MyPantsCommand(SimpleCDCommand):
+class _PantsServiceCommand(SimpleCDCommand):
+    """Общее для команд, читающих сервис трусов: сам сервис (конструктор, не контейнер)."""
+
+    def __init__(
+        self,
+        sm: StateManager,
+        send_message,
+        db_session_factory=None,
+        *,
+        chatters: UserListManager | None = None,
+        pants: PantsService,
+    ):
+        super().__init__(sm, send_message, db_session_factory, chatters=chatters)
+        self._pants = pants
+
+
+class MyPantsCommand(_PantsServiceCommand):
     """``!моитрусы`` — какие трусы на тебе сейчас и кто их в последний раз таскал."""
 
     command_name = "my_pants"
@@ -64,14 +82,12 @@ class MyPantsCommand(SimpleCDCommand):
         return streamer_settings.enable_pants
 
     async def _handle(self, streamer: User, user: str, message: str) -> str | None:
-        chatter = await self.chat_bot.get_active_chatter(streamer.login_name, user)
+        chatter = await self.chatters.get_active_chatter(streamer.login_name, user)
         # Без twitch-id пару не найти (ключ pants_current)
         if chatter is None or not chatter.twitch_id:
             return "Не вижу тебя в чате :<"
 
-        from container_runtime import get_container
-
-        info = await get_container().pants().my_current(chatter.twitch_id, chatter.login, chatter.name)
+        info = await self._pants.my_current(chatter.twitch_id, chatter.login, chatter.name)
         if info is None:
             return None
         worn = f"@{user}, на тебе сейчас {info.style.title()}"
@@ -85,7 +101,7 @@ class MyPantsCommand(SimpleCDCommand):
         return None
 
 
-class PantsCollectionCommand(SimpleCDCommand):
+class PantsCollectionCommand(_PantsServiceCommand):
     """``!коллекциятрусов`` — коллекция на канале: уникальные пары, у скольких зрителей
     утащены, последняя пара.
 
@@ -107,13 +123,11 @@ class PantsCollectionCommand(SimpleCDCommand):
         return streamer_settings.enable_pants
 
     async def _handle(self, streamer: User, user: str, message: str) -> str | None:
-        chatter = await self.chat_bot.get_active_chatter(streamer.login_name, user)
+        chatter = await self.chatters.get_active_chatter(streamer.login_name, user)
         if chatter is None or not chatter.twitch_id:
             return "Не вижу тебя в чате :<"
 
-        from container_runtime import get_container
-
-        summary = await get_container().pants().my_summary(int(streamer.twitch_id), chatter.twitch_id)
+        summary = await self._pants.my_summary(int(streamer.twitch_id), chatter.twitch_id)
         if summary is None:
             return None
         if summary.total == 0:
@@ -132,7 +146,7 @@ class PantsCollectionCommand(SimpleCDCommand):
         return None
 
 
-class PantsChannelTopCommand(SimpleCDCommand):
+class PantsChannelTopCommand(_PantsServiceCommand):
     """``!трусыканала`` — топ-3 забравших и терявших за последний месяц."""
 
     command_name = "pants_channel_top"
@@ -146,9 +160,7 @@ class PantsChannelTopCommand(SimpleCDCommand):
         return streamer_settings.enable_pants
 
     async def _handle(self, streamer: User, user: str, message: str) -> str | None:
-        from container_runtime import get_container
-
-        tops = await get_container().pants().channel_month_top(int(streamer.twitch_id), limit=3)
+        tops = await self._pants.channel_month_top(int(streamer.twitch_id), limit=3)
         if tops is None:
             return "Что-то сломалось в стиралке, и рейтинг трусов не посчитался :с Попробуй ещё раз чуть позже!"
         stolen, lost = tops

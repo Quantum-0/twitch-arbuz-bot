@@ -211,6 +211,14 @@ poetry run uvicorn main:app --reload   # запустить дев-сервер
 - Длина строки: 120 символов.
 - FastAPI-роуты с DI: `Annotated[T, Depends(Provide[Container.x])]` + `@inject`.
 - Не-endpoint функции берут зависимости через `from container_runtime import get_container`.
+- **Команды и хендлеры чата — зависимости только конструктором, без `get_container()`**
+  (инвариант: `TestChatDependenciesAreExplicit` в `tests/unit/test_chat_bot.py`). Сервис
+  объявляется keyword-only параметром (`riot_integration=…`) и передается при регистрации
+  `register(cls, **services)` в `ChatBot.startup()`; опечатка в имени падает на старте.
+  Активные чаттеры — параметр `chatters` (`UserListManager`, общий для конвейера), а не
+  `ChatBot`. Новый сервис команд = поле `ChatServices` (`twitch/chat/bot.py`) + строка в
+  `Container.chat_services` + параметр команды. В тестах — явные фейки, не monkeypatch
+  контейнера. `get_container()` внутри команд снова вводит цикл ChatBot ↔ команды.
 - Новый модуль с роутами → добавить в `container.Container.wiring_config.modules`.
 - **Прод-сборка обфусцирует** `static/js/*.js` (Dockerfile, стадия `js-builder`;
   подпапки вроде `static/js/ui/` не трогает). Скрипт на горячем цикле (рендер, физика)

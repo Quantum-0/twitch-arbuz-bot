@@ -49,14 +49,17 @@ MQTT-подписки на чат и reward включаются только п
 
 1. Обработчик необработанных исключений asyncio (лог + GlitchTip).
 2. DI-контейнер (`container.Container`, wiring ~28 модулей роутеров; доступ из
-   не-endpoint кода — `container_runtime.get_container()`).
+   не-endpoint кода — `container_runtime.get_container()`). Исключение — команды и
+   хендлеры чата: они контейнер не читают, нужные им сервисы собирает
+   `Container.chat_services`, а `ChatBot.startup()` выдаёт их командам при регистрации
+   (docs/chatbot.md, «Система команд»).
 3. Redis fail-fast: `config set notify-keyspace-events Egx` + ping обоих клиентов.
 4. Инстанцирование сервисов-синглтонов; сброс отметок «подписка на все награды
    есть» (`services.reward_eventsub.reset_markers`) — за простоем Twitch мог её
    отозвать, переподключения оверлеев сверятся с Twitch заново (docs/overlays.md).
 5. Старт сервисов: `twitch.startup()` (Helix-клиент бота, twitchAPI сам рефрешит
    по BOT_REFRESH_TOKEN; обёртка `_api_request` для live-метрики), `chat_bot.startup()`
-   (регистрация команд и хендлеров) + `chat_bot.update_bot_channels()` (сверка
+   (регистрация команд и хендлеров с явными зависимостями) + `chat_bot.update_bot_channels()` (сверка
    подписок `channel.chat.message` с юзерами `enable_chat_bot`), `ai.startup()`,
    `tts_service.startup()`, фоновый поток `stickers_processor` (rembg).
 6. MQTT-подписки: slovotron; `telegram/*` (результаты доставок,

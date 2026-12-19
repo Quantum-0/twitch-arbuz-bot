@@ -3,6 +3,7 @@
 """Юнит-тесты ChatBot: отправка сообщений, метрики времени обработки, SSE-broadcast,
 подписки каналов (update_bot_channels) и диспетчер CommandsManager."""
 
+import ast
 import asyncio
 import json
 from collections.abc import AsyncIterator
@@ -24,11 +25,13 @@ from schemas.enums import ChatterRole
 from schemas.twitch import ChatMessageWebhookEventSchema
 from tests.unit.fixtures.fake_redis import SessionCtx
 from twitch.chat.base.base_command import Command
-from twitch.chat.bot import ChatBot
+from twitch.chat.bot import ChatBot, ChatServices
 from twitch.chat.command_manager import CommandsManager
+from twitch.chat.commands.category import CategoryCommand
 from twitch.chat.commands.riot import RiotRankCommand
 from twitch.state_manager import InMemoryStateManager
 from twitch.user_list_manager import ActiveChatter, UserListManager
+from utils.chat_roles import THIS_BOT_NAME
 
 
 def make_event(
@@ -202,7 +205,19 @@ class _TrackingSessionFactory:
         return session
 
 
-def make_bot(db_session, statistics=None, sse=None, bans=None) -> ChatBot:
+def chat_services(**overrides: Any) -> ChatServices:
+    """Сервисы команд для теста. Без аргументов — «пустые»: команды через startup не регистрируются."""
+    empty: dict[str, Any] = {
+        "pants": None,
+        "achievements": None,
+        "riot_integration": None,
+        "stream_category": None,
+        "moderation": None,
+    }
+    return ChatServices(**{**empty, **overrides})
+
+
+def make_bot(db_session, statistics=None, sse=None, bans=None, services=None) -> ChatBot:
     return ChatBot(
         db_session_factory=lambda: SessionCtx(db_session),
         state_manager=InMemoryStateManager(),
@@ -210,6 +225,7 @@ def make_bot(db_session, statistics=None, sse=None, bans=None) -> ChatBot:
         statistics=statistics,
         sse_manager=sse,
         bans=bans,
+        services=services if services is not None else chat_services(),
     )
 
 
@@ -354,12 +370,19 @@ class TestSseBroadcast:
 
 
 class TestStartup:
-    async def test_startup_registers_all(self, bot, monkeypatch, db_session):
-        """Стартап регистрирует все хендлеры (9) и команды (35), чат-клиент сохранён."""
+    async def test_startup_registers_all(self, db_session):
+        """Стартап регистрирует все хендлеры (12) и команды (41) с явными зависимостями — без контейнера."""
         fake_chat = object()
         fake_twitch = SimpleNamespace(build_chat_client=AsyncMock(return_value=fake_chat))
-        fake_container = SimpleNamespace(chat_bot=lambda: object(), twitch=lambda: object(), bans=lambda: object())
-        monkeypatch.setattr("container_runtime.get_container", lambda: fake_container)
+        bans = object()
+        services = chat_services(
+            pants=object(),
+            achievements=object(),
+            riot_integration=object(),
+            stream_category=object(),
+            moderation=object(),
+        )
+        bot = make_bot(db_session, statistics=FakeStatistics(), sse=FakeSSEManager(), bans=bans, services=services)
 
         await bot.startup(fake_twitch)
 
@@ -374,6 +397,47 @@ class TestStartup:
         # съест сообщение с приветствием в адрес бота.
         handler_names = [type(handler).__name__ for handler in bot._handler_manager.handlers]
         assert handler_names.index("GameQuestionHandler") < handler_names.index("HelloHandler")
+
+    async def test_startup_wires_shared_chatters_and_services(self, db_session):
+        """Все команды и хендлеры видят один список активных — тот же, что ведёт ChatBot;
+        сервисы приходят тем экземплярам, что переданы в ChatBot."""
+        twitch = SimpleNamespace(build_chat_client=AsyncMock(return_value=object()))
+        bans, sse = object(), FakeSSEManager()
+        services = chat_services(
+            pants=object(),
+            achievements=object(),
+            riot_integration=object(),
+            stream_category=object(),
+            moderation=object(),
+        )
+        bot = make_bot(db_session, sse=sse, bans=bans, services=services)
+
+        await bot.startup(twitch)
+
+        chatters = bot._user_list_manager
+        assert all(command.chatters is chatters for command in bot._command_manager.commands)
+        assert all(handler.chatters is chatters for handler in bot._handler_manager.handlers)
+        commands = {type(command).__name__: command for command in bot._command_manager.commands}
+        assert commands["BanCommand"]._twitch is twitch
+        assert commands["BanCommand"]._bans is bans
+        assert commands["UnbanCommand"]._bans is bans
+        assert commands["PantsCommand"]._pants is services.pants
+        assert commands["PantsCommand"]._achievements is services.achievements
+        assert commands["PantsChangeCommand"]._pants is services.pants
+        assert commands["MyPantsCommand"]._pants is services.pants
+        assert commands["PantsRatingCommand"].__dict__.get("_pants") is None  # рейтинг не читает сервис
+        assert commands["CategoryCommand"]._stream_category is services.stream_category
+        assert all(
+            command._riot is services.riot_integration for name, command in commands.items() if name.startswith("Riot")
+        )
+        handlers = {type(handler).__name__: handler for handler in bot._handler_manager.handlers}
+        assert handlers["TTSHandler"]._sse_manager is sse
+        assert handlers["TTSHandler"]._bans is bans
+        assert handlers["TTSHandler"]._moderation is services.moderation
+        assert handlers["GameQuestionHandler"]._stream_category is services.stream_category
+        assert all(
+            handler._riot is services.riot_integration for name, handler in handlers.items() if name.startswith("Riot")
+        )
 
 
 class TestOnMessageIntegration:
@@ -446,6 +510,7 @@ class TestPrefilter:
             mqtt=SimpleNamespace(),
             statistics=statistics,
             sse_manager=sse,
+            services=chat_services(),
         )
 
     async def test_non_candidate_skips_db(self):
@@ -493,7 +558,6 @@ class TestPrefilter:
 
     async def test_command_alias_is_candidate(self, db_session, test_user, monkeypatch):
         """Реальный CommandsManager: алиас зарегистрированной команды → полный путь."""
-        monkeypatch.setattr("container_runtime.get_container", lambda: SimpleNamespace(chat_bot=lambda: object()))
         statistics = FakeStatistics()
         bot = make_bot(db_session, statistics=statistics)
         bot._command_manager.register(EchoCommand)
@@ -584,6 +648,8 @@ class TestGetCommands:
 
 
 class TestUserListDelegation:
+    """Публичные обёртки ChatBot над UserListManager — для веб-страниц и /admin."""
+
     async def test_get_last_active_users_formats_delay(self, bot):
         bot._user_list_manager = FakeUserListManager()
         result = await bot.get_last_active_users(SimpleNamespace(login_name="chan"))
@@ -597,24 +663,6 @@ class TestUserListDelegation:
         result = await bot.get_last_active_users("chan")
         assert result[0][0] == "Alice"
 
-    async def test_get_user_last_active(self, bot):
-        bot._user_list_manager = FakeUserListManager()
-        assert await bot.get_user_last_active("chan", "alice") == 123.5
-
-    async def test_get_last_active_users_with_ids(self, bot):
-        bot._user_list_manager = FakeUserListManager()
-        result = await bot.get_last_active_users_with_ids(SimpleNamespace(login_name="chan"))
-        assert result == [("Alice", 11), ("Bob", 22)]
-
-    async def test_get_last_active_users_with_ids_accepts_str(self, bot):
-        bot._user_list_manager = FakeUserListManager()
-        assert await bot.get_last_active_users_with_ids("chan") == [("Alice", 11), ("Bob", 22)]
-
-    async def test_get_random_active_user(self, bot, monkeypatch):
-        bot._user_list_manager = FakeUserListManager()
-        monkeypatch.setattr("twitch.chat.bot.random.choice", lambda seq: seq[-1])
-        assert await bot.get_random_active_user("chan") == "Bob"
-
     async def test_count_and_reset_active_users(self, bot):
         """Сброс кэша на /admin чистит UserListManager через бот-обёртки, не лезя в приватное."""
         bot._user_list_manager = UserListManager()
@@ -625,12 +673,17 @@ class TestUserListDelegation:
         assert bot.count_active_users() == 0
 
 
+def _with_badges(message: ChatMessageWebhookEventSchema, *set_ids: str) -> ChatMessageWebhookEventSchema:
+    """Бейджи чаттера (moderator/bot/…): модель pydantic — через object.__setattr__."""
+    badges = [type("B", (), {"set_id": set_id, "id": "1", "info": ""})() for set_id in set_ids]
+    object.__setattr__(message, "badges", badges)
+    return message
+
+
 class TestUserListManager:
-    """Реальный UserListManager: хранит и имя, и twitch-id активного чаттера."""
+    """Реальный UserListManager: хранит имя и twitch-id активного чаттера и выбирает цели команд."""
 
     async def test_handle_stores_id_and_entries(self):
-        from twitch.user_list_manager import UserListManager
-
         ulm = UserListManager()
         await ulm.handle("Chan", make_event(chatter_id=42, chatter_login="vasya"))  # display: Vasya
 
@@ -641,8 +694,6 @@ class TestUserListManager:
         assert ulm.get_last_active("chan", "vasya") is not False
 
     async def test_entries_fresh_first_and_timeout(self):
-        from twitch.user_list_manager import UserListManager
-
         ulm = UserListManager()
         await ulm.handle("chan", make_event(chatter_id=1, chatter_login="old"))
         await ulm.handle("chan", make_event(chatter_id=2, chatter_login="new"))
@@ -668,6 +719,44 @@ class TestUserListManager:
 
         await ulm.handle("chan", make_event(chatter_id=1, chatter_login="a"))
         assert ulm.count() == 1
+
+    async def test_target_lookups_accept_login_or_user(self):
+        """Канал — логин (строка) или User: команды передают streamer из БД, хендлеры — логин."""
+        ulm = UserListManager()
+        await ulm.handle("Chan", make_event(chatter_id=42, chatter_login="vasya"))  # display: Vasya
+        channel = User(id=1, twitch_id="123", login_name="chan")
+
+        assert await ulm.get_last_active_users_with_ids("chan") == [("Vasya", 42)]
+        assert await ulm.get_last_active_users_with_ids(channel) == [("Vasya", 42)]
+        assert (await ulm.get_active_chatter("chan", "vasya")).twitch_id == 42
+        assert (await ulm.get_active_chatter(channel, "VASYA")).login == "vasya"
+        assert await ulm.get_active_chatter("chan", "petya") is None
+        assert await ulm.get_user_last_active("chan", "vasya") == ulm.get_last_active("chan", "vasya")
+        assert await ulm.get_random_active_user(channel) == "Vasya"
+
+    async def test_random_targets_by_role(self, monkeypatch):
+        """«Бота» — из активных ботов плюс наш; «модера» — только из активных модераторов."""
+        ulm = UserListManager()
+        await ulm.handle("chan", make_event(chatter_id=1, chatter_login="alice"))
+        await ulm.handle("chan", _with_badges(make_event(chatter_id=2, chatter_login="mod"), "moderator"))
+        await ulm.handle("chan", _with_badges(make_event(chatter_id=3, chatter_login="somebot"), "bot"))
+        monkeypatch.setattr("twitch.user_list_manager.random.choice", lambda seq: seq[-1])
+
+        # Записи выдаются свежие первыми, choice берёт последнюю
+        assert await ulm.get_random_active_user("chan") == "Alice"
+        assert await ulm.get_random_active_bot("chan", include_self=False) == "Somebot"
+        assert await ulm.get_random_active_bot("chan") == THIS_BOT_NAME
+        assert await ulm.get_random_active_mod("chan") == "Mod"
+
+    async def test_random_bot_and_mod_absent(self):
+        ulm = UserListManager()
+        await ulm.handle("chan", make_event(chatter_id=1, chatter_login="alice"))
+
+        # Нашего бота нет в списке активных (его исходящие не приходят вебхуком), но
+        # «!кусь бота» всё равно имеет цель; чужих ботов и модераторов в чате нет.
+        assert await ulm.get_random_active_bot("chan") == THIS_BOT_NAME
+        assert await ulm.get_random_active_bot("chan", include_self=False) is None
+        assert await ulm.get_random_active_mod("chan") is None
 
 
 class TestUpdateBotChannels:
@@ -725,6 +814,7 @@ class TestUpdateBotChannels:
             db_session_factory=factory,
             state_manager=InMemoryStateManager(),
             mqtt=SimpleNamespace(),
+            services=chat_services(),
         )
         bot._twitch = self.make_twitch(
             subs=[],
@@ -757,8 +847,8 @@ class EchoCommand(Command):
     command_aliases = ["echo", "эхо"]
     command_description = "повторяет"
 
-    def __init__(self, sm, send, db) -> None:  # noqa: ARG002
-        super().__init__(sm, send, db)
+    def __init__(self, sm, send, db, **kwargs) -> None:
+        super().__init__(sm, send, db, **kwargs)
         self.handled: list[str] = []
 
     def is_enabled(self, streamer_settings: Any) -> bool:
@@ -769,8 +859,7 @@ class EchoCommand(Command):
 
 
 @pytest.fixture
-def manager(monkeypatch) -> CommandsManager:
-    monkeypatch.setattr("container_runtime.get_container", lambda: SimpleNamespace(chat_bot=lambda: object()))
+def manager() -> CommandsManager:
     sm = InMemoryStateManager()
 
     async def send(chat, message):  # noqa: ARG001
@@ -785,6 +874,24 @@ class TestCommandsManager:
     async def test_register_instantiates(self, manager):
         assert len(manager.commands) == 1
         assert isinstance(manager.commands[0], EchoCommand)
+
+    def test_register_passes_shared_chatters(self):
+        """Менеджер передаёт командам свой список активных; без него команда видит пустой чат."""
+        chatters = UserListManager()
+        shared = CommandsManager(InMemoryStateManager(), AsyncMock(), None, chatters=chatters)
+        shared.register(EchoCommand)
+        assert shared.commands[0].chatters is chatters
+
+        alone = CommandsManager(InMemoryStateManager(), AsyncMock(), None)
+        alone.register(EchoCommand)
+        assert isinstance(alone.commands[0].chatters, UserListManager)
+        assert alone.commands[0].chatters.count() == 0
+
+    def test_register_rejects_unknown_service(self):
+        """Опечатка в имени сервиса падает на регистрации, а не в чате."""
+        mgr = CommandsManager(InMemoryStateManager(), AsyncMock(), None)
+        with pytest.raises(TypeError):
+            mgr.register(EchoCommand, pants=object())
 
     @pytest.mark.parametrize(
         ("text", "should_handle"),
@@ -829,20 +936,7 @@ class TestCommandsManager:
             pass
 
         mgr = CommandsManager(InMemoryStateManager(), send, None, statistics=statistics)
-
-        class CountedCommand(EchoCommand):
-            def __init__(self, sm, send_, db):
-                super().__init__(sm, send_, db)
-
-        import container_runtime
-
-        orig = container_runtime.get_container
-        container_runtime._container = SimpleNamespace(chat_bot=lambda: object())
-        try:
-            mgr.register(CountedCommand)
-        finally:
-            container_runtime._container = None
-            del orig
+        mgr.register(EchoCommand)
 
         await mgr.handle(SimpleNamespace(allow_shared_chat=True), SimpleNamespace(), make_event(text="!echo x"))
         assert (str(StatsType.COMMAND_HANDLED), "echo") in statistics.counters
@@ -883,8 +977,6 @@ class TestCommandsManager:
 async def _bot_with_rank_command(db_session, test_user, monkeypatch) -> tuple[ChatBot, AsyncMock]:
     """ChatBot с зарегистрированной ``!ранг``: канал в бете, аккаунт привязан, тумблер включён."""
     fake = SimpleNamespace(rank_text=AsyncMock(return_value="Ранг: Золото IV, 86 LP"))
-    container = SimpleNamespace(chat_bot=lambda: object(), riot_integration=lambda: fake)
-    monkeypatch.setattr("container_runtime.get_container", lambda: container)
     monkeypatch.setattr(settings.riot, "beta_users", test_user.login_name)
 
     async with db_session.begin_nested():
@@ -898,7 +990,7 @@ async def _bot_with_rank_command(db_session, test_user, monkeypatch) -> tuple[Ch
     bot = make_bot(db_session)
     # Команды получают отправку из менеджера при регистрации — подменяем до неё.
     bot._command_manager._send_message = sent  # noqa: SLF001
-    bot._command_manager.register(RiotRankCommand)  # noqa: SLF001
+    bot._command_manager.register(RiotRankCommand, riot_integration=fake)  # noqa: SLF001
     monkeypatch.setattr(bot, "_broadcast_message_to_sse", AsyncMock())
     return bot, sent
 
@@ -929,11 +1021,10 @@ class TestRiotCommandsAnyTime:
         """Вне беты «!ранг» выглядит как Riot-команда, но до Riot и до чата ничего не доходит."""
         bot, sent = await _bot_with_rank_command(db_session, test_user, monkeypatch)
 
-        def forbidden_integration():
+        def forbidden_rank_text(*_args: Any, **_kwargs: Any) -> None:
             raise AssertionError("Riot must not be asked outside beta")
 
-        container = SimpleNamespace(chat_bot=lambda: object(), riot_integration=forbidden_integration)
-        monkeypatch.setattr("container_runtime.get_container", lambda: container)
+        bot._command_manager.commands[0]._riot = SimpleNamespace(rank_text=forbidden_rank_text)  # noqa: SLF001
         monkeypatch.setattr(settings.riot, "beta_users", "somebody_else")
 
         await bot.on_message(_rank_message(test_user))
@@ -953,3 +1044,67 @@ class TestRiotCommandsAnyTime:
             if needle in path.read_text(encoding="utf-8")
         ]
         assert offenders == []
+
+
+class TestContainerWiring:
+    def test_container_builds_chat_bot_with_command_services(self):
+        """Реальный контейнер (не фейк): граф chat_services → chat_bot → slovotron собирается,
+        команды получают те же синглтоны, что и остальное приложение."""
+        from container import Container
+
+        container = Container()
+        services = container.chat_services()
+        bot = container.chat_bot()
+
+        assert isinstance(services, ChatServices)
+        assert bot._services is services
+        assert services.pants is container.pants()
+        assert services.achievements is container.achievements()
+        assert services.riot_integration is container.riot_integration()
+        assert services.stream_category is container.stream_category()
+        assert services.moderation is container.moderation_service()
+        assert container.chat_bot() is bot
+        assert container.slovotron()._chat_bot is bot
+
+
+def _reads_container(path: Path) -> bool:
+    """Код модуля импортирует container_runtime или вызывает get_container (по AST, не по тексту)."""
+    return any(
+        (isinstance(node, ast.ImportFrom) and node.module == "container_runtime")
+        or (isinstance(node, ast.Import) and any(alias.name == "container_runtime" for alias in node.names))
+        or (isinstance(node, ast.Name) and node.id == "get_container")
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+    )
+
+
+class TestChatDependenciesAreExplicit:
+    """Инвариант TWI-13: конвейер чата не тянет зависимости из глобального контейнера."""
+
+    def test_chat_code_does_not_use_service_locator(self):
+        offenders = [
+            f"{path}: container_runtime" for path in sorted(Path("twitch/chat").rglob("*.py")) if _reads_container(path)
+        ]
+        assert offenders == []
+
+    async def test_command_runs_with_explicit_fakes_only(self, monkeypatch):
+        """Команда с сервисами собирается и отвечает с одними явными фейками; обращение
+        к глобальному контейнеру роняет тест."""
+
+        def no_container():
+            raise AssertionError("commands must not use the global container")
+
+        monkeypatch.setattr("container_runtime.get_container", no_container)
+        sent: list[str] = []
+
+        async def send(**kwargs: Any) -> None:
+            sent.append(kwargs["message"])
+
+        answer = "Сейчас играет: Hades"
+        service = SimpleNamespace(answer_what_is_playing=AsyncMock(return_value=answer))
+        command = CategoryCommand(InMemoryStateManager(), send, chatters=UserListManager(), stream_category=service)
+        assert command.is_enabled(SimpleNamespace(enable_category=True))
+
+        await command.handle(SimpleNamespace(login_name="chan"), make_event(text="!категория"))
+
+        assert sent == ["@Chatter, " + answer]
+        service.answer_what_is_playing.assert_awaited_once()

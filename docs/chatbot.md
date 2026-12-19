@@ -56,6 +56,19 @@ proper authorization» → бот сам выключает `enable_chat_bot` в
 ## Система команд
 
 - Регистрация — список в `bot.py:startup()`, менеджер `twitch/chat/command_manager.py`.
+- Зависимости — только конструктором, без глобального контейнера: `get_container()` в
+  `twitch/chat/` не используется (инвариант — `TestChatDependenciesAreExplicit`,
+  `tests/unit/test_chat_bot.py`). База: `Command(sm, send_message, db_session_factory,
+  *, chatters=…)`, так же `CommonMessagesHandler`. Сервис команда объявляет keyword-only
+  параметром и получает при регистрации — `register(PantsCommand, pants=…, achievements=…)`;
+  опечатка в имени сервиса падает на старте, а не в чате. В тестах — явные фейки.
+- `chatters` — общий `UserListManager` конвейера (его же ведёт `on_message`): выбор целей
+  («кого-нибудь», «бота», «модера», «все») и поиск чаттера по имени — его методы.
+  У `ChatBot` остаются только обёртки для веба и `/admin`: `get_last_active_users`,
+  `count_active_users`, `reset_active_users`.
+- Сервисы, нужные только командам (трусы, ачивки, Riot, категория, модерация), —
+  `ChatServices` (`twitch/chat/bot.py`), собирает контейнер (`Container.chat_services`).
+  Новый сервис: поле `ChatServices` + строка в провайдере + параметр команды.
 - Матчинг: текст начинается с `!алиас ` или равен `!алиас` (алиасы ru/en); реплаи
   вида `@имя !команда` очищаются от префикса.
 - Видимость: `is_enabled(settings)` — флаг `enable_*` из `TwitchUserSettings`
@@ -68,7 +81,7 @@ proper authorization» → бот сам выключает `enable_chat_bot` в
 
 ### Базовые классы (`twitch/chat/base/`)
 
-- `Command` — база: имя, алиасы, доступ к StateManager/БД/отправке.
+- `Command` — база: имя, алиасы, доступ к StateManager/БД/отправке и `chatters`.
 - `SimpleCDCommand` — кулдауны per-chat и per-user. КД — плата за ответ: ключи
   ставятся до обработчика (два быстрых вызова не проходят оба), но пустой ответ
   или исключение из `_handle` снимают их — молча муровать за сбой нельзя. Текст

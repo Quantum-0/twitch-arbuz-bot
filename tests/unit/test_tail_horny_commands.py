@@ -20,11 +20,10 @@ from twitch.state_manager import InMemoryStateManager, SMParam
 CHANNEL = "streamer"
 
 
-class FakeChatBot:
-    def __init__(self) -> None:
-        self._user_list_manager = SimpleNamespace(get_active_users=self._get_active_users)
+class FakeChatters:
+    """Активные чаттеры для команд: «все» — User1 и User2, «кого-нибудь» — RandomUser."""
 
-    async def _get_active_users(self, channel: str, timeout: float | None = None) -> list[tuple[str, float]]:  # noqa: ARG002
+    async def get_active_users(self, channel: str, timeout: float | None = None) -> list[tuple[str, float]]:  # noqa: ARG002
         return [("User1", time()), ("User2", time())]
 
     async def get_random_active_user(self, channel: Any, max_period_sec: float = 1800) -> str:  # noqa: ARG002
@@ -52,12 +51,9 @@ def send_mock():
 
 
 @pytest.fixture
-def make_cmd(sm, send_mock, db_session, monkeypatch):
+def make_cmd(sm, send_mock, db_session):
     def _make(cls: type) -> Any:
-        bot = FakeChatBot()
-        holder = SimpleNamespace(chat_bot=lambda: bot)
-        monkeypatch.setattr("container_runtime.get_container", lambda: holder)
-        return cls(sm, send_mock, lambda: SessionCtx(db_session))
+        return cls(sm, send_mock, lambda: SessionCtx(db_session), chatters=FakeChatters())
 
     return _make
 

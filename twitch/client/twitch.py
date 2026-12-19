@@ -44,7 +44,6 @@ from schemas.api import StatsType
 from services.live_metrics import live_metrics
 from services.twitch_token_service import TwitchTokenExpiredError
 from utils.enums import REWARD_REDEMPTION_SUB_TYPE
-from utils.singleton import singleton
 
 logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
@@ -200,7 +199,6 @@ def make_ebs_jwt(channel_id: str, user_id: str = "") -> str:
     )
 
 
-@singleton
 class Twitch:
     _twitch: TwitchClient = None  # type: ignore
 

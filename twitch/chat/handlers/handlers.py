@@ -15,6 +15,7 @@ from database.models import TwitchUserSettings, User
 from schemas.twitch import ChatMessageWebhookEventSchema
 from twitch.chat.command_manager import text_without_reply_prefix
 from twitch.state_manager import SMParam, StateManager
+from twitch.user_list_manager import UserListManager
 from utils.misc import call_with_delay
 
 logger = logging.getLogger(__name__)
@@ -49,10 +50,15 @@ class CommonMessagesHandler:
         sm: StateManager,
         send_message: Callable[..., Awaitable[None]],
         db_session_factory: Callable[[], AsyncSession] | None = None,
+        *,
+        chatters: UserListManager | None = None,
     ):
         self._state_manager = sm
         self.send_response = send_message
         self._db_session_factory = db_session_factory
+        # Общий для конвейера чата список активных (его же ведёт ChatBot); хендлер,
+        # собранный без него, видит пустой чат — как и команды (base_command.Command).
+        self.chatters = chatters if chatters is not None else UserListManager()
 
     def _get_db_session_factory(self) -> Callable[[], AsyncSession]:
         if self._db_session_factory is None:
@@ -227,14 +233,19 @@ class MessagesHandlerManager:
         storage: StateManager,
         send_message: Callable[..., Awaitable[None]],
         db_session_factory: Callable[[], AsyncSession] | None = None,
+        chatters: UserListManager | None = None,
     ):
         self.handlers: list[CommonMessagesHandler] = []
         self._sm = storage
         self._send_message = send_message
         self._db_session_factory = db_session_factory
+        self._chatters = chatters
 
-    def register(self, command: type[CommonMessagesHandler]):
-        self.handlers.append(command(self._sm, self._send_message, self._db_session_factory))
+    def register(self, handler: type[CommonMessagesHandler], **services):
+        """Создать хендлер; ``services`` — его явные зависимости (см. ChatBot.startup)."""
+        self.handlers.append(
+            handler(self._sm, self._send_message, self._db_session_factory, chatters=self._chatters, **services)
+        )
 
     async def is_any_candidate(self, message: ChatMessageWebhookEventSchema) -> bool:
         """Префикс-фильтр до загрузки стримера из БД: хотя бы один handler
@@ -269,17 +280,6 @@ class MessagesHandlerManager:
 class UnlurkHandler(CommonMessagesHandler):
     COMMAND_NAME = "lurk"
     UNLURK_AFTER = 300
-
-    def __init__(
-        self,
-        sm: StateManager,
-        send_message: Callable[..., Awaitable[None]],
-        db_session_factory: Callable[[], AsyncSession] | None = None,
-    ):
-        from container_runtime import get_container
-
-        self.chat_bot = get_container().chat_bot()
-        super().__init__(sm, send_message, db_session_factory)
 
     def is_enabled(self, streamer_settings: TwitchUserSettings) -> bool:
         # Тот же тумблер, что и у команды !lurk: выключенный лурк не приветствует
@@ -319,7 +319,7 @@ class UnlurkHandler(CommonMessagesHandler):
                 command=self.COMMAND_NAME,
                 value=None,
             )
-            last_active = await self.chat_bot.get_user_last_active(streamer.login_name, display_name)
+            last_active = await self.chatters.get_user_last_active(streamer.login_name, display_name)
             if last_active is not None and time() - last_active > self.UNLURK_AFTER:
                 await self.send_response(chat=streamer, message=f"@{display_name}, с возвращением из лурка!")
             return HandlerResult.HANDLED_AND_CONTINUE

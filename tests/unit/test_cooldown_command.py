@@ -67,12 +67,6 @@ class PoliteCDCommand(FakeCDCommand):
     unanswered_reply = "@{user}, попробуй ещё раз чуть позже!"
 
 
-@pytest.fixture(autouse=True)
-def fake_container(monkeypatch):
-    # Command.__init__ берёт chat_bot из контейнера
-    monkeypatch.setattr("container_runtime.get_container", lambda: SimpleNamespace(chat_bot=lambda: object()))
-
-
 @pytest.fixture
 def sm() -> InMemoryStateManager:
     return InMemoryStateManager()
@@ -331,20 +325,6 @@ class TestCooldownTtl:
     """Ключ кулдауна живёт ровно столько, сколько действует кулдаун (плюс запас), а не
     дефолтные сутки стейт-менеджера: значение ключа — timestamp, дольше кулдауна оно
     не нужно, а мёртвые ключи копились в Redis (docs/chatbot.md, «Стейт»)."""
-
-    @pytest.fixture(autouse=True)
-    def chat_bot_with_target_helpers(self, monkeypatch):
-        # Таргет-команды берут у ChatBot хелперы выбора цели (частичные вызовы строятся до парсинга)
-        async def nothing(*args: Any, **kwargs: Any) -> None:
-            return None
-
-        chat_bot = SimpleNamespace(
-            get_random_active_user=nothing,
-            get_random_active_bot=nothing,
-            get_random_active_mod=nothing,
-            _user_list_manager=SimpleNamespace(get_active_users=lambda *args, **kwargs: []),
-        )
-        monkeypatch.setattr("container_runtime.get_container", lambda: SimpleNamespace(chat_bot=lambda: chat_bot))
 
     def test_helper(self):
         assert cooldown_ttl(3) == 3 + MARGIN

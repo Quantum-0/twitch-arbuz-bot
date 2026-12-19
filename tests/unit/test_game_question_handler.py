@@ -63,14 +63,12 @@ def _msg(text: str, *, login: str = "viewer", badges: tuple[str, ...] = ()) -> C
 
 
 @pytest.fixture
-def service(monkeypatch):
-    fake = SimpleNamespace(answer_what_is_playing=AsyncMock(return_value="сейчас на стриме: «Hollow Knight»"))
-    monkeypatch.setattr("container_runtime.get_container", lambda: SimpleNamespace(stream_category=lambda: fake))
-    return fake
+def service():
+    return SimpleNamespace(answer_what_is_playing=AsyncMock(return_value="сейчас на стриме: «Hollow Knight»"))
 
 
-def _handler(state_manager, send_message_mock) -> GameQuestionHandler:
-    return GameQuestionHandler(sm=state_manager, send_message=send_message_mock)
+def _handler(state_manager, send_message_mock, service) -> GameQuestionHandler:
+    return GameQuestionHandler(sm=state_manager, send_message=send_message_mock, stream_category=service)
 
 
 class TestGameQuestionHandler:
@@ -78,7 +76,7 @@ class TestGameQuestionHandler:
     async def test_answers_question(self, state_manager, send_message_mock, service, text):
         streamer = SimpleNamespace(login_name="streamer")
 
-        result = await _handler(state_manager, send_message_mock).handle(streamer, _msg(text))
+        result = await _handler(state_manager, send_message_mock, service).handle(streamer, _msg(text))
 
         assert result == HandlerResult.HANDLED
         service.answer_what_is_playing.assert_awaited_once_with(streamer)
@@ -86,7 +84,7 @@ class TestGameQuestionHandler:
 
     @pytest.mark.parametrize("text", NOT_QUESTIONS)
     async def test_ignores_other_messages(self, state_manager, send_message_mock, service, text):
-        result = await _handler(state_manager, send_message_mock).handle(
+        result = await _handler(state_manager, send_message_mock, service).handle(
             SimpleNamespace(login_name="streamer"), _msg(text)
         )
 
@@ -97,18 +95,21 @@ class TestGameQuestionHandler:
     @pytest.mark.parametrize(
         ("text", "is_question"), [(t, True) for t in QUESTIONS] + [(t, False) for t in NOT_QUESTIONS]
     )
-    async def test_prefilter_agrees_with_handle(self, state_manager, send_message_mock, text, is_question):
-        handler = _handler(state_manager, send_message_mock)
+    async def test_prefilter_agrees_with_handle(self, state_manager, send_message_mock, service, text, is_question):
+        handler = _handler(state_manager, send_message_mock, service)
 
         assert await handler.is_candidate(_msg(text)) is is_question
 
-    async def test_reply_prefix_does_not_hide_question(self, state_manager, send_message_mock):
+    async def test_reply_prefix_does_not_hide_question(self, state_manager, send_message_mock, service):
         # Реплай в чате начинается с «@имя » — триггер ищется подстрокой.
-        assert await _handler(state_manager, send_message_mock).is_candidate(_msg("@Streamer а что за игра?")) is True
+        assert (
+            await _handler(state_manager, send_message_mock, service).is_candidate(_msg("@Streamer а что за игра?"))
+            is True
+        )
 
     @pytest.mark.parametrize("enabled", [True, False])
-    def test_follows_category_flag(self, state_manager, send_message_mock, enabled):
-        handler = _handler(state_manager, send_message_mock)
+    def test_follows_category_flag(self, state_manager, send_message_mock, service, enabled):
+        handler = _handler(state_manager, send_message_mock, service)
 
         assert handler.is_enabled(TwitchUserSettings(enable_category=enabled)) is enabled
 
@@ -117,7 +118,7 @@ class TestGameQuestionHandler:
         [("streamer", ("broadcaster",)), ("nightbot", ("moderator",)), ("somebot", ("bot",))],
     )
     async def test_ignores_streamer_and_bots(self, state_manager, send_message_mock, service, login, badges):
-        result = await _handler(state_manager, send_message_mock).handle(
+        result = await _handler(state_manager, send_message_mock, service).handle(
             SimpleNamespace(login_name="streamer"), _msg("что за игра?", login=login, badges=badges)
         )
 
@@ -128,7 +129,7 @@ class TestGameQuestionHandler:
     async def test_stays_silent_without_answer(self, state_manager, send_message_mock, service):
         service.answer_what_is_playing.return_value = None  # КД, офлайн или общая категория без игры в Steam
 
-        result = await _handler(state_manager, send_message_mock).handle(
+        result = await _handler(state_manager, send_message_mock, service).handle(
             SimpleNamespace(login_name="streamer"), _msg("что за игра?")
         )
 

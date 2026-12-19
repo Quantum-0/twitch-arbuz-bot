@@ -9,7 +9,9 @@ import re
 from database.models import TwitchUserSettings, User
 from schemas.enums import ChatterRole
 from schemas.twitch import ChatMessageWebhookEventSchema
+from services.stream_category import StreamCategoryService
 from twitch.chat.handlers.handlers import CommonMessagesHandler, HandlerResult
+from twitch.user_list_manager import UserListManager
 from utils.chat_roles import classify_chatter
 
 # Вопрос об игре в чате — подстрока, не якорь: «а что за игра?», «ну и что это за игрулька такая».
@@ -24,6 +26,18 @@ _RE_QUESTION = re.compile(
 
 
 class GameQuestionHandler(CommonMessagesHandler):
+    def __init__(
+        self,
+        sm,
+        send_message,
+        db_session_factory=None,
+        *,
+        chatters: UserListManager | None = None,
+        stream_category: StreamCategoryService,
+    ):
+        super().__init__(sm, send_message, db_session_factory, chatters=chatters)
+        self._stream_category = stream_category
+
     def is_enabled(self, streamer_settings: TwitchUserSettings) -> bool:
         return streamer_settings.enable_category
 
@@ -38,9 +52,7 @@ class GameQuestionHandler(CommonMessagesHandler):
         if classify_chatter(message.badges, message.chatter_user_login) in (ChatterRole.STREAMER, ChatterRole.BOT):
             return HandlerResult.SKIPED
 
-        from container_runtime import get_container
-
-        answer = await get_container().stream_category().answer_what_is_playing(streamer)
+        answer = await self._stream_category.answer_what_is_playing(streamer)
         if answer is None:
             return HandlerResult.SKIPED
         await self.send_response(chat=streamer, message=f"@{message.chatter_user_name}, {answer}")

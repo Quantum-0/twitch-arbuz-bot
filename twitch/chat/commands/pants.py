@@ -14,9 +14,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.models import PantsDeny, TwitchUserSettings, User
 from schemas.enums import ChatterRole
+from services.achievements import AchievementsService
+from services.pants import PantsService
 from twitch.chat.base.cooldown_command import SimpleCDCommand
 from twitch.state_manager import SMParam, StateManager, cooldown_ttl
-from twitch.user_list_manager import ActiveChatter
+from twitch.user_list_manager import ActiveChatter, UserListManager
 from twitch.utils import BOT_ALIAS, MOD_ALIAS, extract_targets
 from utils.misc import call_with_delay, run_in_clean_otel_context
 from utils.pants import PantsStyle
@@ -193,10 +195,14 @@ class PantsRaffleMixin:
     (розыгрыш сменённой пары). Работает поверх атрибутов ``Command``
     (аннотированы ниже): ``_state_manager`` / ``send_response``; стейт-ключи —
     общие, под ``PantsCommand.command_name`` (розыгрыш на канале всегда один).
+    Сервисы ``_pants`` (журнал передач) и ``_achievements`` (ачивка «Вернул своё»)
+    команда получает конструктором.
     """
 
     _state_manager: StateManager
     send_response: Callable[..., Awaitable[None]]
+    _pants: PantsService
+    _achievements: AchievementsService
 
     @property
     def _raffle_command_name(self) -> str:
@@ -361,9 +367,7 @@ class PantsRaffleMixin:
                 and pants_achievement_earned(channel.login_name, target, winner_name, participants_count)
             ):
                 try:
-                    from container_runtime import get_container
-
-                    await get_container().achievements().unlock(channel.twitch_id, "pants_kept")
+                    await self._achievements.unlock(channel.twitch_id, "pants_kept")
                 except Exception:
                     logger.warning("Pants achievement unlock failed", exc_info=True)
 
@@ -379,18 +383,12 @@ class PantsRaffleMixin:
             logger.warning("Pants: skip transfer record, no raffle context, target id or style")
             return
         try:
-            from container_runtime import get_container
-
-            await (
-                get_container()
-                .pants()
-                .record_win(
-                    channel_id=int(channel.twitch_id),
-                    target=(ctx.target_id, ctx.target_login or "", ctx.target_name),
-                    winner=(winner_entry[0], winner_entry[1], winner_entry[2]),
-                    style=ctx.style,
-                    participants_count=participants_count,
-                )
+            await self._pants.record_win(
+                channel_id=int(channel.twitch_id),
+                target=(ctx.target_id, ctx.target_login or "", ctx.target_name),
+                winner=(winner_entry[0], winner_entry[1], winner_entry[2]),
+                style=ctx.style,
+                participants_count=participants_count,
             )
         except Exception:
             logger.warning("Pants: transfer record failed", exc_info=True)
@@ -410,8 +408,14 @@ class PantsCommand(PantsRaffleMixin, SimpleCDCommand):
         sm: StateManager,
         send_message: Callable[..., Awaitable[None]],
         db_session_factory: Callable[[], AsyncSession] | None = None,
+        *,
+        chatters: UserListManager | None = None,
+        pants: PantsService,
+        achievements: AchievementsService,
     ) -> None:
-        super().__init__(sm, send_message, db_session_factory)
+        super().__init__(sm, send_message, db_session_factory, chatters=chatters)
+        self._pants = pants
+        self._achievements = achievements
 
     async def check_denied(self, *names: str) -> Sequence[PantsDeny]:
         async with self.db_session() as session:
@@ -431,12 +435,12 @@ class PantsCommand(PantsRaffleMixin, SimpleCDCommand):
             message,
             streamer.login_name,
             user,
-            partial(self.chat_bot.get_random_active_user, streamer),
-            partial(self.chat_bot._user_list_manager.get_active_users, streamer.login_name),
+            partial(self.chatters.get_random_active_user, streamer),
+            partial(self.chatters.get_active_users, streamer.login_name),
             # Наш бот не участвует в розыгрыше трусов: его исходящие не приходят
             # вебхуком, в списке активных он не бывает
-            partial(self.chat_bot.get_random_active_bot, streamer, include_self=False),
-            partial(self.chat_bot.get_random_active_mod, streamer),
+            partial(self.chatters.get_random_active_bot, streamer, include_self=False),
+            partial(self.chatters.get_random_active_mod, streamer),
         )
         logger.info(f"Target = {targets}")
         if not targets:
@@ -517,7 +521,7 @@ class PantsCommand(PantsRaffleMixin, SimpleCDCommand):
 
         # Берём активных чаттерсов: имя + twitch-id (ключ TARGET_COOLDOWN — по id,
         # чтобы одинаковые display name не склеивались, а смена ника не обходила КД)
-        active_entries: list[tuple[str, int]] = await self.chat_bot.get_last_active_users_with_ids(streamer.login_name)
+        active_entries: list[tuple[str, int]] = await self.chatters.get_last_active_users_with_ids(streamer.login_name)
         active_users: list[str] = [name for name, _ in active_entries]
         target_ids: dict[str, int] = {name.lower(): twitch_id for name, twitch_id in active_entries}
 
@@ -553,7 +557,7 @@ class PantsCommand(PantsRaffleMixin, SimpleCDCommand):
             return f"Трусы @{target} уже были недавно разыграны. Давайте позволим @{target} сперва найти и надеть новые трусы, а потом уже разыграем их"
 
         # Полная запись цели (id, login, name) — для стейта и справочника чаттеров
-        target_entry = await self.chat_bot.get_active_chatter(streamer.login_name, target)
+        target_entry = await self.chatters.get_active_chatter(streamer.login_name, target)
         if target_entry is None:
             target_entry = ActiveChatter(
                 name=target,
@@ -592,9 +596,7 @@ class PantsCommand(PantsRaffleMixin, SimpleCDCommand):
         if not target.twitch_id:
             return None
         try:
-            from container_runtime import get_container
-
-            return await get_container().pants().get_or_create_current(target.twitch_id, target.login, target.name)
+            return await self._pants.get_or_create_current(target.twitch_id, target.login, target.name)
         except Exception:
             logger.warning("Pants: target style lookup failed", exc_info=True)
             return None

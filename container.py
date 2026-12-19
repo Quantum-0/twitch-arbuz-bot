@@ -38,7 +38,7 @@ from services.tts import TTSService
 from services.twitch_token_service import TwitchTokenService
 from services.twitchtracker import TwitchTrackerRankService
 from services.user_activity import UserActivityService
-from twitch.chat.bot import ChatBot
+from twitch.chat.bot import ChatBot, ChatServices
 from twitch.client.twitch import Twitch
 
 
@@ -132,19 +132,7 @@ class Container(containers.DeclarativeContainer):
     twitch = providers.Singleton(Twitch, redis=redis)
     mqtt = providers.Singleton(MQTTClient)
     sse_manager = providers.Singleton(SSEManager, statistics=statistics, redis=redis)
-    chat_bot = providers.Singleton(
-        ChatBot,
-        db_session_factory=db_session_factory,
-        state_manager=state_manager,
-        mqtt=mqtt,
-        statistics=statistics,
-        sse_manager=sse_manager,
-        bans=bans,
-    )
     ai = providers.Singleton(OpenAIClient, db_session_factory=db_session_factory, statistics=statistics)
-    slovotron = providers.Singleton(
-        SlovotronService, db_session_factory=db_session_factory, chat_bot=chat_bot, ssem=sse_manager
-    )
     memealerts = providers.Singleton(MemealertsService, db_session_factory=db_session_factory)  # deprecated!!!
     memealerts_auth = providers.Singleton(
         MemealertsOAuthService,
@@ -213,6 +201,28 @@ class Container(containers.DeclarativeContainer):
         cache=cache,
         state_manager=state_manager,
         riot_integration=riot_integration,
+    )
+    # Сервисы команд и хендлеров чата (сам ChatBot их не использует).
+    chat_services = providers.Singleton(
+        ChatServices,
+        pants=pants,
+        achievements=achievements,
+        riot_integration=riot_integration,
+        stream_category=stream_category,
+        moderation=moderation_service,
+    )
+    chat_bot = providers.Singleton(
+        ChatBot,
+        db_session_factory=db_session_factory,
+        state_manager=state_manager,
+        mqtt=mqtt,
+        statistics=statistics,
+        sse_manager=sse_manager,
+        bans=bans,
+        services=chat_services,
+    )
+    slovotron = providers.Singleton(
+        SlovotronService, db_session_factory=db_session_factory, chat_bot=chat_bot, ssem=sse_manager
     )
     telegram_login_service = providers.Singleton(TelegramLoginService)
     twitch_eventsub_service = providers.Singleton(

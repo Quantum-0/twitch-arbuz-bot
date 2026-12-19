@@ -111,8 +111,6 @@ def redis() -> FakeRedis:
 
 @pytest.fixture
 def client(redis) -> Twitch:
-    # Twitch — @singleton: сбрасываем кэш, чтобы тесты были изолированы
-    Twitch._instance = None
     return Twitch(redis)
 
 

@@ -23,8 +23,10 @@ from schemas.twitch import ChatMessageWebhookEventSchema
 from services.bans import BanService
 from services.moderation import ModerationService
 from services.sse_manager import SSEManager
+from services.statistics import StatisticsService
 from twitch.chat.handlers.handlers import CommonMessagesHandler, HandlerResult
-from twitch.state_manager import SMParam, cooldown_ttl
+from twitch.state_manager import SMParam, StateManager, cooldown_ttl
+from twitch.user_list_manager import UserListManager
 from utils.chat_roles import classify_chatter
 from utils.enums import SSEChannel
 from utils.tts import clean_tts_text, clean_tts_username, get_tts_settings, truncate_tts
@@ -48,14 +50,21 @@ class TTSHandler(CommonMessagesHandler):
 
     def __init__(
         self,
-        sm,
+        sm: StateManager,
         send_message: Callable[..., Awaitable[None]],
         db_session_factory: Callable[[], AsyncSession] | None = None,
+        *,
+        chatters: UserListManager | None = None,
+        sse_manager: SSEManager,
+        bans: BanService,
+        moderation: ModerationService,
+        statistics: StatisticsService | None = None,
     ) -> None:
-        from container_runtime import get_container
-
-        self._container = get_container()
-        super().__init__(sm, send_message, db_session_factory)
+        super().__init__(sm, send_message, db_session_factory, chatters=chatters)
+        self._sse_manager = sse_manager
+        self._bans = bans
+        self._moderation = moderation
+        self._statistics = statistics
 
     def is_enabled(self, streamer_settings: TwitchUserSettings) -> bool:
         # TTS-включение живёт на user.tts, не на settings — здесь не можем проверить.
@@ -70,7 +79,7 @@ class TTSHandler(CommonMessagesHandler):
         if message.channel_points_custom_reward_id:
             return False
         try:
-            ssem: SSEManager = self._container.sse_manager()
+            ssem: SSEManager = self._sse_manager
             return await ssem.has_clients(int(message.broadcaster_user_id), SSEChannel.TTS)
         except (TypeError, ValueError):
             return False
@@ -87,7 +96,7 @@ class TTSHandler(CommonMessagesHandler):
             return HandlerResult.SKIPED
 
         # 1. Оверлей подключён? (дёшево — без проверки дальше не идём)
-        ssem: SSEManager = self._container.sse_manager()
+        ssem: SSEManager = self._sse_manager
         if not await ssem.has_clients(int(streamer.twitch_id), SSEChannel.TTS):
             return HandlerResult.SKIPED
 
@@ -161,8 +170,7 @@ class TTSHandler(CommonMessagesHandler):
     async def _skip_if_tts_banned(self, streamer: User, message: ChatMessageWebhookEventSchema) -> bool:
         """Забанен ли чаттер по фиче TTS на этом канале → лог + метрика. Fail-open при сбое Redis/БД."""
         try:
-            bans: BanService = self._container.bans()
-            banned = await bans.is_banned(str(message.chatter_user_id), str(streamer.twitch_id), BanFeature.TTS)
+            banned = await self._bans.is_banned(str(message.chatter_user_id), str(streamer.twitch_id), BanFeature.TTS)
         except Exception:
             logger.exception("TTS ban check failed, voicing anyway: chatter=%s", message.chatter_user_login)
             return False
@@ -226,10 +234,6 @@ class TTSHandler(CommonMessagesHandler):
             )
         return None
 
-    @property
-    def _statistics(self):
-        return self._container.statistics()
-
     async def _clean_moderate_truncate(
         self,
         streamer: User,
@@ -247,8 +251,7 @@ class TTSHandler(CommonMessagesHandler):
         if not text:
             return None
 
-        moderation: ModerationService = self._container.moderation_service()
-        result = moderation.validate(text)
+        result = self._moderation.validate(text)
         if result.is_banned:
             if self._statistics is not None:
                 self._statistics.inc(StatsType.TTS_BLOCKED, subtype="command")
