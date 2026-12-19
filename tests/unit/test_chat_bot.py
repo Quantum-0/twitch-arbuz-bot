@@ -1048,14 +1048,27 @@ class TestRiotCommandsAnyTime:
 
 class TestContainerWiring:
     def test_container_builds_chat_bot_with_command_services(self):
-        """Реальный контейнер (не фейк): граф chat_services → chat_bot → slovotron собирается,
-        команды получают те же синглтоны, что и остальное приложение."""
+        """Граф реальных провайдеров (не фейк): chat_services → chat_bot → slovotron собирается,
+        команды получают те же синглтоны, что и остальное приложение.
+
+        Контейнер берётся без auto-wiring: настоящий ``Container()`` при создании
+        оборачивает функции всех модулей из ``wiring_config`` — это глобальное состояние
+        процесса, и из-за него падают тесты роутеров, идущие после такого теста.
+        """
+        from dependency_injector import containers
+
+        import routers.web.pages as pages_module
         from container import Container
 
-        container = Container()
+        class UnwiredContainer(Container):
+            wiring_config = containers.WiringConfiguration(auto_wire=False)
+
+        original_route_handler = pages_module.pants_collection_page
+        container = UnwiredContainer()
         services = container.chat_services()
         bot = container.chat_bot()
 
+        assert pages_module.pants_collection_page is original_route_handler  # wiring не ставился
         assert isinstance(services, ChatServices)
         assert bot._services is services
         assert services.pants is container.pants()
