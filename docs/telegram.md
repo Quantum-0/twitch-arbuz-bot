@@ -166,9 +166,9 @@ QoS подписки), очередь на стороне twibot-tg (persistent-
 
 ## Уведомления при отзыве авторизации Twitch (EventSub revocation)
 
-`services/eventsub_service.py:handle_revocation` после основной обработки
+`services/eventsub/revocation.py:handle_revocation` после основной обработки
 (отключение фич) fire-and-forget вызывает `notify_revocation(broadcaster_id,
-sub_type)` (`asyncio.create_task` — сбой TG не влияет на 204-ответ Twitch):
+sub_type)` (`spawn_logged_task` — сбой TG не влияет на 204-ответ Twitch):
 
 - Один реальный отзыв порождает **несколько** revocation-callback'ов
   (chat.message + redemption.add + ...) → дедуп: атомарный (SET NX EX) Redis-ключ
@@ -185,8 +185,8 @@ sub_type)` (`asyncio.create_task` — сбой TG не влияет на 204-о�
   отключена: …». Во всех — «Twitch отозвал авторизацию. Переавторизуйтесь на
   bot.quantum0.ru».
 - Стрим-типы (`stream.online`/`stream.offline`): дополнительно снимается тогл
-  `stream_notification_enabled` (переиспользуется
-  `_disable_stream_notification`) — **до** guard'а привязки, чтобы сброс
+  `stream_notification_enabled` (переиспользуется публичная
+  `telegram_integration.disable_stream_notification`) — **до** guard'а привязки, чтобы сброс
   работал и без личной привязки TG. Привязка стрим-чата не очищается
   (TG-сторона жива): после переавторизации достаточно включить тогл обратно.
 - Все ошибки внутри `notify_revocation` логируются и глушатся.
@@ -197,13 +197,13 @@ sub_type)` (`asyncio.create_task` — сбой TG не влияет на 204-о�
 
 ## Авто-фикс «автоматически выполнять» у наград (reward autofulfill)
 
-`TwitchResourceNotFound` в `_cancel_redemption` / `_fulfill_redemption`
-(`services/eventsub_service.py`) означает, что redemption уже закрыт на стороне
+`TwitchResourceNotFound` в `RedemptionActions.cancel` / `.fulfill`
+(`services/eventsub/rewards/base.py`) означает, что redemption уже закрыт на стороне
 Twitch. Две причины: юзер включил у награды «автоматически выполнять»
 (`should_redemptions_skip_request_queue` — бот тогда не может ни подтверждать,
 ни возвращать баллы), либо гонка дублей вебхука (бот сам закрыл redemption по
 первой доставке). Обработчики fire-and-forget вызывают
-`notify_reward_autofulfill(user, reward_id)`:
+`notify_autofulfill(user, reward_id)`:
 
 1. `fix_reward_autofulfill` (`twitch/client/twitch.py`) читает фактический флаг
    награды и, если он включён, **выключает его сам** (`update_custom_reward`,
@@ -333,6 +333,16 @@ Twitch. Две причины: юзер включил у награды «ав�
 QoS по командам: клипы и яркие моменты публикуются с QoS 1 (ждём PUBACK,
 без него строка журнала останется в очереди), остальные команды — QoS 0
 (как раньше). Результаты twibot-tg публикует с QoS 1.
+
+Всё, что twitch-bot отправляет в `telegram/*`, идёт через один шлюз —
+`services/telegram_gateway.py` (`TelegramGateway`, провайдер
+`Container.telegram_gateway`): `send_message` / `send_photo` / `send_document` /
+`delete_message` собирают payload с ключами как в таблице ниже, `publish(request,
+qos=0)` отдаёт готовую модель `schemas/telegram.py` (топик — по её типу; так
+публикуют клипы, с `qos=1`). Без MQTT-клиента шлюз логирует warning и возвращает
+`False` — команда теряется, вызывающий продолжает работу. Изменение ключей или
+топиков — синхронно в обоих репозиториях (контракт закреплён
+`tests/unit/test_telegram_gateway.py`).
 
 ### twitch-bot → twibot-tg (команды, JSON по схемам `schemas/telegram.py`)
 

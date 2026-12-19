@@ -1,7 +1,8 @@
 """Telegram-уведомления о начале/окончании/перезапуске стрима.
 
-Выделено из ``TwitchEventSubService`` (там остался EventSub-домен: награды,
-мемкоины, стикеры, TTS, revocation). Спецификация поведения — ``docs/telegram.md``.
+Выделено из бывшего ``TwitchEventSubService`` (остальные EventSub-домены — награды,
+мемкоины, стикеры, TTS, revocation, рейды — теперь пакет ``services/eventsub/``).
+Спецификация поведения — ``docs/telegram.md``.
 
 Модель (W = ``settings.app.stream_restart_window_minutes``, дефолт 15 мин):
 
@@ -18,7 +19,6 @@
 """
 
 import logging
-import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -33,7 +33,7 @@ from config import settings
 from database.models import TelegramSettings, User
 from schemas.twitch import StreamOfflineSchema, StreamOnlineSchema
 from services.cache import Cache
-from services.mqtt import MQTTClient
+from services.telegram_gateway import TelegramGateway
 from twitch.client.twitch import Twitch
 from utils.observability import spawn_logged_task
 
@@ -151,12 +151,13 @@ class StreamNotificationsService:
         self,
         twitch: Twitch,
         db_session_factory: Callable[[], AsyncSession],
-        mqtt: MQTTClient | None = None,
+        telegram: TelegramGateway | None = None,
         cache: Cache | None = None,
     ):
         self._twitch = twitch
         self._db_session_factory = db_session_factory
-        self._mqtt = mqtt
+        # Без шлюза (нет MQTT) уведомления не уходят — шлюз логирует warning.
+        self._telegram = telegram if telegram is not None else TelegramGateway(None)
         self._cache = cache
 
     async def _get_user(self, id_or_login: str | int) -> User:
@@ -224,10 +225,10 @@ class StreamNotificationsService:
         await self._set_stream_message_ids(user.id, online_message_id=tg.last_stream_message_id)
 
         request_id = f"{_STREAM_ONLINE_REQUEST_PREFIX}:{user.id}"
-        await self._publish_send_message(
+        await self._telegram.send_message(
             tg.stream_chat_id,
             message_text,
-            request_id,
+            request_id=request_id,
             disable_web_page_preview=not tg.stream_link_preview_enabled,
         )
 
@@ -286,10 +287,8 @@ class StreamNotificationsService:
             await self._cache.set_str(cd_key, "1", ttl=settings.app.stream_restart_window_minutes * 60)
 
         restart_text = render_stream_restart_message(tg, channel_name, stream_url)
-        await self._publish_send_message(
-            chat_id,
-            restart_text,
-            disable_web_page_preview=not tg.stream_link_preview_enabled,
+        await self._telegram.send_message(
+            chat_id, restart_text, disable_web_page_preview=not tg.stream_link_preview_enabled
         )
         logger.info("Перезапуск стрима: отправлено сообщение для user_id=%s", user.id)
 
@@ -376,75 +375,6 @@ class StreamNotificationsService:
             "stream.offline user_id=%s: подтверждение окончания отложено на %d мин",
             user.id,
             settings.app.stream_restart_window_minutes,
-        )
-
-    # ── MQTT-публикации в TG-микросервис ───────────────────────────────────
-
-    async def _publish_send_message(
-        self,
-        chat_id: str,
-        message_text: str,
-        request_id: str | None = None,
-        disable_web_page_preview: bool = False,
-    ) -> None:
-        """Отправить текстовое сообщение в Telegram через MQTT."""
-        if self._mqtt is None:
-            logger.warning("MQTT не доступен, не могу отправить сообщение в Telegram")
-            return
-
-        payload: dict[str, Any] = {
-            "request_id": request_id or str(uuid.uuid4()),
-            "chat_id": chat_id,
-            "message_text": message_text,
-        }
-        if disable_web_page_preview:
-            payload["disable_web_page_preview"] = True
-        await self._mqtt.publish("telegram/send_message", payload)
-
-    async def _publish_edit_message(
-        self,
-        chat_id: str,
-        message_id: str,
-        message_text: str,
-        request_id: str | None = None,
-        fallback_message_text: str | None = None,
-        disable_web_page_preview: bool = False,
-    ) -> None:
-        """Отредактировать текст сообщения в Telegram через MQTT.
-
-        Сейчас не используется (edit-режим рестарта упразднён, docs/telegram.md),
-        сохранён под MQTT-контракт ``telegram/edit_message`` — пригодится для
-        будущих фич (обновление постов без пересоздания).
-        """
-        if self._mqtt is None:
-            logger.warning("MQTT не доступен, не могу отредактировать сообщение в Telegram")
-            return
-
-        payload: dict[str, Any] = {
-            "request_id": request_id or str(uuid.uuid4()),
-            "chat_id": chat_id,
-            "message_id": message_id,
-            "message_text": message_text,
-        }
-        if fallback_message_text is not None:
-            payload["fallback_message_text"] = fallback_message_text
-        if disable_web_page_preview:
-            payload["disable_web_page_preview"] = True
-        await self._mqtt.publish("telegram/edit_message", payload)
-
-    async def _publish_delete_message(self, chat_id: str, message_id: str) -> None:
-        """Удалить сообщение в Telegram через MQTT."""
-        if self._mqtt is None:
-            logger.warning("MQTT не доступен, не могу удалить сообщение в Telegram")
-            return
-
-        await self._mqtt.publish(
-            "telegram/delete_message",
-            {
-                "request_id": str(uuid.uuid4()),
-                "chat_id": chat_id,
-                "message_id": message_id,
-            },
         )
 
     # ── message_id текущих постов в БД ─────────────────────────────────────
@@ -561,15 +491,15 @@ async def process_deferred_stream_offline(user_id: int, attempt: int = 1) -> Non
 
     behavior = tg.stream_offline_behavior or "keep"
     if behavior == "delete" and tg.last_stream_message_id:
-        await service._publish_delete_message(tg.stream_chat_id, tg.last_stream_message_id)  # noqa: SLF001
+        await service._telegram.delete_message(tg.stream_chat_id, tg.last_stream_message_id)  # noqa: SLF001
     elif behavior == "message":
         stream_url = f"https://twitch.tv/{user.login_name}"
         message_text = render_stream_offline_message(tg, user.login_name, stream_url)
         request_id = f"{_STREAM_OFFLINE_REQUEST_PREFIX}:{user_id}"
-        await service._publish_send_message(  # noqa: SLF001
+        await service._telegram.send_message(  # noqa: SLF001
             tg.stream_chat_id,
             message_text,
-            request_id,
+            request_id=request_id,
             disable_web_page_preview=not tg.stream_link_preview_enabled,
         )
     # Чистим только online-id: offline-id заполняет колбэк доставки «Завершён».

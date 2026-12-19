@@ -25,7 +25,7 @@ from schemas.twitch import (
     TwitchChallengeSchema,
 )
 from services.cache import Cache
-from services.eventsub_service import TwitchEventSubService
+from services.eventsub.dispatcher import EventSubDispatcher
 from services.mqtt import MQTTClient
 from services.stream_notifications import StreamNotificationsService
 from twitch.chat.bot import ChatBot
@@ -95,29 +95,35 @@ async def _claim_delivery(cache: Cache, redemption_id: UUID) -> Callable[[], Awa
     return release
 
 
-async def _handle_revocation(payload: EventSubRevocationSchema, service: TwitchEventSubService) -> None:
+async def _handle_revocation(payload: EventSubRevocationSchema, service: EventSubDispatcher) -> None:
     logger.info("Handling eventsub revocation")
     await service.handle_revocation(payload)
 
 
-async def _handle_follow(payload: FollowWebhookSchema, service: TwitchEventSubService) -> None:
+# Обработчики событий канала (follow / sub / resub / raid / выкуп награды) запускаются
+# в фоне: ответ 204 не ждёт обработки, упавшая задача логируется (spawn_logged_task).
+# Отказ подписки (revocation) ожидается — см. _handle_revocation.
+
+
+async def _handle_follow(payload: FollowWebhookSchema, service: EventSubDispatcher) -> None:
     logger.info("Handling follow")
-    await service.handle_follow(payload)
+    spawn_logged_task(service.handle_follow(payload), name=f"eventsub:follow:{payload.event.broadcaster_user_id}")
 
 
-async def _handle_subscribe(payload: SubscribeWebhookSchema, service: TwitchEventSubService) -> None:
+async def _handle_subscribe(payload: SubscribeWebhookSchema, service: EventSubDispatcher) -> None:
     logger.info("Handling subscribe")
-    await service.handle_subscribe(payload)
+    spawn_logged_task(service.handle_subscribe(payload), name=f"eventsub:subscribe:{payload.event.broadcaster_user_id}")
 
 
-async def _handle_subscription_message(
-    payload: SubscriptionMessageWebhookSchema, service: TwitchEventSubService
-) -> None:
+async def _handle_subscription_message(payload: SubscriptionMessageWebhookSchema, service: EventSubDispatcher) -> None:
     logger.info("Handling subscription message")
-    await service.handle_subscription_message(payload)
+    spawn_logged_task(
+        service.handle_subscription_message(payload),
+        name=f"eventsub:resub:{payload.event.broadcaster_user_id}",
+    )
 
 
-_SERVICE_HANDLERS: dict[type, Callable[[Any, TwitchEventSubService], Awaitable[None]]] = {
+_SERVICE_HANDLERS: dict[type, Callable[[Any, EventSubDispatcher], Awaitable[None]]] = {
     EventSubRevocationSchema: _handle_revocation,
     FollowWebhookSchema: _handle_follow,
     SubscribeWebhookSchema: _handle_subscribe,
@@ -128,7 +134,7 @@ _SERVICE_HANDLERS: dict[type, Callable[[Any, TwitchEventSubService], Awaitable[N
 async def _handle_reward_redemption(
     payload: PointRewardRedemptionWebhookSchema,
     mqtt: MQTTClient,
-    service: TwitchEventSubService,
+    service: EventSubDispatcher,
     cache: Cache,
 ) -> None:
     logger.info("Handling reward redemption")
@@ -139,18 +145,22 @@ async def _handle_reward_redemption(
     try:
         await mqtt.publish(f"twitch/{payload.subscription.condition.broadcaster_user_id}/reward-redemption", payload)
         if settings.app.direct_handle_rewards:
-            await service.handle_reward_redemption(payload)
+            # Обработчик награды не идемпотентен (генерация стикера стоит денег), поэтому
+            # слот дедупа не освобождается по его падению: повтор от Twitch пропускается.
+            spawn_logged_task(
+                service.handle_reward_redemption(payload), name=f"eventsub:reward:{payload.event.redemption_id}"
+            )
     except Exception:
         # Доставка не принята и Twitch её ретраит: слот откатываем, чтобы повтор не потерялся
-        # как «дубликат». (MQTTClient.publish глотает ошибки, а обработчик наград —
-        # fire-and-forget: сюда попадают только непредвиденные исключения.)
+        # как «дубликат». (MQTTClient.publish глотает ошибки — сюда попадают только
+        # непредвиденные исключения публикации.)
         await release()
         raise
 
 
-async def _handle_raid(payload: RaidWebhookSchema, mqtt: MQTTClient, service: TwitchEventSubService) -> None:
+async def _handle_raid(payload: RaidWebhookSchema, mqtt: MQTTClient, service: EventSubDispatcher) -> None:
     logger.info("Handling raid")
-    await service.handle_raid(payload)
+    spawn_logged_task(service.handle_raid(payload), name=f"eventsub:raid:{payload.event.to_broadcaster_user_id}")
     await mqtt.publish(f"twitch/{payload.subscription.condition.to_broadcaster_user_id}/raid", payload)
 
 
@@ -200,7 +210,7 @@ async def eventsub_handler(
     ],
     chat_bot: Annotated[ChatBot, Depends(Provide[Container.chat_bot])],
     mqtt: Annotated[MQTTClient, Depends(Provide[Container.mqtt])],
-    service: Annotated[TwitchEventSubService, Depends(Provide[Container.twitch_eventsub_service])],
+    service: Annotated[EventSubDispatcher, Depends(Provide[Container.eventsub_dispatcher])],
     stream_notifications: Annotated[StreamNotificationsService, Depends(Provide[Container.stream_notifications])],
     cache: Annotated[Cache, Depends(Provide[Container.cache])],
     streamer_id: Annotated[int, Path(...)],  # noqa: ARG001

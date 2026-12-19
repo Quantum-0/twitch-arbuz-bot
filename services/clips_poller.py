@@ -48,7 +48,7 @@ from schemas.telegram import InlineButton, SendMessageRequest, SendVideoRequest
 from services.clips_enrich import ClipsMetaResolver
 from services.clips_ledger import ClipsLedgerService, request_id_for, utcnow
 from services.clips_messages import ClipPost, post_for_row
-from services.mqtt import MQTTClient
+from services.telegram_gateway import TelegramGateway
 from services.twitch_token_service import TwitchTokenExpiredError, TwitchTokenService
 
 logger = logging.getLogger(__name__)
@@ -83,12 +83,12 @@ class ClipsPollerService:
         self,
         db_session_factory: Any,
         twitch_token_service: TwitchTokenService,
-        mqtt: MQTTClient,
+        telegram: TelegramGateway,
         ledger: ClipsLedgerService,
     ) -> None:
         self._db_session_factory = db_session_factory
         self._token_service = twitch_token_service
-        self._mqtt = mqtt
+        self._telegram = telegram
         self._ledger = ledger
         self._meta_resolver = ClipsMetaResolver()
 
@@ -361,7 +361,7 @@ class ClipsPollerService:
         if row.kind == ClipDeliveryKind.CLIP and delivery == _CLIPS_DELIVERY_VIDEO:
             video_url = await self._resolve_video_url(access_token, broadcaster_id, row, orientation)
             if video_url:
-                return await self._publish(
+                return await self._telegram.publish(
                     SendVideoRequest(
                         request_id=request_id,
                         chat_id=chat_id,
@@ -371,11 +371,12 @@ class ClipsPollerService:
                         parse_mode="HTML",
                         inline_buttons=[InlineButton(**button) for button in post.buttons],
                         idempotent=True,
-                    )
+                    ),
+                    qos=1,
                 )
             logger.warning("Пуллинг клипов: нет video URL для delivery_id=%s, отправляю ссылкой", row.id)
 
-        return await self._publish(
+        return await self._telegram.publish(
             SendMessageRequest(
                 request_id=request_id,
                 chat_id=chat_id,
@@ -383,12 +384,9 @@ class ClipsPollerService:
                 parse_mode="HTML",
                 inline_buttons=[InlineButton(**button) for button in post.buttons],
                 idempotent=True,
-            )
+            ),
+            qos=1,
         )
-
-    async def _publish(self, request: SendMessageRequest | SendVideoRequest) -> bool:
-        topic = "telegram/send_video" if isinstance(request, SendVideoRequest) else "telegram/send_message"
-        return await self._mqtt.publish(topic, request, qos=1)
 
     async def _resolve_video_url(
         self, access_token: str, broadcaster_id: str, row: ClipDelivery, orientation: str

@@ -265,7 +265,7 @@ docs/riot.md), затем игра из Steam. Запрос
 
 ## Авто-шаутаут на рейды (`enable_shoutout_on_raid`)
 
-EventSub `channel.raid` → shoutout рейдера от имени бота (`services/eventsub_service.py`).
+EventSub `channel.raid` → shoutout рейдера от имени бота (`services/eventsub/raids.py:RaidService`).
 Уважает лимиты Twitch (2 шаутаута в минуту / 1 на цель в час) через Redis-кулдауны
 `shoutout:cd:*` / `shoutout:target:*`, очередь отложенных шаутаутов (cap 3),
 ретраи при 429 (вкл. ручной шаутаут стримера), авто-отключение фичи, если бот

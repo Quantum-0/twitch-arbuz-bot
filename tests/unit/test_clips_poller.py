@@ -11,6 +11,7 @@ from sqlalchemy.dialects import postgresql
 from schemas.enums import ClipDeliveryStatus
 from schemas.telegram import SendMessageRequest, SendVideoRequest
 from services.clips_poller import _CURSOR_LAG, _FIRST_RUN_LOOKBACK, ClipsPollerService
+from services.telegram_gateway import TelegramGateway
 
 NOW = datetime(2026, 12, 17, 12, 0, 0)
 CLIP_URL = "https://clips.twitch.tv/CleverClip"
@@ -128,7 +129,7 @@ def build_service(
     service = object.__new__(ClipsPollerService)
     service._db_session_factory = lambda: session or FakeSession()
     service._token_service = None
-    service._mqtt = mqtt or FakeMQTT()
+    service._telegram = TelegramGateway(mqtt or FakeMQTT())
     service._ledger = ledger or FakeLedger()
     service._meta_resolver = SimpleNamespace(resolve_clips=_async_dict({}))
     return service

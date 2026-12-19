@@ -21,7 +21,7 @@
 - Команда `!мемалёртс` — ссылка на страницу Memealerts стримера (только при
   подключённой интеграции).
 
-## Обработка выкупа награды (`services/eventsub_service.py:reward_buy_memealerts`)
+## Обработка выкупа награды (`services/eventsub/rewards/memealerts.py:MemealertsReward`)
 
 1. Бан-гейт по фиче `memecoins` (см. `docs/bans.md`) → отмена redemption
    (возврат баллов) + сообщение зрителю.
@@ -35,6 +35,15 @@
    (не саппортер, не найден, токен истёк…). Сообщение в чат с правильным
    склонением валюты.
 
+Ошибки Memealerts описаны таблицей `MemealertsReward._FAILURES` «исключение → (код
+истории, лог, ответ в чат)», проверяется сверху вниз, как каскад `except`; всё
+остальное — ветка «непредвиденная ошибка» (`unexpected`, при недоступном API —
+`ma_unavailable`, error-лог с трейсбеком). Исход `succeeded` не перезабивается
+сбоями после начисления (fulfill, сообщение в чат): история отражает факт
+начисления. Маркер и исход пишет `services/eventsub/rewards/deposits.py`. Бан-гейт,
+отмена/подтверждение выкупа и общий контракт ошибок — в диспетчере наград
+(`services/eventsub/rewards/base.py`, `docs/architecture.md`).
+
 ## v1 → v2
 
 v1 (общий токен, `services/memes.py`) — deprecated, работает как fallback для
@@ -42,6 +51,6 @@ v1 (общий токен, `services/memes.py`) — deprecated, работает
 первых N пользователям (порог в коде, повышается по мере миграции). План полного
 удаления v1 — `REMOVE_MEMEALERTS_V1.md` в корне репо.
 
-Ключевые файлы: `services/memes_v2.py`, `services/eventsub_service.py`,
+Ключевые файлы: `services/memes_v2.py`, `services/eventsub/rewards/memealerts.py`,
 `routers/api/user/memealerts.py`, `routers/web/memealerts_routes.py`,
 `database/models.py` (MemealertsSettings, MemealertsSupporter, MemealertsDeposit).

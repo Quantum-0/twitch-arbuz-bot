@@ -53,7 +53,9 @@
 ## Доставка в Telegram
 
 При `stickers_enabled` + `stickers_chat_id` стикер уходит фото или документом
-в TG-чат через MQTT (см. `docs/telegram.md`).
+в TG-чат через MQTT-шлюз `TelegramGateway` (`services/telegram_gateway.py`,
+`send_photo` / `send_document`; см. `docs/telegram.md`). Обработчик выкупа награды —
+`AiStickerReward` (`services/eventsub/rewards/ai_sticker.py`).
 
 ## Галереи и приватность
 

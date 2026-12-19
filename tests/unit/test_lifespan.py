@@ -173,7 +173,7 @@ class FakeContainer:
     def tts_service(self):
         return self.tts_svc
 
-    def twitch_eventsub_service(self):
+    def eventsub_dispatcher(self):
         return self.eventsub_svc
 
     def db_session_factory(self):

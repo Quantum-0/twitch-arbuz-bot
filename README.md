@@ -100,7 +100,7 @@ routers/
     routers.py           # сборка api_router и user_router
     web/                 # HTML-страницы и оверлеи
     api/                 # JSON-API (user_api, extension, eventsub, slovotron, user/*)
-services/                # бизнес-логика (cache, mqtt, twitch, statistics, sse_manager, ...)
+services/                # бизнес-логика (cache, mqtt, eventsub/, telegram_gateway, statistics, sse_manager, ...)
 twitch/chat/             # чат-бот (bot.py, command_manager.py, commands/, handlers/)
 schemas/                 # Pydantic-схемы
 utils/                   # хелперы (streamers, streamers_sort, overlays, enums)

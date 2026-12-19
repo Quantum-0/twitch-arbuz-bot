@@ -60,7 +60,7 @@ TODO:
 
 ## Авто-shoutout: очередь при серии рейдов (raid train) — DONE
 
-Реализовано (см. `TwitchEventSubService._shoutout_with_cooldown` + `Twitch.shoutout` raw-httpx):
+Реализовано (см. `services/eventsub/raids.py:RaidService._shoutout_with_cooldown` + `Twitch.shoutout` raw-httpx):
 - лимиты Twitch: shoutout раз в 2 мин, той же цели — раз в 60 мин;
 - twitchAPI.send_a_shoutout на 429 молча спит и теряет отправку — отправка идёт напрямую
   (httpx), статусы/Ratelimit-Reset парсим сами (`ShoutoutResult`);

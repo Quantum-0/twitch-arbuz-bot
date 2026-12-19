@@ -54,7 +54,7 @@ async def _open_overlay(page: Page, server_url: str) -> None:
 
 
 async def _redeem(page: Page, reward_id: str) -> None:
-    """Событие SSE-канала reward в том виде, в каком его шлёт services/eventsub_service.py."""
+    """Событие SSE-канала reward в том виде, в каком его шлёт services/eventsub/rewards/overlay.py."""
     await page.evaluate(
         "reward => window.__es.onmessage({ data: JSON.stringify({ reward_id: reward, user_login: 'viewer', "
         "user_name: 'Viewer' }) })",

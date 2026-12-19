@@ -15,7 +15,8 @@
 - **MQTT/EMQX** (`services.mqtt.MQTTClient`, aiomqtt) — шина для внешних потребителей:
   сервис публикует в `twibot/twitch/*` копии входящих событий EventSub, вебхук
   словотрона маршрутизируется через `slovotron/*`, через `telegram/*` идёт общение
-  с TG-микросервисом. Собственные публикации обратно не приходят (`noLocal=True`),
+  с TG-микросервисом (единственная точка этого контракта — шлюз
+  `services.telegram_gateway.TelegramGateway`). Собственные публикации обратно не приходят (`noLocal=True`),
   поэтому Twitch-события обрабатываются напрямую, без круга через брокера.
 - **twibot-tg** (соседний репозиторий `../twibot-tg`, aiogram 3, сервер vds-ams) —
   единственный, кто ходит в Telegram Bot API; прямой доступ к Telegram из этого
@@ -39,11 +40,39 @@ EventSub `channel.chat.message` → `routers/api/twitch_eventsub.py` (прове
 парсинг) → при `AppSettings.direct_handle_messages=True` (дефолт) роутер сам запускает
 `ChatBot.on_message()` фоновой задачей → команды/хендлеры → ответ через Helix
 `send_chat_message` (`direct_sending_messages=True`; отправка через брокер не
-реализована). Так же напрямую обрабатываются выкупы наград (`direct_handle_rewards`,
-`TwitchEventSubService`) и рейды; параллельно роутер публикует копии событий в MQTT.
-MQTT-подписки на чат и reward включаются только при выключенных флагах и в
-однопроцессной поставке не срабатывают (подписка с `noLocal=True`).
-Схема — в `README.md`.
+реализована). Так же напрямую обрабатываются выкупы наград (`direct_handle_rewards`) и рейды;
+параллельно роутер публикует копии событий в MQTT. MQTT-подписки на чат и reward
+включаются только при выключенных флагах и в однопроцессной поставке не срабатывают
+(подписка с `noLocal=True`). Схема — в `README.md`.
+
+## События EventSub (`services/eventsub/`)
+
+Роутер `routers/api/twitch_eventsub.py` (проверка HMAC, парсинг, дедуп выкупов)
+принимает вебхуки и передаёт их обработчикам пакета — по домену на модуль. Входная
+точка — `EventSubDispatcher` (`dispatcher.py`, провайдер
+`Container.eventsub_dispatcher`); он только пересылает вызов под-сервису:
+
+- `users.py` — `load_user`: стример канала по twitch-id/логину с подгруженными связями;
+- `raids.py` — `RaidService`: рейд в канал (событие оверлея + авто-shoutout с очередью
+  на кулдаунах Twitch, docs/chatbot.md);
+- `stream_events.py` — `StreamEventsService`: follow/sub/resub → SSE `twitch_events`;
+- `revocation.py` — `RevocationService`: отзыв подписки → отключение фич и
+  TG-уведомление (docs/telegram.md);
+- `rewards/` — выкупы наград: `RewardDispatcher` (стример → обработчик по `reward_id`
+  → бан-гейт по фиче награды → общий контракт ошибок `RewardRedemptionProcessingError`),
+  обработчики фич — в реестре `REWARD_HANDLERS` (мемкоины, ИИ-стикер, TTS; последний,
+  `OverlayReward`, подходит под любую награду и уходит в SSE `reward`). Общие для
+  обработчиков зависимости — `RewardDeps`, отмена/подтверждение выкупа в Twitch —
+  `RedemptionActions`. Новый вид награды = класс `RewardHandler` + провайдер в
+  контейнере (тот же порядок, что в реестре — проверяет
+  `test_eventsub_rewards.py::TestRegistry`), существующие обработчики не правятся.
+
+Методы обработчиков — обычные корутины; что запускать в фоне, решает роутер:
+follow/sub/resub/raid/выкуп награды — `spawn_logged_task` (ответ 204 не ждёт
+обработки, упавшая задача логируется, Twitch вебхук не ретраит), revocation
+ожидается. Обработчик награды не идемпотентен (генерация стикера стоит денег), поэтому
+падение фоновой задачи не освобождает слот дедупа в роутере — повтор доставки
+пропускается (docs/overlays.md).
 
 ## Жизненный цикл (dependencies.py: lifespan)
 
@@ -64,7 +93,7 @@ MQTT-подписки на чат и reward включаются только п
    `tts_service.startup()`, фоновый поток `stickers_processor` (rembg).
 6. MQTT-подписки: slovotron; `telegram/*` (результаты доставок,
    chat_connected/disconnected); чат-сообщения → `chat_bot.on_message` и redemption →
-   `eventsub_service.handle_reward_redemption` — только при выключенных
+   `eventsub_dispatcher.handle_reward_redemption` — только при выключенных
    `direct_handle_messages` / `direct_handle_rewards` (по умолчанию их вызывает сам роутер).
 7. Регистрация APScheduler-джоб (таблица ниже), `scheduler.start()`.
 8. Супервизоры на время жизни приложения: `mqtt.lifespan()` (реконнект backoff

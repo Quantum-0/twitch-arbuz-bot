@@ -31,7 +31,7 @@ async def _startup_services(twitch, chat_bot, ai, tts_service, stickers_processo
         await chat_bot.update_bot_channels()
 
 
-def _subscribe_mqtt_routes(mqtt, chat_bot, eventsub_service, slovotron) -> None:
+def _subscribe_mqtt_routes(mqtt, chat_bot, eventsub, slovotron) -> None:
     if not settings.app.direct_handle_messages:
         mqtt.subscribe(MQTTTopic.CHAT_MESSAGES, chat_bot.on_message)
 
@@ -40,7 +40,7 @@ def _subscribe_mqtt_routes(mqtt, chat_bot, eventsub_service, slovotron) -> None:
         raise NotImplementedError
 
     if not settings.app.direct_handle_rewards:
-        mqtt.subscribe(MQTTTopic.REWARD_REDEMPTIONS, eventsub_service.handle_reward_redemption)
+        mqtt.subscribe(MQTTTopic.REWARD_REDEMPTIONS, eventsub.handle_reward_redemption)
 
     mqtt.subscribe(MQTTTopic.SLOVOTRON, slovotron.handle_webhook)
 
@@ -340,9 +340,9 @@ async def lifespan(app: "FastAPI | None" = None):
 
     await _startup_services(twitch, chat_bot, ai, tts_service, stickers_processor)
 
-    eventsub_service = container.twitch_eventsub_service()
+    eventsub = container.eventsub_dispatcher()
 
-    _subscribe_mqtt_routes(mqtt, chat_bot, eventsub_service, slovotron)
+    _subscribe_mqtt_routes(mqtt, chat_bot, eventsub, slovotron)
     _subscribe_telegram_mqtt(mqtt, container.db_session_factory)
 
     if app is not None:

@@ -24,6 +24,7 @@ from services.stream_notifications import (
     render_stream_online_message,
     render_stream_restart_message,
 )
+from services.telegram_gateway import TelegramGateway
 from tests.unit.fixtures.fake_redis import FakeRedis
 
 USER_ID = 7
@@ -77,7 +78,7 @@ class FakeMQTT:
     def __init__(self):
         self.published: list[tuple[str, dict]] = []
 
-    async def publish(self, topic, payload):
+    async def publish(self, topic, payload, *, qos: int = 0):  # noqa: ARG002 — сигнатура как у MQTTClient
         self.published.append((topic, payload))
 
 
@@ -154,7 +155,7 @@ def make_service(user, *, twitch=None, mqtt=None, cache=None):
     service = StreamNotificationsService(
         twitch=twitch or FakeTwitch(),
         db_session_factory=lambda: session,
-        mqtt=mqtt or FakeMQTT(),
+        telegram=TelegramGateway(mqtt or FakeMQTT()),
         cache=cache,
     )
     return service, session
@@ -248,7 +249,7 @@ def test_render_online_empty_template_treated_as_default():
 async def test_online_notification_disabled_no_publish(fake_container):
     user = make_user(make_tg(stream_notification_enabled=False))
     service, _ = make_service(user)
-    mqtt = service._mqtt
+    mqtt = service._telegram._mqtt
 
     async with fire_and_forget_scope():
         await service.handle_stream_online(online_payload())
@@ -260,7 +261,7 @@ async def test_online_new_stream_publishes_message(fake_container):
     user = make_user(make_tg())
     stream = SimpleNamespace(title="Тестовый стрим", game_name="Just Chatting")
     service, _ = make_service(user, twitch=FakeTwitch(streams={user: stream}))
-    mqtt = service._mqtt
+    mqtt = service._telegram._mqtt
 
     async with fire_and_forget_scope():
         await service.handle_stream_online(online_payload())
@@ -278,7 +279,7 @@ async def test_online_new_stream_publishes_message(fake_container):
 async def test_online_preview_disabled_flag(fake_container):
     user = make_user(make_tg(stream_link_preview_enabled=False))
     service, _ = make_service(user)
-    mqtt = service._mqtt
+    mqtt = service._telegram._mqtt
 
     async with fire_and_forget_scope():
         await service.handle_stream_online(online_payload())
@@ -290,7 +291,7 @@ async def test_online_quick_restart_silent_cancels_job(fake_container):
     """Быстрый перезапуск с behavior=silent: джоба отменяется, тишина в TG."""
     user = make_user(make_tg(stream_restart_behavior="silent"))
     service, _ = make_service(user)
-    mqtt = service._mqtt
+    mqtt = service._telegram._mqtt
     scheduler = fake_container.scheduler_obj
     scheduler.jobs[f"{_DEFERRED_OFFLINE_JOB_PREFIX}:{USER_ID}"] = {"kwargs": {"user_id": USER_ID}}
 
@@ -306,7 +307,7 @@ async def test_online_quick_restart_notify_respects_cooldown(fake_container):
     cache = Cache(redis=FakeRedis())
     user = make_user(make_tg(stream_restart_behavior="notify"))
     service, _ = make_service(user, cache=cache)
-    mqtt = service._mqtt
+    mqtt = service._telegram._mqtt
     scheduler = fake_container.scheduler_obj
     job_id = f"{_DEFERRED_OFFLINE_JOB_PREFIX}:{USER_ID}"
 
@@ -376,13 +377,13 @@ async def test_deferred_user_missing_noop(fake_container):
     service = StreamNotificationsService(
         twitch=FakeTwitch(),
         db_session_factory=lambda: session,
-        mqtt=FakeMQTT(),
+        telegram=TelegramGateway(FakeMQTT()),
     )
     _wire_service(fake_container, service)
 
     await process_deferred_stream_offline(USER_ID)
 
-    assert service._mqtt.published == []
+    assert service._telegram._mqtt.published == []
     assert session.statements  # только select
 
 
@@ -393,7 +394,7 @@ async def test_deferred_stream_live_again_no_actions(fake_container):
 
     await process_deferred_stream_offline(USER_ID)
 
-    assert service._mqtt.published == []
+    assert service._telegram._mqtt.published == []
     assert len(session.statements) == 1  # только select, online-id не чистим
 
 
@@ -414,7 +415,7 @@ async def test_deferred_helix_unknown_retries_then_gives_up(fake_container):
     scheduler.jobs.clear()
     await process_deferred_stream_offline(USER_ID, attempt=_DEFERRED_OFFLINE_MAX_ATTEMPTS)
     assert scheduler.jobs == {}
-    assert service._mqtt.published == []
+    assert service._telegram._mqtt.published == []
 
 
 async def test_deferred_confirmed_offline_delete_behavior(fake_container):
@@ -425,7 +426,7 @@ async def test_deferred_confirmed_offline_delete_behavior(fake_container):
     await process_deferred_stream_offline(USER_ID)
 
     expected_delete = ("telegram/delete_message", {"request_id": ANY, "chat_id": "100", "message_id": "55"})
-    assert service._mqtt.published == [expected_delete]
+    assert service._telegram._mqtt.published == [expected_delete]
     # online-id очищен: после select выполняется update.
     assert len(session.statements) == 2
 
@@ -437,7 +438,7 @@ async def test_deferred_confirmed_offline_message_behavior(fake_container):
 
     await process_deferred_stream_offline(USER_ID)
 
-    topic, payload = service._mqtt.published[0]
+    topic, payload = service._telegram._mqtt.published[0]
     assert topic == "telegram/send_message"
     assert payload["request_id"] == f"stream_offline:{USER_ID}"
     assert payload["message_text"] == _STREAM_OFFLINE_TEXT
@@ -450,7 +451,7 @@ async def test_deferred_confirmed_offline_keep_behavior_silent(fake_container):
 
     await process_deferred_stream_offline(USER_ID)
 
-    assert service._mqtt.published == []
+    assert service._telegram._mqtt.published == []
     assert len(session.statements) == 2  # select + очистка online-id
 
 
@@ -461,4 +462,4 @@ async def test_deferred_delete_without_message_id_no_delete_call(fake_container)
 
     await process_deferred_stream_offline(USER_ID)
 
-    assert service._mqtt.published == []
+    assert service._telegram._mqtt.published == []

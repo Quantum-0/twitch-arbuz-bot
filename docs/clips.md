@@ -71,8 +71,9 @@ clips-чат пользователя. Опрашиваются те, у ког�
 
 ## Надёжность (QoS 1)
 
-- twitch-bot публикует команды клипов с QoS 1 и ждёт PUBACK (`MQTTClient.publish`
-  возвращает `bool`). Нет подтверждения — строка остаётся `pending`, повтор на
+- twitch-bot публикует команды клипов с QoS 1 и ждёт PUBACK (шлюз
+  `TelegramGateway.publish(request, qos=1)`, `services/telegram_gateway.py`;
+  `MQTTClient.publish` возвращает `bool`). Нет подтверждения — строка остаётся `pending`, повтор на
   следующем опросе.
 - twibot-tg подключается с persistent-сессией (срок — 7 суток) и подпиской QoS 1:
   брокер копит команды, пока сервис лежит. Брокер может ограничивать срок сессии

@@ -11,7 +11,19 @@ from services.bans import BanService
 from services.cache import Cache
 from services.clips_ledger import ClipsLedgerService
 from services.clips_poller import ClipsPollerService
-from services.eventsub_service import TwitchEventSubService
+from services.eventsub.dispatcher import EventSubDispatcher
+from services.eventsub.raids import RaidService
+from services.eventsub.revocation import RevocationService
+from services.eventsub.rewards import (
+    AiStickerReward,
+    MemealertsReward,
+    OverlayReward,
+    RedemptionActions,
+    RewardDeps,
+    RewardDispatcher,
+    TTSReward,
+)
+from services.eventsub.stream_events import StreamEventsService
 from services.image_resizer import ImageResizer
 from services.memes import MemealertsService
 from services.memes_v2 import MemealertsOAuthService, MemealertsV2Service
@@ -33,6 +45,7 @@ from services.stickers import StickersService
 from services.stickers_processor import StickerProcessor
 from services.stream_category import StreamCategoryService
 from services.stream_notifications import StreamNotificationsService
+from services.telegram_gateway import TelegramGateway
 from services.telegram_oidc import TelegramLoginService
 from services.tts import TTSService
 from services.twitch_token_service import TwitchTokenService
@@ -131,6 +144,8 @@ class Container(containers.DeclarativeContainer):
     )
     twitch = providers.Singleton(Twitch, redis=redis)
     mqtt = providers.Singleton(MQTTClient)
+    # Единственная точка контракта telegram/* с twibot-tg (стрим-уведомления, клипы, EventSub).
+    telegram_gateway = providers.Singleton(TelegramGateway, mqtt=mqtt)
     sse_manager = providers.Singleton(SSEManager, statistics=statistics, redis=redis)
     ai = providers.Singleton(OpenAIClient, db_session_factory=db_session_factory, statistics=statistics)
     memealerts = providers.Singleton(MemealertsService, db_session_factory=db_session_factory)  # deprecated!!!
@@ -151,7 +166,7 @@ class Container(containers.DeclarativeContainer):
         ClipsPollerService,
         db_session_factory=db_session_factory,
         twitch_token_service=twitch_token_service,
-        mqtt=mqtt,
+        telegram=telegram_gateway,
         ledger=clips_ledger,
     )
     stickers_processor = providers.Singleton(StickerProcessor)
@@ -225,28 +240,54 @@ class Container(containers.DeclarativeContainer):
         SlovotronService, db_session_factory=db_session_factory, chat_bot=chat_bot, ssem=sse_manager
     )
     telegram_login_service = providers.Singleton(TelegramLoginService)
-    twitch_eventsub_service = providers.Singleton(
-        TwitchEventSubService,
-        twitch=twitch,
-        chatbot=chat_bot,
-        ssem=sse_manager,
-        db_session_factory=db_session_factory,
-        stickers=stickers_service,
+    # EventSub (services/eventsub/): обработчики по типам события, входная точка —
+    # диспетчер. Реестр наград — REWARD_HANDLERS (services/eventsub/rewards/__init__.py):
+    # каждый обработчик получает свой провайдер и попадает в handlers.
+    redemption_actions = providers.Singleton(RedemptionActions, twitch=twitch, cache=cache, telegram=telegram_gateway)
+    reward_deps = providers.Singleton(
+        RewardDeps, chat=chat_bot, sse=sse_manager, actions=redemption_actions, statistics=statistics
+    )
+    memealerts_reward = providers.Singleton(
+        MemealertsReward,
+        deps=reward_deps,
         memealerts=memealerts,
         memealerts_v2=memealerts_v2,
         memealerts_auth=memealerts_auth,
-        moderation=moderation_service,
-        tts_service=tts_service,
-        mqtt=mqtt,
-        statistics=statistics,
-        cache=cache,
+        db_session_factory=db_session_factory,
+    )
+    ai_sticker_reward = providers.Singleton(
+        AiStickerReward, deps=reward_deps, stickers=stickers_service, telegram=telegram_gateway
+    )
+    tts_reward = providers.Singleton(TTSReward, deps=reward_deps, moderation=moderation_service, twitch=twitch)
+    overlay_reward = providers.Singleton(OverlayReward, deps=reward_deps)
+    reward_dispatcher = providers.Singleton(
+        RewardDispatcher,
+        deps=reward_deps,
+        handlers=providers.List(memealerts_reward, ai_sticker_reward, tts_reward, overlay_reward),
+        db_session_factory=db_session_factory,
         bans=bans,
+    )
+    eventsub_dispatcher = providers.Singleton(
+        EventSubDispatcher,
+        raids=providers.Singleton(
+            RaidService, twitch=twitch, sse=sse_manager, db_session_factory=db_session_factory, cache=cache
+        ),
+        stream_events=providers.Singleton(StreamEventsService, sse=sse_manager),
+        revocation=providers.Singleton(
+            RevocationService,
+            twitch=twitch,
+            sse=sse_manager,
+            db_session_factory=db_session_factory,
+            cache=cache,
+            telegram=telegram_gateway,
+        ),
+        rewards=reward_dispatcher,
     )
     stream_notifications = providers.Singleton(
         StreamNotificationsService,
         twitch=twitch,
         db_session_factory=db_session_factory,
-        mqtt=mqtt,
+        telegram=telegram_gateway,
         cache=cache,
     )
 

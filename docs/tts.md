@@ -24,7 +24,7 @@
   `max_length` («и ещё много много букв»), опциональная озвучка ника автора.
 - Broadcast в SSE `tts` — оверлей синтезирует и проигрывает.
 
-## Награда (`services/eventsub_service.py:reward_tts`)
+## Награда (`services/eventsub/rewards/tts.py:TTSReward`)
 
 Пустой текст → fulfill («штраф»); TTS выключен или оверлей не подключён → возврат
 баллов; модерация заблокировала → варн в чат + Twitch-warning, баллы **не**

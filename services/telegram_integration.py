@@ -191,7 +191,7 @@ async def _ensure_stream_subscriptions(user_id: int, db_session_factory) -> bool
         return False
 
 
-async def _disable_stream_notification(user_id: int, db_session_factory) -> None:
+async def disable_stream_notification(user_id: int, db_session_factory) -> None:
     """Снять галочку ``stream_notification_enabled`` в БД (EventSub слетела/не создаётся)."""
     async with db_session_factory() as db:
         await db.execute(
@@ -304,7 +304,7 @@ async def _reconcile_user_subs(
             logger.error("reconcile: не удалось создать stream.offline для user_id=%s", user.id, exc_info=True)
             failed = True
     if failed:
-        await _disable_stream_notification(user.id, db_session_factory)
+        await disable_stream_notification(user.id, db_session_factory)
     return failed
 
 

@@ -338,7 +338,7 @@ class Twitch:
 
         Идёт напрямую через httpx, а не twitchAPI.send_a_shoutout: библиотека на
         429 молча засыпает до Ratelimit-Reset и теряет отправку. Статус ответа и
-        заголовок Ratelimit-Reset нужны cooldown-очереди в TwitchEventSubService.
+        заголовок Ratelimit-Reset нужны cooldown-очереди в ``services/eventsub/raids.py``.
         На 401 twitchAPI обновлял бы токен сам — raw-путь делает refresh_used_token
         и один повторный запрос.
         """

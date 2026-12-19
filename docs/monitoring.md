@@ -51,7 +51,7 @@ API `/api/user/stats`, фронт `/stats` (`templates/stats.html` + `static/js/
 - `twitch/chat/bot.py:send_message` → `inc("message_outgoing")` + `mark_channel("outgoing")`
   + `inc_timing("message_processing_time")` (при первом ответе в задаче).
 - `twitch/chat/command_manager.py:handle` → `inc("command_handled", subtype=cmd.command_name)`.
-- `services/eventsub_service.py` → `inc("reward_memecoins"/"reward_ai_stickers", subtype=...)`.
+- `services/eventsub/rewards/` → `inc("reward_memecoins"/"reward_ai_stickers"/"tts_messages"/"tts_blocked", subtype=...)`.
 - `services/heat_upstream.py:_run` → `inc("heat_proxy_messages")` + `inc_timing("heat_proxy_bytes")`.
 - `dependencies.py:snapshot_sse_job` (раз в минуту) → `set_gauge("sse_connections", snapshot)`.
 - `services/ai.py` + `services/stickers.py` → `inc_timing("ai_sticker_processing_time", subtype=...)`.

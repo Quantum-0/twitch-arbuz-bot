@@ -15,10 +15,10 @@
 
 ## План изменений
 
-1. В `services/eventsub_service.py` удалить ветку, которая вызывает `MemealertsService` при отсутствии v2 `access_token`.
+1. В `services/eventsub/rewards/memealerts.py` (`MemealertsReward._give_bonus`) удалить ветку, которая вызывает `MemealertsService` при отсутствии v2 `access_token`.
 2. Удалить fallback с v2 на `MemealertsService.give_bonus()`.
 3. Оставить только получение токена через `MemealertsOAuthService` и вызов `MemealertsV2Service.give_bonus()`.
-4. Удалить из `TwitchEventSubService` зависимость `MemealertsService`, поле `_memealerts` и соответствующий аргумент в `container.py`.
+4. Удалить из `MemealertsReward` зависимость `MemealertsService`, поле `_memealerts` и соответствующий аргумент провайдера `memealerts_reward` в `container.py`.
 5. Удалить provider `memealerts` и импорт `MemealertsService` из `container.py`.
 6. Удалить deprecated route `POST /api/user/memealerts` из `routers/api/user_api.py` вместе с legacy-импортами, которые больше нигде не используются.
 7. Удалить deprecated web route `/memealerts-tutorial` из `routers/web/pages.py` и файл `templates/memealerts-tutorial.html`.

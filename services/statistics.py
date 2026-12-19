@@ -8,7 +8,7 @@
 строки с ``channel_id=NULL`` корректно схлопываются при повторном INSERT.
 
 Все методы инкремента — fire-and-forget: вызываются через ``asyncio.create_task``
-в точках инкремента (см. ``twitch/chat/bot.py``, ``services/eventsub_service.py``),
+в точках инкремента (см. ``twitch/chat/bot.py``, ``services/eventsub/rewards/``),
 чтобы не блокировать основную обработку сообщений/наград.
 """
 

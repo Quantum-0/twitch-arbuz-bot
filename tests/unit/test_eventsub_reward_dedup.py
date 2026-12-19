@@ -6,8 +6,10 @@ payload'а подписки «на все награды» (schemas/twitch.py).
 Twitch доставляет события «хотя бы один раз» (повторяет при таймауте ответа), а при
 подписке «на все награды» (services/reward_eventsub.py) выкупы TTS/стикеров/мемкоинов
 приходят дважды — от каждой из подписок. Дедуп — атомарный SET NX по id выкупа до
-всякой обработки; сбой обработки снимает метку, чтобы повтор от Twitch не потерялся.
-Пока Redis недоступен, дедуп ведётся в памяти процесса.
+всякой обработки; сбой публикации снимает метку, чтобы повтор от Twitch не потерялся.
+Сбой самого обработчика награды метку не снимает (обработчик не идемпотентен: повтор означал
+бы, например, вторую генерацию стикера) — повтор доставки пропускается. Пока Redis недоступен,
+дедуп ведётся в памяти процесса.
 """
 
 import asyncio
@@ -15,6 +17,7 @@ import hashlib
 import hmac
 import inspect
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -125,8 +128,15 @@ def make_dependencies() -> tuple[DedupCache, SimpleNamespace, SimpleNamespace]:
     return cache, mqtt, service
 
 
+async def drain(ticks: int = 3) -> None:
+    """Обработчик награды роутер запускает в фоне: даём задаче выполниться (и упасть, если суждено)."""
+    for _ in range(ticks):
+        await asyncio.sleep(0)
+
+
 async def handle(cache: DedupCache, mqtt: SimpleNamespace, service: SimpleNamespace, model) -> None:
     await twitch_eventsub._handle_reward_redemption(model, mqtt, service, cache)
+    await drain()
 
 
 def direct_mode(monkeypatch, enabled: bool) -> None:
@@ -262,20 +272,25 @@ async def test_publish_failure_releases_dedup_key(monkeypatch) -> None:
     assert mqtt.publish.await_count == 2
 
 
-async def test_handler_failure_releases_dedup_key(monkeypatch) -> None:
+async def test_handler_failure_keeps_dedup_key(monkeypatch, caplog) -> None:
+    """Упавший обработчик метку не снимает: он не идемпотентен (генерация стикера стоит денег),
+    поэтому повтор доставки Twitch пропускается, а не обрабатывается заново. Ошибка обработчика
+    логируется фоновой задачей; вебхук уже получил 204 — ретрая от Twitch нет."""
     direct_mode(monkeypatch, True)
     cache, mqtt, service = make_dependencies()
     service.handle_reward_redemption.side_effect = RuntimeError("db down")
 
-    with pytest.raises(RuntimeError, match="db down"):
-        await handle(cache, mqtt, service, payload())
+    with caplog.at_level(logging.ERROR, logger="utils.observability"):
+        await handle(cache, mqtt, service, payload())  # не бросает: обработчик — фоновая задача
 
-    assert cache.keys == set()
+    assert cache.keys == {DEDUP_KEY_1}
+    assert any("eventsub:reward:" in record.getMessage() for record in caplog.records)
 
     service.handle_reward_redemption.side_effect = None
     await handle(cache, mqtt, service, payload())
 
-    assert service.handle_reward_redemption.await_count == 2
+    assert service.handle_reward_redemption.await_count == 1
+    assert mqtt.publish.await_count == 1
 
 
 @pytest.mark.parametrize("direct", [True, False])
@@ -294,22 +309,21 @@ async def test_redis_down_dedups_in_process_memory(direct: bool, monkeypatch) ->
     assert service.handle_reward_redemption.await_count == (1 if direct else 0)
 
 
-async def test_redis_down_keeps_distinct_redemptions_and_retries_after_failure(monkeypatch) -> None:
-    """Памятка дедупа в памяти ведёт себя как Redis-метка: разные выкупы не склеиваются,
-    сбой обработки освобождает слот — повтор от Twitch обрабатывается."""
+async def test_redis_down_keeps_distinct_redemptions_and_failed_delivery_stays_claimed(monkeypatch) -> None:
+    """Памятка дедупа в памяти ведёт себя как Redis-метка: разные выкупы не склеиваются, слот
+    выкупа, чей обработчик упал, остаётся занятым — повтор не обрабатывается заново."""
     direct_mode(monkeypatch, True)
     cache, mqtt, service = make_dependencies()
     cache.redis_down = True
     service.handle_reward_redemption.side_effect = RuntimeError("db down")
 
-    with pytest.raises(RuntimeError, match="db down"):
-        await handle(cache, mqtt, service, payload())
-    service.handle_reward_redemption.side_effect = None
     await handle(cache, mqtt, service, payload())
+    service.handle_reward_redemption.side_effect = None
+    await handle(cache, mqtt, service, payload())  # повтор упавшего выкупа — дубль
     await handle(cache, mqtt, service, payload(redemption_id=REDEMPTION_2))
     await handle(cache, mqtt, service, payload(redemption_id=REDEMPTION_2))
 
-    assert service.handle_reward_redemption.await_count == 3
+    assert service.handle_reward_redemption.await_count == 2
 
 
 async def test_redis_recovery_switches_dedup_back_to_redis(monkeypatch) -> None:
@@ -428,6 +442,7 @@ async def test_webhook_duplicate_returns_204_and_is_handled_once(client, monkeyp
         first = await signed_webhook(client, body, "msg-1")
         # Другие message id и подпись, тот же выкуп: ретрай Twitch или вторая подписка.
         second = await signed_webhook(client, body, "msg-2")
+        await drain()
 
         assert first.status_code == 204
         assert second.status_code == 204
@@ -503,6 +518,7 @@ async def test_webhook_accepts_signed_delivery_within_skew(client, monkeypatch, 
         resp = await signed_webhook(
             client, webhook_body(WATER_REWARD, REDEMPTION_1), "msg-fresh", twitch_timestamp(offset)
         )
+        await drain()
     finally:
         for key in keys:
             app.dependency_overrides.pop(key, None)

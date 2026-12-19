@@ -3,7 +3,7 @@
 Решает, какие сообщения озвучивать (по матрице разрешений ролей × триггеров),
 применяет КД на зрителя/канал, очистку текста, модерацию финального текста и
 отправляет текст в SSE-канал TTS. Награда обрабатывается отдельно в
-``TwitchEventSubService.reward_tts`` (т.к. для fulfil/cancel нужен redemption_id
+``TTSReward`` (``services/eventsub/rewards/tts.py``; т.к. для fulfil/cancel нужен redemption_id
 из webhook'а, а в чат-сообщении награды ролей по badges мы отдельно не выделяем).
 """
 
