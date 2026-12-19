@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import inspect
 import json
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -25,6 +26,7 @@ from config import settings
 from main import app
 from routers.api import twitch_eventsub
 from routers.api.twitch_eventsub import eventsub_handler
+from routers.security_helpers import EVENTSUB_MAX_TIMESTAMP_SKEW_S
 from schemas.twitch import EventSubRevocationSchema, PointRewardRedemptionWebhookSchema
 from services.reward_eventsub import is_channel_wide_reward_subscription
 
@@ -370,10 +372,19 @@ def provide(route, fakes: dict) -> list:
     return keys
 
 
-async def signed_webhook(client, body: dict[str, Any], msg_id: str):
-    """POST вебхука с настоящей HMAC-подписью (routers/security_helpers.verify_eventsub_signature)."""
+def twitch_timestamp(offset: timedelta = timedelta(0)) -> str:
+    """Метка доставки в формате Twitch (RFC 3339): «сейчас» со сдвигом."""
+    return (datetime.now(UTC) + offset).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+async def signed_webhook(client, body: dict[str, Any], msg_id: str, msg_ts: str | None = None):
+    """POST вебхука с настоящей HMAC-подписью (routers/security_helpers.verify_eventsub_signature).
+
+    ``msg_ts`` по умолчанию — текущее время: подписанная доставка принимается только
+    пока метка свежая.
+    """
     raw = json.dumps(body).encode()
-    msg_ts = "2026-12-03T12:00:02Z"
+    msg_ts = msg_ts if msg_ts is not None else twitch_timestamp()
     signature = (
         "sha256="
         + hmac.new(
@@ -438,7 +449,7 @@ async def test_webhook_rejects_bad_signature(client) -> None:
         headers={
             "Content-Type": "application/json",
             "Twitch-Eventsub-Message-Id": "msg-9",
-            "Twitch-Eventsub-Message-Timestamp": "2026-12-03T12:00:02Z",
+            "Twitch-Eventsub-Message-Timestamp": twitch_timestamp(),
             "Twitch-Eventsub-Message-Type": "notification",
             "Twitch-Eventsub-Message-Signature": "sha256=" + "0" * 64,
             "Twitch-Eventsub-Subscription-Type": SUB_TYPE,
@@ -446,3 +457,54 @@ async def test_webhook_rejects_bad_signature(client) -> None:
     )
 
     assert resp.status_code == 403
+    assert resp.json()["detail"] == "Invalid signature"
+
+
+# ── Свежесть метки доставки ─────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("offset", "detail"),
+    [
+        (timedelta(seconds=-(EVENTSUB_MAX_TIMESTAMP_SKEW_S + 60)), "Stale timestamp"),  # повтор старой доставки
+        (timedelta(seconds=EVENTSUB_MAX_TIMESTAMP_SKEW_S + 60), "Stale timestamp"),  # из будущего
+    ],
+)
+async def test_webhook_rejects_signed_delivery_outside_skew(client, offset: timedelta, detail: str) -> None:
+    """Подпись верна, но метка вне допуска: подпись не защищает от повтора, метка — защищает."""
+    resp = await signed_webhook(client, webhook_body(WATER_REWARD, REDEMPTION_1), "msg-old", twitch_timestamp(offset))
+
+    assert resp.status_code == 403
+    assert resp.json()["detail"] == detail
+
+
+async def test_webhook_rejects_malformed_timestamp(client) -> None:
+    resp = await signed_webhook(client, webhook_body(WATER_REWARD, REDEMPTION_1), "msg-bad-ts", "yesterday")
+
+    assert resp.status_code == 403
+    assert resp.json()["detail"] == "Invalid timestamp"
+
+
+@pytest.mark.parametrize("offset", [timedelta(0), timedelta(seconds=-(EVENTSUB_MAX_TIMESTAMP_SKEW_S - 60))])
+async def test_webhook_accepts_signed_delivery_within_skew(client, monkeypatch, offset: timedelta) -> None:
+    """Внутри допуска (в т.ч. ретрай Twitch с исходной меткой) доставка обрабатывается."""
+    direct_mode(monkeypatch, True)
+    keys = provide(
+        eventsub_handler,
+        {
+            "chat_bot": SimpleNamespace(),
+            "mqtt": SimpleNamespace(publish=AsyncMock()),
+            "service": SimpleNamespace(handle_reward_redemption=AsyncMock()),
+            "stream_notifications": SimpleNamespace(),
+            "cache": DedupCache(),
+        },
+    )
+    try:
+        resp = await signed_webhook(
+            client, webhook_body(WATER_REWARD, REDEMPTION_1), "msg-fresh", twitch_timestamp(offset)
+        )
+    finally:
+        for key in keys:
+            app.dependency_overrides.pop(key, None)
+
+    assert resp.status_code == 204

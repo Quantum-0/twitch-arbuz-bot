@@ -50,7 +50,7 @@
 | `clips.md` | клипы и яркие моменты → Telegram: поллер и курсоры, журнал доставок, QoS 1, пост, история, бэкфилл |
 | `bans.md` | система банов: фичи, scope, гейты, веб-панель |
 | `balance.md` | внутренний баланс и история операций |
-| `auth.md` | авторизация: Twitch OAuth, refresh токенов, уровни доступа, Steam/TG OIDC |
+| `auth.md` | авторизация: Twitch OAuth, refresh токенов, уровни доступа, Steam/TG OIDC; защита веб-слоя и принятые риски |
 | `social.md` | профиль, лайки, каталог /streamers, нечёткий поиск пользователей |
 | `seo.md` | SEO: robots.txt, sitemap.xml, Schema.org JSON-LD, FAQ |
 | `achievements.md` | ачивки: реестр, ленивое вычисление, правило заморозки, бэклог идей |

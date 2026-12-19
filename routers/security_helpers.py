@@ -3,6 +3,7 @@ import hmac
 import logging
 import secrets
 from collections.abc import Callable, Coroutine
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -96,7 +97,27 @@ async def verify_eventsub_signature(
     )
     if not hmac.compare_digest(expected, msg_sig):
         raise HTTPException(status_code=403, detail="Invalid signature")
+    _ensure_fresh_eventsub_timestamp(msg_ts)
     return msg_type
+
+
+# Допуск по свежести метки доставки EventSub — 10 минут, по рекомендации Twitch:
+# подпись не защищает от повтора перехваченного тела. Плата за допуск — ретрай
+# Twitch с исходной меткой, добравшийся позже окна (простой дольше 10 минут),
+# отклоняется; принято осознанно (docs/auth.md, «Принятые риски»).
+EVENTSUB_MAX_TIMESTAMP_SKEW_S = 600
+
+
+def _ensure_fresh_eventsub_timestamp(msg_ts: str) -> None:
+    """Метка RFC 3339 — не старше и не из будущего дальше допуска; иначе 403."""
+    try:
+        moment = datetime.fromisoformat(msg_ts)
+    except ValueError:
+        raise HTTPException(status_code=403, detail="Invalid timestamp") from None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    if abs(datetime.now(UTC) - moment) > timedelta(seconds=EVENTSUB_MAX_TIMESTAMP_SKEW_S):
+        raise HTTPException(status_code=403, detail="Stale timestamp")
 
 
 def _session_user_id(request: Request) -> str | None:

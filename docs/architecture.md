@@ -111,5 +111,12 @@ Starlette (перевыброс исключения уже после обра�
 `EncryptedString` (`database/models.py`). Уровень логов — env `LOG_LEVEL`
 (дефолт INFO; `utils/logging_conf.py`, формат включает `trace_id` текущего span'а).
 
+Продовые адреса и секреты — только в env; дефолты в коде — `localhost` или пустые
+значения (`tests/unit/test_config.py` держит это инвариантом). Обязательные без
+дефолта: `BASE_URL` (публичный адрес сайта) и `TELEGRAM_SERVICE_API_KEY` (заглушка
+`changeme` — ошибка старта). Без env `MQTT_HOST` и `TTS_API_URL` указывают на
+localhost. `SESSION_COOKIE_HTTPS_ONLY` (по умолчанию False) ставит `Secure` у cookie
+сессии — на проде `true` (`docs/auth.md`).
+
 Ключевые файлы: `main.py`, `dependencies.py`, `container.py`, `config.py`,
 `twitch/state_manager.py`, `services/redis_state_manager.py`.

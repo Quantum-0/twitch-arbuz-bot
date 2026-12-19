@@ -30,6 +30,7 @@ from routers.api.user_api import (
     slovotron_restart,
     slovotron_tip,
     tts_external_speech,
+    tts_external_speech_by_header,
     update_settings,
     upload_reference,
 )
@@ -748,6 +749,44 @@ async def test_tts_external_broadcasts(client, user_auth_mock, test_user, db_ses
 
     payload = json_lib.loads(args[2])
     assert payload["text"] == "привет"
+
+
+# ── TTS: внешний ключ заголовком (POST /api/user/tts, X-TTS-Key) ─────────────
+
+
+async def test_tts_external_header_route_broadcasts(client, user_auth_mock, test_user, db_session):
+    """Основной вид: ключ в заголовке, в путь URL (логи прокси, трейсы) не попадает."""
+    key = await prepare_tts_key(client, test_user, db_session)
+    moderation = Mock(validate=Mock(return_value=Mock(is_banned=False, found_word=None)))
+    ssem = Mock(broadcast=AsyncMock())
+
+    with provide_overrides(tts_external_speech_by_header, {"ssem": ssem, "moderation": moderation}):
+        resp = await client.post("/api/user/tts", json={"input": "привет"}, headers={"X-TTS-Key": key})
+
+    assert resp.status_code == 200
+    moderation.validate.assert_called_once()  # модерация по умолчанию включена
+    ssem.broadcast.assert_awaited_once()
+    assert ssem.broadcast.await_args.args[1] == SSEChannel.TTS
+
+
+async def test_tts_external_header_route_needs_key(client):
+    resp = await client.post("/api/user/tts", json={"input": "привет"})
+
+    assert resp.status_code == 422  # заголовок X-TTS-Key обязателен
+
+
+async def test_tts_external_header_route_rejects_wrong_key(client):
+    resp = await client.post("/api/user/tts", json={"input": "привет"}, headers={"X-TTS-Key": "wrong-key"})
+
+    assert resp.status_code == 403
+
+
+def test_tts_key_in_path_is_marked_deprecated():
+    """Маршрут с ключом в URL оставлен для сохранённых интеграций и помечен устаревшим."""
+    operation = app.openapi()["paths"]["/api/user/tts/{key}"]["post"]
+
+    assert operation["deprecated"] is True
+    assert "deprecated" not in app.openapi()["paths"]["/api/user/tts"]["post"]
 
 
 # ── Memealerts v2: стоимость награды (GET/PATCH /api/user/memealerts/reward) ─

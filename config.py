@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from pydantic import AnyHttpUrl, Field, SecretStr
+from pydantic import AnyHttpUrl, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from twitchAPI.type import AuthScope
 
@@ -83,15 +83,19 @@ class AppSettings(BaseSettings):
     # Basic-auth админ-панели GlitchTip/панели модерации.
     admin_api_login: str
     admin_api_password: SecretStr
-    # Публичный адрес сайта (ссылки в уведомлениях/шаблонах).
-    base_url: str = "https://bot.quantum0.ru"
+    # Публичный адрес сайта (ссылки в уведомлениях/шаблонах, canonical, redirect_uri
+    # Telegram Login). Обязателен: продовые адреса живут только в env, не в коде.
+    base_url: str
     # Ключ шифрования OAuth-токенов пользователей (utils/cryptography.py).
     fernet_key: SecretStr
     # Секрет сессий Starlette SessionMiddleware.
     middleware_secret_key: SecretStr
+    # Флаг Secure у cookie сессии. На проде — true (сайт за прокси с TLS);
+    # локально по http — false, иначе браузер не сохранит cookie.
+    session_cookie_https_only: bool = False
     # Трейсинг ошибок и производительности.
     sentry_dsn: AnyHttpUrl | None = None
-    otel_endpoint: AnyHttpUrl | None = "http://localhost:4317"  # type: ignore[assignment]
+    otel_endpoint: AnyHttpUrl | None = AnyHttpUrl("http://localhost:4317")
     otel_service_name: str = "twitch-bot"
     # Доля трейсов, уходящих в jaeger, в процентах (ParentBased(TraceIdRatioBased)):
     # 100 — все трейсы, 33 — каждый третий. 0 полностью выключает экспорт трейсов.
@@ -124,7 +128,8 @@ class RedisSettings(BaseSettings):
 class MQTTSettings(BaseSettings):
     """MQTT/EMQX pub-sub."""
 
-    host: str = "emqx.msk.quantum0.ru"
+    # Продовый брокер — только из env (MQTT_HOST).
+    host: str = "localhost"
     client_id: str = "twitch-bot"
     username: SecretStr
     password: SecretStr
@@ -134,7 +139,7 @@ class MQTTSettings(BaseSettings):
 class S3Settings(BaseSettings):
     """S3-хранилище (стикеры, файлы оверлеев)."""
 
-    url: AnyHttpUrl = "http://localhost:9000"  # type: ignore[assignment]
+    url: AnyHttpUrl = AnyHttpUrl("http://localhost:9000")
     access_key: SecretStr
     secret_key: SecretStr
     bucket: str = "twibot"
@@ -163,7 +168,7 @@ class AISettings(BaseSettings):
 class MemealertsSettings(BaseSettings):
     """Интеграция Memealerts (OAuth)."""
 
-    redirect_url: AnyHttpUrl = "https://bot.quantum0.ru/memealerts/callback"  # type: ignore[assignment]
+    redirect_url: AnyHttpUrl = AnyHttpUrl("https://bot.quantum0.ru/memealerts/callback")
     client_id: SecretStr
     client_secret: SecretStr
     state_secret: SecretStr
@@ -185,7 +190,8 @@ class TelegramSettings(BaseSettings):
     bot_username: str = "quantum0s_twitch_bot"
     # Релей twibot-tg (серверные OAuth-запросы идут только через него).
     service_url: str = "http://localhost:8001"
-    service_api_key: SecretStr = SecretStr("changeme")
+    # Обязателен: без настоящего ключа релей отклоняет каждый запрос.
+    service_api_key: SecretStr
     # Telegram Login (OpenID Connect, core.telegram.org/bots/telegram-login):
     # Client ID/Secret выдаёт @BotFather (Login Widget → Allowed URLs).
     # client_id — числовой id бота. Если не задан — кнопка «Привязать Telegram»
@@ -197,11 +203,20 @@ class TelegramSettings(BaseSettings):
     login_client_secret: SecretStr = SecretStr("")
     model_config = SettingsConfigDict(env_prefix="TELEGRAM_", env_file=".env", extra="ignore")
 
+    @field_validator("service_api_key")
+    @classmethod
+    def _service_api_key_is_real(cls, value: SecretStr) -> SecretStr:
+        """Заглушка или пустое значение — ошибка старта, а не тихие 401 от релея."""
+        if value.get_secret_value().strip().lower() in {"", "changeme"}:
+            raise ValueError("TELEGRAM_SERVICE_API_KEY must be the real key of the twibot-tg relay")
+        return value
+
 
 class TTSSettings(BaseSettings):
     """TTS-сервис (синтез речи)."""
 
-    api_url: str = "http://157.22.205.183:8000/v1/audio/speech"
+    # Адрес сервиса — из env (TTS_API_URL): продовое значение в коде не хранится.
+    api_url: str = "http://localhost:8000/v1/audio/speech"
     api_token: SecretStr = SecretStr("")
     model: str = "neco-arc"
     model_config = SettingsConfigDict(env_prefix="TTS_", env_file=".env", extra="ignore")
@@ -212,7 +227,7 @@ class SteamSettings(BaseSettings):
 
     # Steam Web API key (https://steamcommunity.com/dev/apikey)
     api_key: SecretStr = SecretStr("")
-    return_to_url: AnyHttpUrl = "https://bot.quantum0.ru/auth/steam/callback"  # type: ignore[assignment]
+    return_to_url: AnyHttpUrl = AnyHttpUrl("https://bot.quantum0.ru/auth/steam/callback")
     model_config = SettingsConfigDict(env_prefix="STEAM_", env_file=".env", extra="ignore")
 
 
@@ -230,7 +245,7 @@ class RiotSettings(BaseSettings):
     # Riot Sign On — только для production-ключей. Без client_id кнопка входа скрыта.
     rso_client_id: str | None = None
     rso_client_secret: SecretStr = SecretStr("")
-    rso_redirect_url: AnyHttpUrl = "https://bot.quantum0.ru/auth/riot/callback"  # type: ignore[assignment]
+    rso_redirect_url: AnyHttpUrl = AnyHttpUrl("https://bot.quantum0.ru/auth/riot/callback")
     # Ручной ввод Riot ID разрешён на personal-ключе; на production выключить —
     # там статистика игрока разрешена только через согласие RSO.
     manual_link_enabled: bool = True

@@ -13,6 +13,14 @@
 `up -d` без `--build` оставляет старый код.
 Перед любой миграцией БД на сервере — бэкап (см. ниже).
 
+## Обратный прокси (nginx-proxy-manager)
+
+Сайт опубликован через nginx-proxy-manager (контейнер `nginx-proxy-manager`).
+Прокси передаёт приложению `Host` публичного имени и `X-Forwarded-Proto`; `X-Forwarded-Host`
+он не ставит — от клиента этот заголовок дойдёт нетронутым. Поэтому «свой» origin запроса —
+тот, чей хост совпадает с `Host` (`SessionCrossSiteGuardMiddleware`, `docs/auth.md`), а
+`request.base_url` внутри приложения — публичный адрес сайта.
+
 ## Jaeger (трейсы)
 
 - Compose в `~/jaeger/` (config `jaeger-config.yml`); приложение шлёт трейсы на
@@ -54,6 +62,12 @@
   hook в nginx-proxy-manager) — `~/emqx/README.md` на сервере.
 
 ## Разовые CLI-скрипты
+
+### Перевыпуск токенов бота (`regenerate_bot_token.py`)
+
+Открывает браузер для авторизации бота и записывает свежую пару в `.bot_tokens.env`
+(права 0600, файл в `.gitignore`) строками `BOT_ACCESS_TOKEN` / `BOT_REFRESH_TOKEN`;
+в stdout — только путь к файлу. Значения переносятся в `.env` вручную.
 
 ### Бэкфилл клипов в Telegram (`scripts/backfill_clips.py`)
 

@@ -43,6 +43,42 @@
   логинов, что у модерации референсов). Видны «Сервер», «Модерация», бейджи.
 - `admin_auth` — HTTP Basic, только админ (`ADMIN_LOGIN = quantum075`).
 
+## Защита веб-слоя и принятые риски
+
+- **Cookie сессии** (`main.py`): `HttpOnly` и `SameSite=Lax` — всегда; `Secure` — при
+  `SESSION_COOKIE_HTTPS_ONLY=true` (на проде). Вторая линия CSRF —
+  `SessionCrossSiteGuardMiddleware`: POST/PUT/PATCH/DELETE с cookie сессии получает
+  403, если пришёл с чужого сайта — `Sec-Fetch-Site: cross-site` либо `Origin`, чей
+  хост не совпадает с `Host` запроса. `X-Forwarded-Host` не учитывается: прокси его
+  не ставит (передаёт `Host` публичного имени), прийти он может только от клиента.
+  Запрос без обоих признаков проходит. Запросы без cookie сессии не затрагиваются:
+  оверлеи OBS и док-панели (секрет в заголовке), вебхуки Twitch, расширение Twitch,
+  curl с ключом.
+- **Вебхуки EventSub** (`routers/security_helpers.py:verify_eventsub_signature`):
+  подпись HMAC и свежесть `Twitch-Eventsub-Message-Timestamp` (±10 минут) — подпись
+  не защищает от повтора перехваченной доставки.
+- **Внешний ключ TTS** (`docs/tts.md`): основной маршрут — `POST /api/user/tts` с
+  заголовком `X-TTS-Key`. Маршрут с ключом в пути помечен устаревшим (`deprecated` в
+  OpenAPI) и оставлен для сохранённых интеграций: ключ в URL попадает в логи прокси —
+  ключ выдаёт себе сам владелец канала.
+- **Токены бота** (`regenerate_bot_token.py`): пишутся в `.bot_tokens.env` (0600, в
+  `.gitignore`), в stdout — только путь.
+- **Продовые адреса и секреты** — только в env (`docs/architecture.md`,
+  «Конфигурация»); обязательные без дефолта: `BASE_URL`, `TELEGRAM_SERVICE_API_KEY`.
+
+### Принятые риски
+
+- **Свежесть метки EventSub — 10 минут.** Окно — по рекомендации Twitch. Ретрай Twitch
+  приходит с исходной меткой, поэтому доставка, добравшаяся позже окна (простой дольше
+  10 минут), получит 403 и потеряется, а неудачи копятся к
+  `notification_failures_exceeded`. Принято: защита от повтора важнее, а простой
+  дольше 10 минут — инцидент и без того. Расширяется одной константой
+  (`EVENTSUB_MAX_TIMESTAMP_SKEW_S`).
+- **TTS-сервис по `http://`.** `TTS_API_URL` может быть http-адресом — тогда
+  `TTS_API_TOKEN` и текст озвучки уходят по открытому каналу до TTS-сервиса. Принято:
+  адрес и протокол выбирает владелец в env; продовый адрес в коде не хранится
+  (дефолт — localhost).
+
 ## Другие провайдеры
 
 - **Steam OpenID**: `/auth/steam` → `/auth/steam/callback` → привязка профиля
@@ -62,4 +98,5 @@
 
 Ключевые файлы: `routers/web/service_routes.py`, `routers/security_helpers.py`,
 `services/users.py`, `services/user_activity.py`,
-`services/twitch_token_service.py`, `database/models.py` (User, EncryptedString).
+`services/twitch_token_service.py`, `database/models.py` (User, EncryptedString),
+`main.py` (cookie сессии, `SessionCrossSiteGuardMiddleware`), `config.py`.

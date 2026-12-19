@@ -214,8 +214,9 @@ function copyTtsCurl() {
     const {key} = ttsKeyState();
     if (!key) return;
     const base = window.location.origin;
-    const url = `${base}/api/user/tts/${key}`;
-    const curl = `curl -X POST '${url}' -H 'Content-Type: application/json' -d '{"input":"привет"}'`;
+    // Ключ — заголовком: в пути URL он попадает в логи прокси и трейсы.
+    const url = `${base}/api/user/tts`;
+    const curl = `curl -X POST '${url}' -H 'X-TTS-Key: ${key}' -H 'Content-Type: application/json' -d '{"input":"привет"}'`;
     navigator.clipboard.writeText(curl).then(() => {
         showNotification('TTS', 'curl-команда скопирована', false);
     }).catch(() => showNotification('Ошибка', 'Не удалось скопировать', true));

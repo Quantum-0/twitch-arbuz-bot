@@ -2,6 +2,7 @@ import logging.config
 from collections.abc import MutableMapping
 from contextlib import asynccontextmanager
 from typing import Any
+from urllib.parse import urlsplit
 
 import sentry_sdk
 import uvicorn
@@ -22,6 +23,7 @@ from prometheus_fastapi_instrumentator import Instrumentator as PrometheusInstru
 from sentry_sdk.integrations.fastapi import FastApiIntegration
 from sentry_sdk.integrations.starlette import StarletteIntegration
 from starlette import status
+from starlette.datastructures import Headers
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, RedirectResponse
@@ -111,7 +113,64 @@ PrometheusInstrumentator().instrument(app).expose(app)
 #     allow_headers=["Content-Type", "Authorization"],
 # )
 
-app.add_middleware(SessionMiddleware, secret_key=settings.app.middleware_secret_key.get_secret_value())
+SESSION_COOKIE_NAME = "session"
+
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=settings.app.middleware_secret_key.get_secret_value(),
+    session_cookie=SESSION_COOKIE_NAME,
+    # HttpOnly ставит сама Starlette; SameSite=Lax — явно, Secure — по конфигу
+    # (SESSION_COOKIE_HTTPS_ONLY, на проде true).
+    https_only=settings.app.session_cookie_https_only,
+    same_site="lax",
+)
+
+
+# Вторая линия CSRF-защиты после SameSite=Lax: изменяющий запрос (POST/PUT/PATCH/
+# DELETE) с cookie сессии, пришедший с чужого сайта, получает 403. Держит запросы
+# «та же site, чужой origin» (другой поддомен) и старые браузеры, которые шлют Origin,
+# но не Sec-Fetch-Site. Запрос без обоих признаков проходит: такие браузеры
+# современный веб не выпускает, а старым SameSite=Lax уже не отдаёт cookie на
+# межсайтовый POST. Чужой сайт — Sec-Fetch-Site: cross-site либо Origin, чей хост
+# не совпадает с Host запроса. X-Forwarded-Host намеренно не учитывается:
+# nginx-proxy-manager его не ставит (передаёт только Host), прийти он может лишь
+# от клиента. Запросы без cookie сессии не затрагиваются: оверлеи OBS и док-панели
+# (секрет в заголовке), вебхуки Twitch, расширение Twitch, curl с ключом. Чистый
+# ASGI-middleware (как ESModulesNoCacheMiddleware): без задач на запрос — иначе
+# тест чистоты event-loop (TestBackgroundTaskNoLeak) ловит зависшие корутины.
+class SessionCrossSiteGuardMiddleware:
+    _UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: MutableMapping[str, Any], receive, send) -> None:  # type: ignore[no-untyped-def]
+        if scope["type"] == "http" and self._is_cross_site(scope):
+            response = JSONResponse({"detail": "Cross-site request rejected"}, status_code=status.HTTP_403_FORBIDDEN)
+            await response(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+    @classmethod
+    def _is_cross_site(cls, scope: MutableMapping[str, Any]) -> bool:
+        if str(scope.get("method", "")).upper() not in cls._UNSAFE_METHODS:
+            return False
+        headers = Headers(scope=scope)
+        if not cls._has_session_cookie(headers):
+            return False
+        if headers.get("sec-fetch-site", "").lower() == "cross-site":
+            return True
+        origin = headers.get("origin")
+        if origin is None:
+            return False
+        return urlsplit(origin).netloc.lower() != headers.get("host", "").lower()
+
+    @staticmethod
+    def _has_session_cookie(headers: Headers) -> bool:
+        return any(part.strip().startswith(f"{SESSION_COOKIE_NAME}=") for part in headers.get("cookie", "").split(";"))
+
+
+app.add_middleware(SessionCrossSiteGuardMiddleware)
 app.include_router(router=api_router)
 app.include_router(router=user_router)
 app.include_router(router=router_for_robots)

@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 
 import sqlalchemy as sa
 from dependency_injector.wiring import Provide, inject
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Security, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Security, UploadFile
 from httpx import HTTPStatusError
 from jwt import DecodeError
 from memealerts.types.exceptions import MATokenExpiredError
@@ -37,6 +37,7 @@ from routers.api.user.stats import router as stats_router
 from routers.api.user.steam import router as steam_router
 from routers.api.user.streamers import router as streamers_router
 from routers.api.user.telegram import router as telegram_router
+from routers.helpers import enforce_rate_limit
 from routers.security_helpers import streamer_by_overlay_secret, user_auth
 from schemas.api import (
     BoolResponseSchema,
@@ -135,14 +136,14 @@ async def get_not_shown_sticker_id(
 
 
 # Кнопки док-панели словотрона: каждое нажатие — сообщение бота в чат канала,
-# поэтому лимит на канал, а при недоступном Redis — отказ (no_error=False), не пропуск.
+# поэтому лимит на канал, а при недоступном Redis — отказ (503), не пропуск.
 _SLOVOTRON_TIP_LIMIT_PER_MIN = 10
 _SLOVOTRON_RESTART_LIMIT_PER_MIN = 3
 
 
 async def _check_slovotron_button_limit(cache: Cache, streamer: User, button: str, limit_per_min: int) -> None:
-    if not await cache.check_rate_limit(
-        f"slovotron_button:{streamer.twitch_id}:{button}", limit=limit_per_min, window_s=60, no_error=False
+    if not await enforce_rate_limit(
+        cache, f"slovotron_button:{streamer.twitch_id}:{button}", limit=limit_per_min, window_s=60
     ):
         raise HTTPException(429, "Too many requests")
 
@@ -739,21 +740,19 @@ async def delete_tts_external_key(
     return JSONResponse({"title": "Готово", "message": "Внешний ключ удалён."}, 200)
 
 
-@router.post("/tts/{key}")
-@inject
-async def tts_external_speech(
-    db: Annotated[AsyncSession, Depends(get_db)],
-    ssem: Annotated[SSEManager, Depends(Provide[Container.sse_manager])],
-    moderation: Annotated[ModerationService, Depends(Provide[Container.moderation_service])],
+async def _tts_external_speech(
+    db: AsyncSession,
+    ssem: SSEManager,
+    moderation: ModerationService,
     key: str,
     payload: TTSExternalSpeechSchema,
-    moderate: Annotated[bool, Query()] = True,
-):
-    """Озвучить текст через внешний ключ (без авторизации Twitch, без проверки ролей).
+    moderate: bool,
+) -> JSONResponse:
+    """Общее для обоих маршрутов внешнего ключа: ключ = auth, модерация, broadcast.
 
-    Ключ = auth. Параметр ``moderate`` (default=True) включает серверную модерацию
-    текста — при обнаружении запретки возвращаем 422. Если ``moderate=False``,
-    текст отправляется в оверлей как есть (для доверенных интеграций).
+    Параметр ``moderate`` (default=True) включает серверную модерацию текста — при
+    обнаружении запретки возвращаем 422. Если ``moderate=False``, текст отправляется
+    в оверлей как есть (для доверенных интеграций).
     """
     stmt = sa.select(User).options(joinedload(User.tts)).where(User.tts.has(external_key=key))
     user = await db.scalar(stmt)
@@ -774,3 +773,38 @@ async def tts_external_speech(
         json.dumps({"text": payload.input, "model": payload.model or user.tts.model}),
     )
     return JSONResponse({"title": "OK", "message": "Отправлено в оверлей."}, 200)
+
+
+@router.post("/tts")
+@inject
+async def tts_external_speech_by_header(
+    db: Annotated[AsyncSession, Depends(get_db)],
+    ssem: Annotated[SSEManager, Depends(Provide[Container.sse_manager])],
+    moderation: Annotated[ModerationService, Depends(Provide[Container.moderation_service])],
+    key: Annotated[str, Header(alias="X-TTS-Key")],
+    payload: TTSExternalSpeechSchema,
+    moderate: Annotated[bool, Query()] = True,
+):
+    """Озвучить текст внешним ключом (без авторизации Twitch, без проверки ролей).
+
+    Основной вид для сторонних интеграций: ключ — заголовком ``X-TTS-Key``.
+    В пути URL он попадал в логи прокси и трейсы.
+    """
+    return await _tts_external_speech(db, ssem, moderation, key, payload, moderate)
+
+
+@router.post("/tts/{key}", deprecated=True)
+@inject
+async def tts_external_speech(
+    db: Annotated[AsyncSession, Depends(get_db)],
+    ssem: Annotated[SSEManager, Depends(Provide[Container.sse_manager])],
+    moderation: Annotated[ModerationService, Depends(Provide[Container.moderation_service])],
+    key: str,
+    payload: TTSExternalSpeechSchema,
+    moderate: Annotated[bool, Query()] = True,
+):
+    """То же с ключом в пути — устаревший вид, оставлен для сохранённых интеграций.
+
+    Новый адрес — ``POST /api/user/tts`` с заголовком ``X-TTS-Key``.
+    """
+    return await _tts_external_speech(db, ssem, moderation, key, payload, moderate)
