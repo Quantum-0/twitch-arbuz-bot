@@ -95,7 +95,11 @@ Sentry (DSN), OpenTelemetry (OTLP → Jaeger, инструментация FastA
 пропагаторы W3C+B3), Prometheus `/metrics` (без /sse и /static), SessionMiddleware
 (cookie-сессии), ASGI-мидлвари (no-cache ES-модулей; HTTP-счётчик `/flowviz`).
 Exception handlers: `UserBannedError` → редирект `/banned` (HTML) или 403 (API);
-необработанные → 500-страница + Sentry; RequestValidationError → Sentry с телом.
+необработанные (`unhandled_exception_handler`) → для `/api/user` JSON 500 `{title, message}`
+(панель показывает его тостом), для остальных адресов — `static/500.html` с кодом 500; текст
+исключения клиенту не отдаётся. В GlitchTip необработанное попадает через Sentry-интеграцию
+Starlette (перевыброс исключения уже после обработчика), явного `capture_exception` в
+обработчике нет; RequestValidationError → Sentry с телом.
 
 ## Конфигурация
 

@@ -5,7 +5,7 @@ from typing import Any
 
 import sentry_sdk
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from opentelemetry import propagate, trace
@@ -208,20 +208,24 @@ async def user_banned_handler(request: Request, exc: UserBannedError):  # noqa: 
 
 
 @app.exception_handler(Exception)
-async def http_exception_handler(request: Request, exc: Exception):
+async def unhandled_exception_handler(request: Request, exc: Exception):  # noqa: ARG001
+    """Необработанное исключение: для /api/user — JSON (панель показывает title/message),
+    для остальных адресов — страница 500.
+
+    Код ответа всегда 500, текст исключения наружу не отдаём. В GlitchTip ошибка
+    попадает не здесь: Starlette перевыбрасывает исключение уже после обработчика,
+    и его ловит Sentry-интеграция — явный capture_exception не нужен
+    (tests/unit/test_error_handling.py).
+    """
     if "/api/user" in request.url.path:
         return JSONResponse(
             content={
                 "title": "Простите, но всё сломалося",
-                "message": "Создатель сервиса дурачок и не обработал ошибку:<br>" + str(exc),
+                "message": "Создатель сервиса дурачок и не обработал ошибку. Подробности у него в логах — чинит.",
             },
-            status_code=500,
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
-    if request.url.path == "/panel" and isinstance(exc, HTTPException):
-        if exc.status_code in (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN):
-            return RedirectResponse(url="/login")
-    sentry_sdk.capture_exception(exc)
-    return FileResponse("static/500.html")
+    return FileResponse("static/500.html", status_code=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
 if __name__ == "__main__":
