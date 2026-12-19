@@ -904,12 +904,15 @@ async def debug_page(
     request: Request,
     chat_bot: Annotated[ChatBot, Depends(Provide[Container.chat_bot])],
     state_manager: Annotated[StateManager, Depends(Provide[Container.state_manager])],
-    user: Annotated[Any, Security(user_auth)],
+    user: Annotated[User, Security(staff_auth)],
 ):
-    if not user.in_beta_test:
-        raise HTTPException(status_code=403, detail="No access to debug")
+    """Отладочная страница: стейт команд и активные зрители — только штатным (модераторам).
+
+    Стейт показывается канала самого зрителя и общий (COMMON), а не одного
+    захардкоженного канала.
+    """
     state_manager_data = []
-    async for values in state_manager.get_all_from_channel(channel="quantum075"):
+    async for values in state_manager.get_all_from_channel(channel=user.login_name):
         state_manager_data.append(values)
     async for values in state_manager.get_all_from_channel():
         state_manager_data.append(values)

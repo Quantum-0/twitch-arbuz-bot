@@ -86,24 +86,45 @@ async def test_get_streamers(client, test_user):
 
 
 @pytest.mark.asyncio
+async def test_debug_anonymous_is_401(client):
+    resp = await client.get("/debug")
+    assert resp.status_code == 401
+
+
+@pytest.mark.asyncio
 async def test_debug_forbidden_for_regular_user(client, user_auth_mock):
     resp = await client.get("/debug")
     assert resp.status_code == 403
 
 
 @pytest.mark.asyncio
-async def test_debug_ok_for_beta_tester(client, user_auth_mock, test_user):
-    """/debug для бета-тестера: Provide-зависимости подменяем через override,
+async def test_debug_forbidden_for_beta_tester(client, user_auth_mock, test_user):
+    """Бета-тестер — не штат: раньше этого было достаточно для доступа к отладочной странице."""
+    test_user.in_beta_test = True
+
+    resp = await client.get("/debug")
+
+    assert resp.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_debug_ok_for_staff(client, user_auth_mock, test_user):
+    """/debug для штатного (модератора): Provide-зависимости подменяем через override,
     ключ берём из сигнатуры роута (каждый Provide[...] — уникальный объект)."""
     import inspect
 
     from main import app
     from routers.web.pages import debug_page
+    from utils.reference_moderation import REFERENCE_MODERATOR_LOGINS
 
-    test_user.in_beta_test = True
+    # Не создатель: стейт показывается канала самого зрителя, а не захардкоженного.
+    staff_login = sorted(REFERENCE_MODERATOR_LOGINS - {"quantum075"})[0]
+    test_user.login_name = staff_login
+    requested_channels: list[str | None] = []
 
     class _FakeStateManager:
         async def get_all_from_channel(self, *, channel=None):
+            requested_channels.append(channel)
             return
             yield  # noqa — маркер асинхронного генератора без значений
 
@@ -116,7 +137,7 @@ async def test_debug_ok_for_beta_tester(client, user_auth_mock, test_user):
     override_keys = []
     for param_name, fake in fakes.items():
         dep = sig.parameters[param_name].annotation.__metadata__[0].dependency
-        app.dependency_overrides[dep] = lambda f=fake: f
+        app.dependency_overrides[dep] = _override(fake)
         override_keys.append(dep)
     try:
         resp = await client.get("/debug")
@@ -125,6 +146,8 @@ async def test_debug_ok_for_beta_tester(client, user_auth_mock, test_user):
             app.dependency_overrides.pop(dep, None)
 
     assert resp.status_code == 200
+    assert "State Manager" in resp.text
+    assert requested_channels == [staff_login, None]
 
 
 @pytest.mark.asyncio
