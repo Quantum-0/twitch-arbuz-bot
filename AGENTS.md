@@ -58,7 +58,7 @@
 | `consent.md` | ФЗ-152: согласия, cookie-баннер, Boosty |
 | `monitoring.md` | статистика /stats, live-метрики /flowviz, метрики хоста /server |
 | `infrastructure.md` | прод vds-msk: Jaeger, бэкапы, MQTT-брокер и его сертификат, разовые CLI-скрипты |
-| `memealerts-api.md` | внешняя документация API Memealerts |
+| `memealerts-api.md` | внешняя документация API Memealerts («API v1» там — версия REST Memealerts, не старая интеграция v1) |
 | `riot-api.md` | внешний справочник Riot Games API: ключи, заявка на production, политики, маршрутизация, эндпоинты, RSO |
 | `riot-service.md` | RiotService: запросы к Riot, ключ на лету, кэш, лимитер, ошибки, статика |
 | `riot.md` | фича «LoL / Valorant / TFT»: привязка аккаунта, закрытая бета, команды, вопросы в чате, комплаенс |
