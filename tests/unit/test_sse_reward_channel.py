@@ -15,6 +15,7 @@ from starlette.requests import Request
 
 import routers.sse as sse_module
 from routers.sse import sse
+from services.sse_manager import SSEManager
 from utils.enums import SSEChannel
 
 OWNER_ID = 123456
@@ -215,6 +216,20 @@ def test_forwarded_client_ip(headers, expected) -> None:
     assert sse_module._forwarded_client_ip(cast("Request", SimpleNamespace(headers=headers))) == expected
 
 
+def test_release_ip_slot_never_goes_negative() -> None:
+    """Слот освобождается один раз на соединение; лишний вызов не должен уводить счётчик
+    в минус — отрицательный счётчик давал бы адресу лишний слот до перезапуска."""
+    sse_module._active_by_ip["203.0.113.10"] = 2
+
+    sse_module._release_ip_slot("203.0.113.10")
+    sse_module._release_ip_slot("203.0.113.10")
+    sse_module._release_ip_slot("203.0.113.10")
+    sse_module._release_ip_slot("198.51.100.1")
+
+    assert "203.0.113.10" not in sse_module._active_by_ip
+    assert "198.51.100.1" not in sse_module._active_by_ip
+
+
 async def test_sse_limit_per_client_ip(monkeypatch) -> None:
     """С одного адреса — не больше SSE_MAX_CONNECTIONS_PER_IP одновременно: лишнее
     соединение получает 429 до connect(), слот освобождается после разрыва."""
@@ -241,6 +256,85 @@ async def test_sse_ip_slot_released_on_disconnect(monkeypatch) -> None:
     await open_and_close(deps, secret=None, channel=SSEChannel.TWITCH_EVENTS)
 
     assert "203.0.113.8" not in sse_module._active_by_ip
+
+
+class SlowRedis:
+    """Redis, у которого каждый вызов — настоящий round-trip по циклу событий, как сеть."""
+
+    def __init__(self) -> None:
+        self.grace_keys: list[str] = []
+
+    async def delete(self, key, *args, **kwargs) -> None:  # noqa: ARG002
+        await asyncio.sleep(0.01)
+
+    async def setex(self, key, ttl, value, *args, **kwargs) -> None:  # noqa: ARG002
+        await asyncio.sleep(0.01)
+        self.grace_keys.append(key)
+
+    async def exists(self, key, *args, **kwargs) -> bool:  # noqa: ARG002
+        return False
+
+
+async def _client_goes_away(response, *, ip: str) -> None:
+    """Разрыв клиента как в проде: не aclose(), а настоящий StreamingResponse под ASGI 2.1
+    (spec_version uvicorn) — disconnect ловит anyio task group и отменяет задачу ответа."""
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.1"},
+        "method": "GET",
+        "path": "/",
+        "root_path": "",
+        "scheme": "http",
+        "query_string": b"",
+        "headers": [],
+        "client": (ip, 12345),
+        "server": ("test", 80),
+    }
+
+    async def receive():
+        await asyncio.sleep(0.05)
+        return {"type": "http.disconnect"}
+
+    async def send(message) -> None:  # noqa: ARG001
+        pass
+
+    await response(scope, receive, send)
+
+
+async def test_real_client_disconnect_releases_ip_slot_and_writes_grace_key(monkeypatch) -> None:
+    """Разрыв клиента отменяет задачу ответа, и anyio повторяет отмену на каждой итерации цикла:
+    await в finally генератора обрывается на первом suspend. Для последнего клиента канала это
+    запись грейс-ключа в SSEManager.disconnect — значит, слот адреса не освобождался (после
+    SSE_MAX_CONNECTIONS_PER_IP разрывов — 429 на все оверлеи), а грейс-ключ не записывался.
+    Настоящий SSEManager: фейковый disconnect не приостанавливается и баг не видит."""
+    monkeypatch.setattr(sse_module, "SSE_HEARTBEAT_S", 0.01)
+    redis = SlowRedis()
+    ssem = SSEManager(redis)
+    ip = "203.0.113.9"
+    response = await sse(
+        user_id=OWNER_ID,
+        channel=SSEChannel.TWITCH_EVENTS,
+        secret=None,
+        filter_pattern=None,
+        ssem=ssem,
+        db=NoDb(),
+        cache=SimpleNamespace(),
+        twitch=SimpleNamespace(),
+        request=SimpleNamespace(is_disconnected=AsyncMock(return_value=False), headers={"x-forwarded-for": ip}),
+    )
+    assert sse_module._active_by_ip[ip] == 1
+
+    await _client_goes_away(response, ip=ip)
+
+    # Очистка, начатая при отмене, заканчивает сама — ждём её, не оставляя задачу loop'у.
+    for _ in range(500):
+        if redis.grace_keys:
+            break
+        await asyncio.sleep(0.01)
+    assert redis.grace_keys == [f"sse:grace:{OWNER_ID}:{SSEChannel.TWITCH_EVENTS.value}"]
+    await asyncio.sleep(0)
+    assert ip not in sse_module._active_by_ip
+    assert not ssem._connections
 
 
 async def test_sse_response_has_no_cors_headers(monkeypatch) -> None:

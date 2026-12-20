@@ -20,6 +20,7 @@ from services.cache import Cache
 from services.sse_manager import SSEManager
 from twitch.client.twitch import Twitch
 from utils.enums import SSEChannel
+from utils.observability import spawn_logged_task
 from utils.water_overlay import is_water_enabled
 
 router = APIRouter(prefix="/sse", tags=["SSE"])
@@ -63,13 +64,13 @@ def _ip_slot(request: Request) -> str | None:
 
 
 def _release_ip_slot(ip: str | None) -> None:
+    """Освободить слот адреса. Повторный вызов для того же адреса счётчик в минус
+    не уводит: отрицательный счётчик давал бы адресу лишний слот до перезапуска."""
     if ip is None:
         return
-    remaining = _active_by_ip[ip] - 1
-    if remaining:
+    remaining = _active_by_ip.pop(ip, 0) - 1
+    if remaining > 0:
         _active_by_ip[ip] = remaining
-    else:
-        del _active_by_ip[ip]
 
 
 async def _secret_channel_user(db: AsyncSession, user_id: int, secret: UUID | None, channel: SSEChannel) -> User | None:
@@ -147,8 +148,27 @@ async def sse(
         finally:
             # Действует и для обрыва сразу после первого yield: «зависшее» в памяти
             # соединение навсегда считало бы канал живым.
-            await ssem.disconnect(user_id, channel, conn)
-            _release_ip_slot(client_ip)
+            #
+            # Разрыв клиента — это отмена задачи ответа (uvicorn отдаёт ASGI spec_version 2.1,
+            # disconnect ловит anyio task group), а anyio повторяет отмену на каждой итерации
+            # цикла. Простой await здесь обрывался бы на первом suspend внутри disconnect —
+            # это запись грейс-ключа в Redis, когда уходит последний клиент канала, — и всё
+            # после него не выполнялось: слот адреса протекал (после SSE_MAX_CONNECTIONS_PER_IP
+            # разрывов оверлеи получали 429 до перезапуска), грейс-ключ не записывался.
+            # Поэтому disconnect — отдельная задача: отмену ответа она не наследует.
+            cleanup = spawn_logged_task(
+                ssem.disconnect(user_id, channel, conn),
+                name=f"sse_disconnect:{user_id}:{channel.value}",
+            )
+            try:
+                # Спокойное закрытие — дожидаемся очистки. При отмене shield поднимает
+                # CancelledError сразу, а задача заканчивает сама; исходная отмена всплывёт
+                # после finally.
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                pass
+            finally:
+                _release_ip_slot(client_ip)
 
     return StreamingResponse(
         event_generator(),
