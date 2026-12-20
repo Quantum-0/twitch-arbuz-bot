@@ -1,11 +1,19 @@
 """Отметка активности пользователя (``users.interacted_at``).
 
-Запускается зависимостями авторизации на каждый запрос — поэтому сама запись
-подчинена троттлингу: читатели колонки (сортировка стримеров, ``dateModified``
-профиля) работают с точностью до дня.
+Запускается зависимостями авторизации на каждый запрос, поэтому дорогого на этом
+пути быть не должно. Два троттлинга, оба «не чаще раза в период на пользователя»:
+
+- в памяти процесса — решает, открывать ли сессию БД вообще; для почти всех
+  запросов ответ «нет». Приложение однопроцессное, словарь общий для всех запросов;
+- в самом UPDATE — истина в последней инстанции: после рестарта и при параллельных
+  запросах запись одна, обе стороны сравнения в часах БД.
+
+Читатели колонки (сортировка стримеров, ``dateModified`` профиля) работают
+с точностью до дня.
 """
 
 import logging
+import time
 from collections.abc import Callable
 from datetime import timedelta
 
@@ -31,18 +39,50 @@ _THROTTLE_INTERVAL = sa.bindparam(
 
 
 class UserActivityService:
-    def __init__(self, db_session_factory: Callable[[], AsyncSession]) -> None:
+    def __init__(
+        self,
+        db_session_factory: Callable[[], AsyncSession],
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._db_session_factory = db_session_factory
+        # Точка подмены в тестах: окно троттлинга «перематывают» часами, а не sleep.
+        self._clock = clock
+        # twitch_id → момент (по clock) последней заявки на отметку. Растёт не быстрее
+        # числа авторизованных пользователей между перезапусками — чистка не нужна.
+        self._last_touch: dict[str, float] = {}
+
+    async def touch(self, twitch_id: str) -> None:
+        """Отметить пользователя активным — не чаще раза в период троттлинга.
+
+        Пока период не истёк, сессия БД не открывается вовсе. Ошибки БД глушатся
+        и период не освобождают: при недоступной БД повтор — раз в период на
+        пользователя, а не на каждый запрос.
+        """
+        if not self._claim(twitch_id):
+            return
+        await self._write(twitch_id)
+
+    def _claim(self, twitch_id: str) -> bool:
+        """Заявка на отметку: True — период троттлинга истёк, можно идти в БД.
+
+        Между проверкой и записью нет await: параллельные вызовы в одном цикле
+        событий видят уже занятый период и обходятся без сессии.
+        """
+        now = self._clock()
+        last = self._last_touch.get(twitch_id)
+        if last is not None and now - last < INTERACTION_UPDATE_INTERVAL_SECONDS:
+            return False
+        self._last_touch[twitch_id] = now
+        return True
 
     @tracer.start_as_current_span("Updating user's interacted_at")
-    async def touch(self, twitch_id: str) -> None:
-        """Обновить ``interacted_at``, если с прошлой отметки прошло больше троттлинга.
+    async def _write(self, twitch_id: str) -> None:
+        """UPDATE с условием троттлинга.
 
-        Условие — в самом UPDATE: параллельные запросы за период троттлинга дают
-        одну запись. Обе стороны сравнения — в часах БД: колонка пишется
-        ``func.now()``, то есть локальным временем зоны сессии БД (на проде MSK),
-        и порог, посчитанный приложением в UTC, отставал бы от неё на три часа.
-        Ошибки БД глушатся: отметка активности не должна влиять на ответ пользователю.
+        Обе стороны сравнения — в часах БД: колонка пишется ``func.now()``, то есть
+        локальным временем зоны сессии БД (на проде MSK), и порог, посчитанный
+        приложением в UTC, отставал бы от неё на три часа.
         """
         async with self._db_session_factory() as db:
             try:
