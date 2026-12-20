@@ -220,6 +220,16 @@ poetry run uvicorn main:app --reload   # запустить дев-сервер
   `Container.chat_services` + параметр команды. В тестах — явные фейки, не monkeypatch
   контейнера. `get_container()` внутри команд снова вводит цикл ChatBot ↔ команды.
 - Новый модуль с роутами → добавить в `container.Container.wiring_config.modules`.
+- **Грабли DI-контейнера.** (1) Провайдеры внутри обычных `tuple`/`list`/`dict`-аргументов
+  другого провайдера **не разрешаются** — в сервис попадут сами провайдеры, а не экземпляры:
+  оборачивать в `providers.List(...)` / `providers.Dict(...)` (образец — `reward_dispatcher`
+  в `container.py`). (2) Настоящий `Container()` при создании авто-проводит все модули из
+  `wiring_config` — это глобальное состояние процесса, после такого теста падают тесты
+  роутеров: в тестах проводки строить подкласс с
+  `wiring_config = containers.WiringConfiguration(auto_wire=False)` (образцы —
+  `TestContainerWiring` в `tests/unit/test_chat_bot.py`, `TestRegistry` в
+  `tests/unit/test_eventsub_rewards.py`). Проводку новой подсистемы (реестр ↔ контейнер)
+  закрывать тестом на реальном графе провайдеров, а не на фейках.
 - **Прод-сборка обфусцирует** `static/js/*.js` (Dockerfile, стадия `js-builder`;
   подпапки вроде `static/js/ui/` не трогает). Скрипт на горячем цикле (рендер, физика)
   обфусцировать нельзя — добавлять в исключение рядом с `water.js`.
