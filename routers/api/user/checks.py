@@ -5,14 +5,20 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 from dependency_injector.wiring import Provide, inject
 from fastapi import APIRouter, Depends, Security
-from memealerts.types.exceptions import MATokenExpiredError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import settings
 from container import Container
 from database.models import TelegramSettings, User
 from dependencies import get_db
-from exceptions import MAInvalidTokenError, MANoToken, MATokenRefreshError, MAUnavailableError, MAValidationRespError
+from exceptions import (
+    MAInvalidTokenError,
+    MANoToken,
+    MATokenExpiredError,
+    MATokenRefreshError,
+    MAUnavailableError,
+    MAValidationRespError,
+)
 from routers.security_helpers import user_auth
 from schemas.api import (
     BaseErrorSchema,

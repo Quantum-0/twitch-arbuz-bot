@@ -53,7 +53,7 @@ class RewardDeps:
 
 
 class RedemptionActions:
-    """Статус выкупа в Twitch и авто-фикс «автоматически выполнять» у награды."""
+    """Статус выкупа в Twitch, деактивация награды и авто-фикс «автоматически выполнять»."""
 
     def __init__(self, twitch: Twitch, cache: Cache | None = None, telegram: TelegramGateway | None = None) -> None:
         self._twitch = twitch
@@ -97,6 +97,32 @@ class RedemptionActions:
                 payload.event.redemption_id,
             )
             self._notify_autofulfill_in_background(user, payload)
+
+    async def disable_reward(self, user: User, reward_id: str | UUID) -> None:
+        """Деактивировать награду на Twitch — зрители больше не могут её выкупить.
+
+        Вызывается, когда фича за наградой отключена (у мемкоинов — нет OAuth-токена
+        Memealerts): иначе каждый новый выкуп отбивался бы возвратом баллов. Стример
+        может включить награду снова — первый же выкуп вернёт её сюда.
+        Сбой не пробрасывается: выкуп к этому моменту уже отменён, следующий выкуп
+        повторит попытку.
+        """
+        try:
+            await self._twitch.disable_reward(user, reward_id)
+        except TwitchResourceNotFound:
+            # Награда уже удалена на стороне Twitch — деактивировать нечего.
+            logger.warning(
+                "Награда не найдена на Twitch, деактивация пропущена: reward=%s user_id=%s",
+                reward_id,
+                user.twitch_id,
+            )
+            return
+        except Exception:
+            logger.error(
+                "Не удалось деактивировать награду: reward=%s user_id=%s", reward_id, user.twitch_id, exc_info=True
+            )
+            return
+        logger.info("Награда деактивирована: reward=%s user_id=%s", reward_id, user.twitch_id)
 
     def _notify_autofulfill_in_background(self, user: User, payload: PointRewardRedemptionWebhookSchema) -> None:
         reward_id = payload.subscription.condition.reward_id

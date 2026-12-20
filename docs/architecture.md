@@ -62,8 +62,8 @@ EventSub `channel.chat.message` → `routers/api/twitch_eventsub.py` (прове
   → бан-гейт по фиче награды → общий контракт ошибок `RewardRedemptionProcessingError`),
   обработчики фич — в реестре `REWARD_HANDLERS` (мемкоины, ИИ-стикер, TTS; последний,
   `OverlayReward`, подходит под любую награду и уходит в SSE `reward`). Общие для
-  обработчиков зависимости — `RewardDeps`, отмена/подтверждение выкупа в Twitch —
-  `RedemptionActions`. Новый вид награды = класс `RewardHandler` + провайдер в
+  обработчиков зависимости — `RewardDeps`, отмена/подтверждение выкупа в Twitch и
+  деактивация награды — `RedemptionActions`. Новый вид награды = класс `RewardHandler` + провайдер в
   контейнере (тот же порядок, что в реестре — проверяет
   `test_eventsub_rewards.py::TestRegistry`), существующие обработчики не правятся.
 

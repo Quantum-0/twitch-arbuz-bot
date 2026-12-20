@@ -168,7 +168,6 @@ def _panel(base_url: str) -> dict[str, Any]:
         "user": user,
         "settings": user.settings,
         "memealerts": {
-            "enabled": True,
             "enabled_v2": True,
             "coins_for_reward": 10,
             "currency": ["мемкоина", "мемкоин", "мемкоинов", "мемкоины"],

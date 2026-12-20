@@ -15,10 +15,6 @@ class TestUser(HttpUser):
     #   self.client.get("/")
     #
     # @task
-    # def test04(self):
-    #   self.client.get("/memealerts-tutorial")
-    #
-    # @task
     # def test05(self):
     #   self.client.get("/kinda_roadmap")
     #

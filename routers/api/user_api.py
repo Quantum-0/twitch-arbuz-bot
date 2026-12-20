@@ -9,9 +9,6 @@ import sqlalchemy as sa
 from dependency_injector.wiring import Provide, inject
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Security, UploadFile
 from httpx import HTTPStatusError
-from jwt import DecodeError
-from memealerts.types.exceptions import MATokenExpiredError
-from memealerts.types.models import Current
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 from starlette.responses import JSONResponse
@@ -50,7 +47,6 @@ from schemas.api import (
 )
 from schemas.enums import FileStorageDir
 from services.cache import Cache
-from services.memes import MemealertsService
 from services.moderation import ModerationService
 from services.riot_integration import RiotIntegrationService
 from services.s3 import FileStorage
@@ -60,7 +56,6 @@ from services.twitch_token_service import TwitchTokenExpiredError
 from twitch.chat.bot import ChatBot
 from twitch.client.twitch import Twitch
 from utils.enums import SSEChannel
-from utils.memes import token_expires_in_days
 from utils.reference_moderation import ensure_reference_upload_allowed, is_reference_admin
 from utils.stickers_query import build_stickers_query, serialize_sticker_rows
 from utils.tts import ensure_tts_settings
@@ -263,132 +258,6 @@ async def update_memealert_coins(
         },
         200,
     )
-
-
-async def _authorize_memealerts(
-    raw_token: str | None, memealerts: MemealertsService
-) -> tuple[str, Current] | JSONResponse:
-    if not raw_token:
-        return JSONResponse({"title": "Ошибка", "message": "Ключ не передан."}, 422)
-    token = raw_token.strip().replace("Bearer", "").strip()
-    try:
-        await token_expires_in_days(token)
-    except (MATokenExpiredError, DecodeError):
-        return JSONResponse(
-            {
-                "title": "Невалидный токен",
-                "message": "Токен, который вы используете - не является валидным. Попробуйте скопировать токен заново.",
-            },
-            400,
-        )
-    try:
-        return token, await memealerts.get_current(token)
-    except Exception:
-        logger.warning("Error authorization on MA", exc_info=True)
-        return JSONResponse(
-            {
-                "title": "Ошибка",
-                "message": "Ошибка авторизации пользователя через токен.\nПроверьте корректность скопированного токена.\nЕсли не помогает - попробуйте переавторизоваться на мемалёртсе.",
-            },
-            400,
-        )
-
-
-async def _sync_memealerts_channel_settings(
-    user: User, memealerts_user: Current, memealerts_token: str, memealerts: MemealertsService
-) -> None:
-    channel = memealerts_user.channel
-    if not channel:
-        return
-    user.settings.memealerts_link = channel.unique_link  # type: ignore[assignment]
-    if channel.currency_name_declensions:
-        # Пишем только автоматические ma_*-поля: пользовательские override не трогаем.
-        user.memealerts.ma_memecoin_name_genitive = channel.currency_name_declensions.genitive  # 2 мемкоина
-        user.memealerts.ma_memecoin_name_accusative = channel.currency_name_declensions.accusative  # 1 мемкоин
-        if channel.currency_name_declensions.multiple:
-            user.memealerts.ma_memecoin_name_genitive_multiple = (
-                channel.currency_name_declensions.multiple.genitive
-            )  # 5 мемкоинов
-            user.memealerts.ma_memecoin_name_accusative_multiple = (
-                channel.currency_name_declensions.multiple.accusative
-            )  # Получить мемкоины
-
-    if channel.disable_stickers is True:
-        try:
-            await memealerts.enable_stickers(memealerts_token)
-        except Exception:
-            logger.warning("Failed to enable stickers on Memealerts", exc_info=True)
-    if channel.welcome_bonus_enabled is False:
-        try:
-            await memealerts.enable_welcome_bonus(memealerts_token)
-        except Exception:
-            logger.warning("Failed to enable welcome bonus on Memealerts", exc_info=True)
-
-
-@router.post("/memealerts", deprecated=True)
-@inject
-async def setup_memealert(
-    db: Annotated[AsyncSession, Depends(get_db)],
-    twitch: Annotated[Twitch, Depends(Provide[Container.twitch])],
-    memealerts: Annotated[MemealertsService, Depends(Provide[Container.memealerts])],
-    user: Annotated[User, Security(user_auth)],
-    enable: Annotated[bool, Query()],
-    memealerts_token: Annotated[str | None, Form(alias="key")] = None,
-    refresh: Annotated[bool, Query()] = False,
-):
-    reward_id = user.memealerts.memealerts_reward
-
-    if not refresh and enable == bool(reward_id):
-        return JSONResponse(
-            {
-                "title": "Без изменений",
-                "message": f"Уже {'включено' if enable else 'выключено'}.",
-            },
-            208,
-        )
-
-    if enable:
-        authorized = await _authorize_memealerts(memealerts_token, memealerts)
-        if isinstance(authorized, JSONResponse):
-            return authorized
-        memealerts_token, memealerts_user = authorized
-        await _sync_memealerts_channel_settings(user, memealerts_user, memealerts_token, memealerts)
-
-        if refresh:
-            user.memealerts.memealerts_token = memealerts_token
-            await db.commit()
-            await db.refresh(user.memealerts)
-            return JSONResponse({"title": "Успешно", "message": "Токен обновлён."}, 200)
-
-        # TODO: валидируем токен, получаем ссылку, достаём из мемалёртса названия коинов
-        #  записываем их в бд чтоб при выдаче награды говорить что начислины не коины а {название}
-        #  включаем мемы и приветственный бонус, если они выключены (обязательно подписать это в окне в панели управления)
-        #  ссылку сохраняем в пользователя, чтоб можно было потом ему ссылку указать в профиле
-        #  а как обновлять старые? можно при получении коинов делать в фоне о.о
-        reward = await _create_reward_or_response(
-            twitch,
-            user,
-            f"Получить {user.memealerts.memecoin_name_accusative_multiple or 'Мемкоины'}",
-            1000,
-            "Награда начисляется автомагически. В комментарии к награде обязательно укажи свой полный ник или ID на Memealerts. ОБЯЗАТЕЛЬНО заберите приветственный бонус.",
-        )
-        if isinstance(reward, JSONResponse):
-            return reward
-
-        user.memealerts.memealerts_reward = UUID(reward.id)
-        user.memealerts.memealerts_token = memealerts_token
-        await db.commit()
-        await db.refresh(user.memealerts)
-        await twitch.subscribe_reward(user, reward.id)
-        return JSONResponse({"title": "Успешно", "message": "Награда создана."}, 201)
-
-    error = await _delete_reward_or_response(twitch, user, reward_id)
-    if error is not None:
-        return error
-    user.memealerts.memealerts_reward = None
-    await db.commit()
-    await db.refresh(user.memealerts)
-    return JSONResponse({"title": "Успешно", "message": "Награда удалена."}, 200)
 
 
 async def _check_existing_ai_sticker_reward(db: AsyncSession, twitch: Twitch, user: User) -> JSONResponse | None:

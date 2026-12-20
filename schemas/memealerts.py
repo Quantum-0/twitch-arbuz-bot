@@ -1,8 +1,17 @@
 from datetime import datetime
 from typing import Annotated, Literal
 
-from memealerts.types.user_id import UserID
-from pydantic import AnyHttpUrl, BaseModel, Field, NonNegativeFloat, NonNegativeInt, StringConstraints
+from pydantic import AnyHttpUrl, BaseModel, Field, NonNegativeFloat, NonNegativeInt, RootModel, StringConstraints
+
+
+class UserID(RootModel[Annotated[str, StringConstraints(pattern="^[0-9a-f]{24}$")]]):
+    """Идентификатор пользователя Memealerts — 24 hex-символа."""
+
+    def __init__(self, user_id: str) -> None:
+        super().__init__(user_id)
+
+    def __str__(self) -> str:
+        return self.root
 
 
 class MACurrencyNameDeclensionsMultiple(BaseModel):

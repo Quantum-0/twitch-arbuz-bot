@@ -103,9 +103,7 @@ async def test_ban_gate_checks_feature_of_the_reward(user, reward_id, feature, b
 async def test_redemption_dispatches_to_memealerts():
     rig = build_rewards()
     user = build_user(
-        memealerts=SimpleNamespace(
-            memealerts_reward="rew-m", access_token="v2-token", memealerts_token=None, coins_for_reward=2
-        )
+        memealerts=SimpleNamespace(memealerts_reward="rew-m", access_token="v2-token", coins_for_reward=2)
     )
 
     await rig.dispatcher.dispatch(user, redemption_payload("rew-m"))

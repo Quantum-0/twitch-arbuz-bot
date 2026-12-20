@@ -1,7 +1,7 @@
 # ruff: noqa: S101
 
-"""Награда «мемкоины» (services/eventsub/rewards/memealerts.py): начисление через Memealerts
-(v2 с фолбэком на v1), история покупок и таблица ошибок «исключение → (код, лог, ответ в чат)»."""
+"""Награда «мемкоины» (services/eventsub/rewards/memealerts.py): начисление через Memealerts,
+история покупок, таблица ошибок «исключение → (код, лог, ответ в чат)» и сценарий «нет токена»."""
 
 import logging
 from types import SimpleNamespace
@@ -9,7 +9,7 @@ from typing import Any
 from uuid import UUID
 
 import pytest
-from memealerts.types.exceptions import MAUserNotFoundError
+from twitchAPI.type import TwitchResourceNotFound
 
 from exceptions import (
     MADuplicateUserError,
@@ -18,33 +18,45 @@ from exceptions import (
     MANoToken,
     MANotSupporterError,
     MATokenExpiredError,
-    MATokenInvalidError,
     MAUnavailableError,
+    MAUserNotFoundError,
 )
 from schemas.api import StatsType
 from schemas.enums import MemealertsDepositError, MemealertsDepositStatus
-from services.eventsub.rewards.memealerts import MEMEALERTS_V1_MIGRATION_MESSAGE
-from tests.unit.fixtures.eventsub import FakeStatistics, build_rewards, make_db_factory
+from services.eventsub.rewards.memealerts import DISCONNECTED_REPLY
+from tests.unit.fixtures.eventsub import (
+    FakeStatistics,
+    build_rewards,
+    make_db_factory,
+    make_fresh_db_factory,
+)
 
 REDEMPTION_ID = UUID("11111111-1111-1111-1111-111111111111")
 UNEXPECTED_REPLY = "Непредвиденная ошибка начисления мемкоинов! О.О Баллы возвращены!"
+RECONNECT_REPLY = "Ошибка авторизации MemeAlerts. @streamer, переподключи интеграцию в панели управления ботом."
 
 
 def build_user() -> SimpleNamespace:
     return SimpleNamespace(
-        id=1000,  # выше порога уведомления о миграции v1 → v2
+        id=1000,
         twitch_id="123",
         login_name="streamer",
         memealerts=SimpleNamespace(
             memealerts_reward="reward",
             access_token="oauth-token",
-            memealerts_token="legacy-token",
             coins_for_reward=2,
             memecoin_name_accusative=None,
             memecoin_name_genitive=None,
             memecoin_name_genitive_multiple=None,
         ),
     )
+
+
+def no_token_user() -> SimpleNamespace:
+    """Стример с настроенной наградой, но без OAuth-токена Memealerts."""
+    user = build_user()
+    user.memealerts.access_token = None
+    return user
 
 
 def build_payload() -> SimpleNamespace:
@@ -73,6 +85,15 @@ def build(marker_id: int | None = 7) -> tuple[Any, list[Any], Any, SimpleNamespa
 def outcome(sessions: list[Any]) -> dict[str, Any]:
     """Параметры UPDATE истории покупок (фиксация исхода)."""
     return sessions[1].executed[0].compile().params
+
+
+def record(order: list[str], name: str):
+    """Побочный эффект мока: записать ``name`` в ``order`` (порядок побочных эффектов)."""
+
+    async def side_effect(*_: Any) -> None:
+        order.append(name)
+
+    return side_effect
 
 
 # ── История покупок: дедуп-маркер и исход ───────────────────────────────────
@@ -138,6 +159,7 @@ async def test_success_records_deposit() -> None:
     await rig.dispatcher.dispatch(user, build_payload())
 
     rig.twitch.fulfill_redemption.assert_awaited_once()
+    rig.twitch.disable_reward.assert_not_awaited()  # награду гасим только без OAuth-токена
     assert len(sessions) == 2  # маркер + фиксация исхода
     assert outcome(sessions)["status"] == MemealertsDepositStatus.SUCCEEDED.value
     assert outcome(sessions)["error"] is None
@@ -184,65 +206,126 @@ async def test_success_status_survives_fulfill_failure() -> None:
     assert outcome(sessions)["error"] is None
 
 
-# ── v1 / v2 ─────────────────────────────────────────────────────────────────
+# ── Ошибки получателя и авторизации ─────────────────────────────────────────
 
 
-async def test_v1_path_records_deposit() -> None:
-    rig, sessions, _, user = build()
-    user.memealerts.access_token = None
-
-    await rig.dispatcher.dispatch(user, build_payload())
-
-    rig.memealerts.give_bonus.assert_awaited_once()
-    rig.memealerts_v2.give_bonus.assert_not_awaited()
-    assert outcome(sessions)["status"] == MemealertsDepositStatus.SUCCEEDED.value
-
-
-async def test_v2_business_error_does_not_fallback_to_v1() -> None:
+async def test_business_error_keeps_its_meaning() -> None:
+    # Ошибка получателя не маскируется под проблему с токеном.
     rig = build_rewards()
     rig.memealerts_v2.give_bonus.side_effect = MAUserNotFoundError
 
     await rig.dispatcher.dispatch(build_user(), build_payload())
 
-    rig.memealerts.give_bonus.assert_not_awaited()
     rig.twitch.cancel_redemption.assert_awaited_once()
     message = rig.chat.send_message.await_args.args[1]
     assert "не найден" in message
     assert "токен" not in message.lower()
+    rig.twitch.disable_reward.assert_not_awaited()
 
 
-async def test_v2_token_error_falls_back_to_v1() -> None:
+@pytest.mark.parametrize("exc", [MAInvalidTokenError, MAInvalidScopeError])
+async def test_auth_error_asks_to_reconnect_and_keeps_reward(exc: Exception) -> None:
+    """Токен есть, но негоден: награду не гасим — после переподключения она продолжит работать.
+    Отозванный токен удаляется сам, и следующий выкуп уже попадёт в сценарий «нет токена»."""
     rig = build_rewards()
-    rig.memealerts_v2.give_bonus.side_effect = MAInvalidTokenError
-    rig.memealerts.give_bonus.return_value = True
-
-    await rig.dispatcher.dispatch(build_user(), build_payload())
-
-    rig.memealerts.give_bonus.assert_awaited_once()
-    rig.twitch.fulfill_redemption.assert_awaited_once()
-    rig.twitch.cancel_redemption.assert_not_awaited()
-
-
-async def test_v1_streamer_gets_migration_message() -> None:
-    rig = build_rewards()
+    rig.memealerts_v2.give_bonus.side_effect = exc
     user = build_user()
-    user.id = 10
-    user.memealerts.access_token = None
 
     await rig.dispatcher.dispatch(user, build_payload())
 
-    messages = [call.args[1] for call in rig.chat.send_message.await_args_list]
-    assert messages[-1] == MEMEALERTS_V1_MIGRATION_MESSAGE
+    rig.twitch.cancel_redemption.assert_awaited_once()
+    rig.chat.send_message.assert_awaited_once_with(user, RECONNECT_REPLY)
+    rig.twitch.disable_reward.assert_not_awaited()
 
 
-async def test_v2_streamer_gets_no_migration_message() -> None:
-    rig = build_rewards()
-    user = build_user()
-    user.id = 10
+@pytest.mark.parametrize(
+    ("exc", "error"),
+    [
+        (MATokenExpiredError, MemealertsDepositError.TOKEN_EXPIRED),
+        (MAInvalidTokenError, MemealertsDepositError.TOKEN_INVALID),
+    ],
+)
+async def test_token_errors_record_reason(exc: Exception, error: MemealertsDepositError) -> None:
+    rig, sessions, _, user = build()
+    rig.memealerts_v2.give_bonus.side_effect = exc
 
     await rig.dispatcher.dispatch(user, build_payload())
 
-    assert all(call.args[1] != MEMEALERTS_V1_MIGRATION_MESSAGE for call in rig.chat.send_message.await_args_list)
+    rig.twitch.cancel_redemption.assert_awaited_once()
+    rig.twitch.disable_reward.assert_not_awaited()
+    assert outcome(sessions)["status"] == MemealertsDepositStatus.FAILED.value
+    assert outcome(sessions)["error"] == error.value
+
+
+# ── Нет OAuth-токена: сообщение в чат и деактивация награды ─────────────────
+
+
+async def test_no_token_cancels_notifies_and_disables_reward() -> None:
+    """Интеграция не подключена: стример получает указание, баллы возвращаются, награда гаснет."""
+    rig, sessions, statistics, _ = build()
+    rig.memealerts_auth.get_token_of_user.side_effect = MANoToken
+    user = no_token_user()
+    order: list[str] = []
+    rig.chat.send_message.side_effect = record(order, "message")
+    rig.twitch.cancel_redemption.side_effect = record(order, "cancel")
+    rig.twitch.disable_reward.side_effect = record(order, "disable")
+
+    await rig.dispatcher.dispatch(user, build_payload())
+
+    assert order == ["message", "cancel", "disable"]
+    rig.chat.send_message.assert_awaited_once_with(user, DISCONNECTED_REPLY)
+    rig.twitch.disable_reward.assert_awaited_once_with(user, "reward")
+    rig.memealerts_v2.give_bonus.assert_not_awaited()
+    rig.twitch.fulfill_redemption.assert_not_awaited()
+    assert outcome(sessions)["status"] == MemealertsDepositStatus.FAILED.value
+    assert outcome(sessions)["error"] == MemealertsDepositError.TOKEN_INVALID.value
+    assert ("reward_memecoins", "failed") in statistics.calls
+
+
+async def test_no_token_reenabled_reward_is_disabled_again() -> None:
+    """Стример включил награду вручную: новый выкуп гасит её снова, пока не переподключит интеграцию."""
+    rig = build_rewards(db_session_factory=make_fresh_db_factory())
+    rig.memealerts_auth.get_token_of_user.side_effect = MANoToken
+    await rig.dispatcher.dispatch(no_token_user(), build_payload())
+    payload = build_payload()
+    payload.event.redemption_id = UUID("22222222-2222-2222-2222-222222222222")
+
+    await rig.dispatcher.dispatch(no_token_user(), payload)
+
+    assert rig.twitch.disable_reward.await_count == 2
+    assert rig.chat.send_message.await_count == 2
+
+
+async def test_no_token_disable_failure_keeps_cancellation(caplog: pytest.LogCaptureFixture) -> None:
+    rig, sessions, _, _ = build()
+    rig.memealerts_auth.get_token_of_user.side_effect = MANoToken
+    rig.twitch.disable_reward.side_effect = RuntimeError("twitch down")
+
+    with caplog.at_level(logging.ERROR, logger="services.eventsub.rewards.base"):
+        await rig.dispatcher.dispatch(no_token_user(), build_payload())
+
+    rig.twitch.cancel_redemption.assert_awaited_once()
+    rig.chat.send_message.assert_awaited_once()
+    assert outcome(sessions)["error"] == MemealertsDepositError.TOKEN_INVALID.value
+    # Сбой деактивации — ошибка с трейсбеком (уходит в GlitchTip), не проглоченная молча.
+    assert [record for record in caplog.records if record.exc_info]
+
+
+async def test_no_token_reward_already_deleted_on_twitch(caplog: pytest.LogCaptureFixture) -> None:
+    rig, sessions, _, _ = build()
+    rig.memealerts_auth.get_token_of_user.side_effect = MANoToken
+    rig.twitch.disable_reward.side_effect = TwitchResourceNotFound("Reward not found")
+
+    with caplog.at_level(logging.WARNING, logger="services.eventsub.rewards.base"):
+        await rig.dispatcher.dispatch(no_token_user(), build_payload())
+
+    rig.twitch.cancel_redemption.assert_awaited_once()
+    assert outcome(sessions)["error"] == MemealertsDepositError.TOKEN_INVALID.value
+    # Награды на Twitch нет — гасить нечего, это не ошибка.
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
+
+
+# ── Сообщение об успехе ─────────────────────────────────────────────────────
 
 
 @pytest.mark.parametrize(
@@ -314,24 +397,12 @@ async def test_chat_failure_after_crediting_falls_back_to_plain_message() -> Non
         (
             MATokenExpiredError,
             MemealertsDepositError.TOKEN_EXPIRED,
-            "Ошибка начисления мемкоинов. @streamer, истёк срок действия токена. Пожалуйста, обновите токен в панели "
-            "управления ботом.",
+            "Ошибка начисления мемкоинов. @streamer, истёк срок действия токена. Пожалуйста, переподключите "
+            "интеграцию в панели управления ботом.",
         ),
-        (
-            MATokenInvalidError,
-            MemealertsDepositError.TOKEN_INVALID,
-            "Ошибка начисления мемкоинов: Memealerts не принял установленный токен.",
-        ),
-        (
-            MAInvalidTokenError,
-            MemealertsDepositError.TOKEN_INVALID,
-            "Ошибка авторизации MemeAlerts. @streamer, переподключи интеграцию в панели управления ботом.",
-        ),
-        (
-            MAInvalidScopeError,
-            MemealertsDepositError.TOKEN_INVALID,
-            "Ошибка авторизации MemeAlerts. @streamer, переподключи интеграцию в панели управления ботом.",
-        ),
+        (MAInvalidTokenError, MemealertsDepositError.TOKEN_INVALID, RECONNECT_REPLY),
+        (MAInvalidScopeError, MemealertsDepositError.TOKEN_INVALID, RECONNECT_REPLY),
+        (MANoToken, MemealertsDepositError.TOKEN_INVALID, DISCONNECTED_REPLY),
     ],
 )
 async def test_known_error_is_reported_and_cancelled(
@@ -339,8 +410,6 @@ async def test_known_error_is_reported_and_cancelled(
 ) -> None:
     rig, sessions, statistics, user = build()
     rig.memealerts_v2.give_bonus.side_effect = exc
-    # Ошибки авторизации v2 при живом v1-токене уходят в фолбэк, а не в таблицу.
-    user.memealerts.memealerts_token = None
     with caplog.at_level(logging.WARNING, logger="services.eventsub.rewards.memealerts"):
         await rig.dispatcher.dispatch(user, build_payload())
 
@@ -358,21 +427,18 @@ async def test_known_error_is_reported_and_cancelled(
     ("exc", "error"),
     [
         (MAUnavailableError, MemealertsDepositError.MA_UNAVAILABLE),
-        (MANoToken, MemealertsDepositError.TOKEN_INVALID),
-        (MATokenInvalidError, MemealertsDepositError.TOKEN_INVALID),
         (RuntimeError("boom"), MemealertsDepositError.UNEXPECTED),
     ],
 )
-async def test_v2_errors_record_reason(exc: Exception, error: MemealertsDepositError) -> None:
-    """Ошибки v2-потока без v1-токена (re-raise из фолбэка) и непредвиденные."""
+async def test_other_errors_record_reason(exc: Exception, error: MemealertsDepositError) -> None:
+    """Недоступный API и непредвиденные ошибки: исход в истории — своя причина."""
     rig, sessions, _, user = build()
     rig.memealerts_v2.give_bonus.side_effect = exc
-    user.memealerts.memealerts_token = None
 
     await rig.dispatcher.dispatch(user, build_payload())
 
     rig.twitch.cancel_redemption.assert_awaited_once()
-    rig.memealerts.give_bonus.assert_not_awaited()
+    rig.twitch.disable_reward.assert_not_awaited()
     assert outcome(sessions)["status"] == MemealertsDepositStatus.FAILED.value
     assert outcome(sessions)["error"] == error.value
 
@@ -385,28 +451,6 @@ async def test_unexpected_error_is_logged_with_traceback(caplog: pytest.LogCaptu
 
     assert rig.chat.send_message.await_args.args[1] == UNEXPECTED_REPLY
     assert [record for record in caplog.records if record.exc_info]
-
-
-@pytest.mark.parametrize(
-    ("exc", "error"),
-    [
-        (MATokenExpiredError, MemealertsDepositError.TOKEN_EXPIRED),
-        (MAInvalidTokenError, MemealertsDepositError.TOKEN_INVALID),
-    ],
-)
-async def test_v2_fallback_errors_without_v1_token_record_reason(exc: Exception, error: MemealertsDepositError) -> None:
-    # Эти ошибки входят в MEMEALERTS_V2_FALLBACK_ERRORS: при живом v1-токене
-    # уходит в фолбэк; исход провала проверяем без v1-токена (re-raise).
-    rig, sessions, _, user = build()
-    rig.memealerts_v2.give_bonus.side_effect = exc
-    user.memealerts.memealerts_token = None
-
-    await rig.dispatcher.dispatch(user, build_payload())
-
-    rig.memealerts.give_bonus.assert_not_awaited()
-    rig.twitch.cancel_redemption.assert_awaited_once()
-    assert outcome(sessions)["status"] == MemealertsDepositStatus.FAILED.value
-    assert outcome(sessions)["error"] == error.value
 
 
 async def test_received_counts_unique_redemptions_only() -> None:

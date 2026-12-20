@@ -328,9 +328,6 @@ class MemealertsSettings(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     user_id: Mapped[int] = mapped_column(Integer, ForeignKey("twitch_bot_users.id", ondelete="CASCADE"), nullable=False)
     memealerts_reward: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, default=None)
-    _memealerts_token: Mapped[str | None] = mapped_column(
-        "memealerts_token", String, nullable=True
-    )  # deprecated: v1 fallback
     coins_for_reward: Mapped[int] = mapped_column(
         "coins_for_reward", Integer, nullable=False, server_default="2", default=2
     )
@@ -392,14 +389,6 @@ class MemealertsSettings(Base):
     token_scopes: Mapped[str | None] = mapped_column("token_scopes", String, nullable=True, default=None)
 
     user: Mapped["User"] = relationship("User", back_populates="memealerts")
-
-    @property
-    def memealerts_token(self) -> str:
-        return decrypt_value(self._memealerts_token)  # type: ignore
-
-    @memealerts_token.setter
-    def memealerts_token(self, value: str) -> None:
-        self._memealerts_token = encrypt_value(value)  # type: ignore
 
 
 class MemealertsSupporters(Base):

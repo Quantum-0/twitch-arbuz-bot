@@ -14,18 +14,13 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
-from jwt import DecodeError
-from memealerts.types.exceptions import MATokenExpiredError
 from redis.exceptions import RedisError
-from twitchAPI.type import TwitchAPIException, TwitchResourceNotFound
 
 from main import app
-from routers.api import user_api
 from routers.api.user_api import (
     get_not_shown_sticker_id,
     install_heat,
     setup_ai_stickers,
-    setup_memealert,
     setup_tts,
     slovotron_restart,
     slovotron_tip,
@@ -279,7 +274,7 @@ async def test_update_settings_shoutout_disabled_unsubscribes(client, user_auth_
     twitch.unsubscribe_raid.assert_awaited_once()
 
 
-# ── memealerts: coins + deprecated setup ──────────────────────────────────
+# ── memealerts: coins ──────────────────────────────────────────────────────
 
 
 async def test_update_memealerts_coins(client, user_auth_mock, test_user, db_session):
@@ -295,116 +290,11 @@ async def test_memealerts_coins_validation(client, user_auth_mock):
     assert resp.status_code == 422
 
 
-async def test_setup_memealert_no_change(client, user_auth_mock, test_user, db_session):
-    test_user.memealerts.memealerts_reward = uuid.uuid4()
-    await db_session.commit()
-
-    resp = await client.post("/api/user/memealerts", params={"enable": "true"})
-
-    assert resp.status_code == 208
-
-
-async def test_setup_memealert_missing_key(client, user_auth_mock, test_user):
-    resp = await client.post("/api/user/memealerts", params={"enable": "true"})
-
-    assert resp.status_code == 422
-
-
-async def test_setup_memealert_invalid_jwt(client, user_auth_mock, test_user, monkeypatch):
-    monkeypatch.setattr(user_api, "token_expires_in_days", AsyncMock(side_effect=DecodeError))
-
-    resp = await client.post("/api/user/memealerts", params={"enable": "true"}, data={"key": "garbage"})
-
-    assert resp.status_code == 400
-    assert "не является валидным" in resp.json()["message"]
-
-
-async def test_setup_memealert_expired_token(client, user_auth_mock, test_user, monkeypatch):
-    monkeypatch.setattr(user_api, "token_expires_in_days", AsyncMock(side_effect=MATokenExpiredError))
-
+async def test_legacy_token_setup_route_is_gone(client, user_auth_mock):
+    """Ручная интеграция по личному токену удалена: под этим путём остался только v2 (DELETE)."""
     resp = await client.post("/api/user/memealerts", params={"enable": "true"}, data={"key": "tok"})
 
-    assert resp.status_code == 400
-
-
-async def test_setup_memealert_auth_error(client, user_auth_mock, test_user, monkeypatch):
-    monkeypatch.setattr(user_api, "token_expires_in_days", AsyncMock(return_value=5))
-    memealerts = Mock(get_current=AsyncMock(side_effect=RuntimeError))
-    twitch = fake_twitch()
-
-    with provide_overrides(setup_memealert, {"twitch": twitch, "memealerts": memealerts}):
-        resp = await client.post("/api/user/memealerts", params={"enable": "true"}, data={"key": "tok"})
-
-    assert resp.status_code == 400
-    twitch.create_reward.assert_not_awaited()
-
-
-async def test_setup_memealert_refresh_updates_token(client, user_auth_mock, test_user, db_session, monkeypatch):
-    monkeypatch.setattr(user_api, "token_expires_in_days", AsyncMock(return_value=5))
-    memealerts = Mock(get_current=AsyncMock(return_value=Mock(channel=None)))
-    twitch = fake_twitch()
-
-    with provide_overrides(setup_memealert, {"twitch": twitch, "memealerts": memealerts}):
-        resp = await client.post(
-            "/api/user/memealerts", params={"enable": "true", "refresh": "true"}, data={"key": "new-tok"}
-        )
-
-    assert resp.status_code == 200
-    await db_session.refresh(test_user.memealerts)
-    assert test_user.memealerts.memealerts_token == "new-tok"
-    twitch.create_reward.assert_not_awaited()
-
-
-async def test_setup_memealert_enable_creates_reward(client, user_auth_mock, test_user, db_session, monkeypatch):
-    monkeypatch.setattr(user_api, "token_expires_in_days", AsyncMock(return_value=5))
-    memealerts = Mock(get_current=AsyncMock(return_value=Mock(channel=None)))
-    twitch = fake_twitch()
-
-    with provide_overrides(setup_memealert, {"twitch": twitch, "memealerts": memealerts}):
-        resp = await client.post("/api/user/memealerts", params={"enable": "true"}, data={"key": "tok"})
-
-    assert resp.status_code == 201
-    await db_session.refresh(test_user.memealerts)
-    assert test_user.memealerts.memealerts_reward == uuid.UUID(twitch.create_reward.return_value.id)
-    twitch.subscribe_reward.assert_awaited_once()
-
-
-async def test_setup_memealert_duplicate_reward(client, user_auth_mock, test_user, monkeypatch):
-    monkeypatch.setattr(user_api, "token_expires_in_days", AsyncMock(return_value=5))
-    memealerts = Mock(get_current=AsyncMock(return_value=Mock(channel=None)))
-    twitch = fake_twitch(
-        create_reward=AsyncMock(side_effect=TwitchAPIException("CREATE_CUSTOM_REWARD_DUPLICATE_REWARD"))
-    )
-
-    with provide_overrides(setup_memealert, {"twitch": twitch, "memealerts": memealerts}):
-        resp = await client.post("/api/user/memealerts", params={"enable": "true"}, data={"key": "tok"})
-
-    assert resp.status_code == 400
-    assert "уже существует" in resp.json()["message"]
-
-
-async def test_setup_memealert_disable_deletes_reward(client, user_auth_mock, test_user, db_session):
-    test_user.memealerts.memealerts_reward = uuid.uuid4()
-    await db_session.commit()
-    twitch = fake_twitch()
-
-    with provide_overrides(setup_memealert, {"twitch": twitch}):
-        resp = await client.post("/api/user/memealerts", params={"enable": "false"})
-
-    assert resp.status_code == 200
-    await db_session.refresh(test_user.memealerts)
-    assert test_user.memealerts.memealerts_reward is None
-
-
-async def test_setup_memealert_disable_missing_reward_ok(client, user_auth_mock, test_user, db_session):
-    test_user.memealerts.memealerts_reward = uuid.uuid4()
-    await db_session.commit()
-    twitch = fake_twitch(delete_reward=AsyncMock(side_effect=TwitchResourceNotFound))
-
-    with provide_overrides(setup_memealert, {"twitch": twitch}):
-        resp = await client.post("/api/user/memealerts", params={"enable": "false"})
-
-    assert resp.status_code == 200
+    assert resp.status_code == 405
 
 
 # ── setup-ai-stickers ─────────────────────────────────────────────────────

@@ -12,10 +12,16 @@ from uuid import uuid4
 import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
-from memealerts.types.exceptions import MATokenExpiredError
 
 import routers.api.user.checks as checks_mod
-from exceptions import MAInvalidTokenError, MANoToken, MATokenRefreshError, MAUnavailableError, MAValidationRespError
+from exceptions import (
+    MAInvalidTokenError,
+    MANoToken,
+    MATokenExpiredError,
+    MATokenRefreshError,
+    MAUnavailableError,
+    MAValidationRespError,
+)
 from main import app
 from schemas.memealerts import MAChannel, MAUserInfo
 from services.twitch_token_service import TwitchTokenExpiredError

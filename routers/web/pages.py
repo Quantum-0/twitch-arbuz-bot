@@ -114,7 +114,6 @@ async def _panel_context(request: Request, db: AsyncSession, user: User) -> dict
         "user": user,
         "settings": user.settings,
         "memealerts": {
-            "enabled": user.memealerts.memealerts_reward is not None,
             "coins_for_reward": user.memealerts.coins_for_reward,
             "enabled_v2": user.memealerts.access_token is not None,
             # Склонения названия валюты канала Memealerts (только отображение).
@@ -1407,6 +1406,11 @@ async def roadmap_page(
                     "date": "Декабрь 2026",
                     "text": "Клипы и яркие моменты в Telegram (закрытая бета): исправлена автозагрузка ярких моментов, "
                     "информативные посты с кнопками, выбор ориентации видео, история загрузки клипов.",
+                },
+                {
+                    "date": "Декабрь 2026",
+                    "text": "Переход на Memealerts API v2 завершён: старая интеграция по токену отключена. "
+                    "Награда на мемкоины без подключённой интеграции отключается автоматически.",
                 },
             ],
             "todos": [

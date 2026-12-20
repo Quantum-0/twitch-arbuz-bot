@@ -2438,27 +2438,6 @@ files = [
 ]
 
 [[package]]
-name = "memealerts"
-version = "1.2.0"
-description = "Memealerts async/sync client"
-optional = false
-python-versions = ">=3.11"
-groups = ["main"]
-files = [
-    {file = "memealerts-1.2.0-py3-none-any.whl", hash = "sha256:e5d3ccce4e29fc60648cfdffab6e0c73968da4a79ad2c78164e4a4caf38b4914"},
-    {file = "memealerts-1.2.0.tar.gz", hash = "sha256:983eedebcdfda8be25d51f5d1b3fc3689d592a45849439c13aa089502bb25a88"},
-]
-
-[package.dependencies]
-httpx = ">=0.28.1"
-pydantic = ">=2.11.7"
-pyjwt = ">=2.10.1"
-requests = ">=2.32.4"
-
-[package.extras]
-test = ["pre-commit (==4.2.0)", "pytest-env (==1.1.5)", "ruff (==4.2.0)"]
-
-[[package]]
 name = "multidict"
 version = "6.7.1"
 description = "multidict implementation"
@@ -5796,4 +5775,4 @@ type = ["pytest-mypy (>=1.0.1) ; platform_python_implementation != \"PyPy\""]
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.11"
-content-hash = "d3e67c1b4cf8db105baac3081061f2b00e353ee33374e081b61689e2d48f2a4a"
+content-hash = "b3db5881f27058ca69ca97ac246eb0837f5ee037cdce2ec9afaf62ea264b0526"

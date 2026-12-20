@@ -1,4 +1,4 @@
-"""Награда «мемкоины»: начисление через Memealerts (v2, фолбэк на v1) и история покупок."""
+"""Награда «мемкоины»: начисление через Memealerts (OAuth) и история покупок."""
 
 import logging
 from collections.abc import Callable
@@ -15,7 +15,6 @@ from exceptions import (
     MANoToken,
     MANotSupporterError,
     MATokenExpiredError,
-    MATokenInvalidError,
     MAUnavailableError,
     MAUserNotFoundError,
 )
@@ -24,25 +23,12 @@ from schemas.enums import BanFeature, MemealertsDepositError, MemealertsDepositS
 from schemas.twitch import PointRewardRedemptionWebhookSchema
 from services.eventsub.rewards.base import RewardDeps, RewardHandler
 from services.eventsub.rewards.deposits import finish_deposit, try_insert_deposit
-from services.memes import MemealertsService
 from services.memes_v2 import MemealertsOAuthService, MemealertsV2Service
 
 logger = logging.getLogger(__name__)
 
-# TODO: убрать после полного перехода пользователей на v2.
-# Порог user_id для поэтапного уведомления v1-пользователей о миграции на v2.
-# Постепенно увеличиваем, пока не покроем всех.
-MEMEALERTS_V1_MIGRATION_USER_ID_THRESHOLD = 500
-MEMEALERTS_V1_MIGRATION_MESSAGE = (
-    "Добрый день, многоувлажняемый стримлер. Текущая интеграция с мемкоинами по токену более неактуальна, "
-    "т.к. мы с коллегами из Memealerts договорились и сделали нативную интеграцию. "
-    "Вам необходимо зайти в панель управления ботом после стрима и подключить новую интеграцию, "
-    "иначе награда в скором времени перестанет работать. Мяу <3"
-)
-
-# Legacy v1 can only help when the streamer's v2 authorization is unusable.
-# Business/API errors must keep their original meaning instead of being masked by an old v1 token error.
-MEMEALERTS_V2_FALLBACK_ERRORS = (MAInvalidTokenError, MAInvalidScopeError, MANoToken, MATokenExpiredError)
+# У стримера нет OAuth-токена Memealerts: интеграция не подключена или отключена.
+DISCONNECTED_REPLY = "Интеграция с Memealerts отключена. Стример, зайди на сайт бота и переподключи интеграцию"
 
 
 @dataclass(frozen=True)
@@ -97,23 +83,25 @@ class MemealertsReward(RewardHandler):
                 MemealertsDepositError.TOKEN_EXPIRED,
                 "MA Token expired",
                 "Ошибка начисления мемкоинов. @{login}, истёк срок действия токена. "
-                "Пожалуйста, обновите токен в панели управления ботом.",
+                "Пожалуйста, переподключите интеграцию в панели управления ботом.",
             ),
         ),
         (
-            MATokenInvalidError,
-            _Failure(
-                MemealertsDepositError.TOKEN_INVALID,
-                "MA Token invalid",
-                "Ошибка начисления мемкоинов: Memealerts не принял установленный токен.",
-            ),
-        ),
-        (
-            (MAInvalidTokenError, MAInvalidScopeError, MANoToken),
+            (MAInvalidTokenError, MAInvalidScopeError),
             _Failure(
                 MemealertsDepositError.TOKEN_INVALID,
                 "MA v2 authorization is invalid",
                 "Ошибка авторизации MemeAlerts. @{login}, переподключи интеграцию в панели управления ботом.",
+            ),
+        ),
+        # Плюс деактивация награды на Twitch — см. handle: без токена интеграции
+        # каждый новый выкуп отбивался бы возвратом баллов.
+        (
+            MANoToken,
+            _Failure(
+                MemealertsDepositError.TOKEN_INVALID,
+                "MA integration is disconnected: no OAuth token for {login}",
+                DISCONNECTED_REPLY,
             ),
         ),
     )
@@ -123,13 +111,11 @@ class MemealertsReward(RewardHandler):
     def __init__(
         self,
         deps: RewardDeps,
-        memealerts: MemealertsService,
         memealerts_v2: MemealertsV2Service,
         memealerts_auth: MemealertsOAuthService,
         db_session_factory: Callable[[], AsyncSession],
     ) -> None:
         super().__init__(deps)
-        self._memealerts = memealerts
         self._memealerts_v2 = memealerts_v2
         self._memealerts_auth = memealerts_auth
         self._db_session_factory = db_session_factory
@@ -187,6 +173,8 @@ class MemealertsReward(RewardHandler):
             self._inc("failed", StatsType.REWARD_MEMECOINS)
             await self._chat.send_message(user, reply)
             await self._actions.cancel(user, payload)
+            if isinstance(exc, MANoToken):
+                await self._actions.disable_reward(user, payload.subscription.condition.reward_id)
         finally:
             # Единственный await в finally — UPDATE истории (свои try/except внутри).
             # При отмене задачи (CancelledError — BaseException) до UPDATE дело может
@@ -194,40 +182,20 @@ class MemealertsReward(RewardHandler):
             await finish_deposit(self._db_session_factory, deposit_id, status, error)
 
     async def _give_bonus(self, user: User, payload: PointRewardRedemptionWebhookSchema) -> bool:
-        """Начислить мемкоины зрителю; ``False`` — Memealerts не нашёл получателя."""
-        # Deprecated: keep the v1 path and v2-to-v1 fallback until all users migrate to v2.
-        # TODO: Remove the v1 branch, fallback, dependency, and legacy token after migration is complete.
-        if user.memealerts.access_token is None:
-            # Старый флоу
-            return await self._memealerts.give_bonus(
-                user.memealerts.memealerts_token,
-                user.login_name,
-                supporter=payload.event.user_input,
-                amount=user.memealerts.coins_for_reward,
-            )
+        """Начислить мемкоины зрителю; ``False`` — Memealerts не нашёл получателя.
 
-        # Новый флоу
-        try:
-            token = await self._memealerts_auth.get_token_of_user(user)
-            return await self._memealerts_v2.give_bonus(
-                ma_token=token,
-                streamer=user.login_name,
-                supporter=payload.event.user_input,
-                amount=user.memealerts.coins_for_reward,
-            )
-        except MEMEALERTS_V2_FALLBACK_ERRORS:
-            logger.warning("MemeAlerts v2 authorization failed; trying legacy v1 token", exc_info=True)
-            if not user.memealerts.memealerts_token:
-                raise
-            return await self._memealerts.give_bonus(
-                user.memealerts.memealerts_token,
-                user.login_name,
-                supporter=payload.event.user_input,
-                amount=user.memealerts.coins_for_reward,
-            )
+        Без OAuth-токена у стримера — ``MANoToken`` (строка в ``_FAILURES``).
+        """
+        token = await self._memealerts_auth.get_token_of_user(user)
+        return await self._memealerts_v2.give_bonus(
+            ma_token=token,
+            streamer=user.login_name,
+            supporter=payload.event.user_input,
+            amount=user.memealerts.coins_for_reward,
+        )
 
     async def _announce(self, user: User, payload: PointRewardRedemptionWebhookSchema) -> None:
-        """Сообщение в чат о начислении и напоминание v1-стримерам о миграции."""
+        """Сообщение в чат о начислении."""
         try:  # TODO: Проверить что работает, потом убрать
             msg = "Начислен"
             if user.memealerts.coins_for_reward % 10 == 1 and user.memealerts.coins_for_reward != 11:
@@ -243,15 +211,6 @@ class MemealertsReward(RewardHandler):
             await self._chat.send_message(user, msg)
         except Exception:
             await self._chat.send_message(user, f"Мемкоины для {payload.event.user_name} начислены :з")
-
-        # Deprecated v1: уведомляем стримера о необходимости миграции на v2.
-        # TODO: убрать после полного перехода пользователей на v2.
-        if (
-            user.memealerts.access_token is None
-            and user.memealerts.memealerts_token
-            and user.id <= MEMEALERTS_V1_MIGRATION_USER_ID_THRESHOLD
-        ):
-            await self._chat.send_message(user, MEMEALERTS_V1_MIGRATION_MESSAGE)
 
     def _failure(
         self,

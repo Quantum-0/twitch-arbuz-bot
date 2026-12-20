@@ -9,8 +9,6 @@ from typing import TYPE_CHECKING, Any, Generic, TypeVar
 import httpx
 import redis.asyncio as aioredis
 import sqlalchemy as sa
-from memealerts.types.exceptions import MAError, MATokenExpiredError, MAUserNotFoundError
-from memealerts.types.user_id import UserID
 from opentelemetry import trace
 from pydantic import BaseModel, PrivateAttr, ValidationError, computed_field, model_validator
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -21,17 +19,20 @@ from config import memealerts_scope, settings
 from database.models import MemealertsSettings, MemealertsSupporters, User
 from exceptions import (
     MADuplicateUserError,
+    MAError,
     MAInvalidScopeError,
     MAInvalidTokenError,
     MANoToken,
     MANotSupporterError,
     MARefreshTokenError,
+    MATokenExpiredError,
     MATokenRefreshError,
     MAUnavailableError,
+    MAUserNotFoundError,
     MAValidationRespError,
 )
 from schemas.api import BoolResponseSchema, StatsType
-from schemas.memealerts import MASupporter, MASupportersList, MAUserInfo
+from schemas.memealerts import MASupporter, MASupportersList, MAUserInfo, UserID
 
 if TYPE_CHECKING:
     from services.statistics import StatisticsService

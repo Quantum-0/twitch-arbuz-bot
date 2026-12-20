@@ -25,7 +25,6 @@ from services.eventsub.rewards import (
 )
 from services.eventsub.stream_events import StreamEventsService
 from services.image_resizer import ImageResizer
-from services.memes import MemealertsService
 from services.memes_v2 import MemealertsOAuthService, MemealertsV2Service
 from services.moderation import ModerationService
 from services.mqtt import MQTTClient
@@ -148,7 +147,6 @@ class Container(containers.DeclarativeContainer):
     telegram_gateway = providers.Singleton(TelegramGateway, mqtt=mqtt)
     sse_manager = providers.Singleton(SSEManager, statistics=statistics, redis=redis)
     ai = providers.Singleton(OpenAIClient, db_session_factory=db_session_factory, statistics=statistics)
-    memealerts = providers.Singleton(MemealertsService, db_session_factory=db_session_factory)  # deprecated!!!
     memealerts_auth = providers.Singleton(
         MemealertsOAuthService,
         db_session_factory=db_session_factory,
@@ -250,7 +248,6 @@ class Container(containers.DeclarativeContainer):
     memealerts_reward = providers.Singleton(
         MemealertsReward,
         deps=reward_deps,
-        memealerts=memealerts,
         memealerts_v2=memealerts_v2,
         memealerts_auth=memealerts_auth,
         db_session_factory=db_session_factory,

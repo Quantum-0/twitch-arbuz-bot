@@ -105,7 +105,7 @@ def build_user(**overrides) -> SimpleNamespace:
         twitch_id=BROADCASTER_ID,
         login_name="streamer",
         settings=SimpleNamespace(enable_shoutout_on_raid=False, ai_sticker_reward_id=None),
-        memealerts=SimpleNamespace(memealerts_reward=None, access_token=None, memealerts_token=None),
+        memealerts=SimpleNamespace(memealerts_reward=None, access_token=None),
         tts=SimpleNamespace(enabled=True, tts_reward_id=None, max_length=200, model="tts-1", read_username=False),
         telegram=SimpleNamespace(
             telegram_user_id=None, stickers_enabled=False, stickers_chat_id=None, stickers_mode="photo"
@@ -216,10 +216,9 @@ class RewardsRig:
     dispatcher: RewardDispatcher
     chat: SimpleNamespace  # send_message
     sse: SimpleNamespace  # has_clients / broadcast
-    twitch: SimpleNamespace  # cancel_redemption / fulfill_redemption / send_warning
+    twitch: SimpleNamespace  # cancel_redemption / fulfill_redemption / disable_reward / send_warning
     stickers: SimpleNamespace  # build_sticker
-    memealerts: SimpleNamespace  # give_bonus (v1)
-    memealerts_v2: SimpleNamespace  # give_bonus (v2)
+    memealerts_v2: SimpleNamespace  # give_bonus
     memealerts_auth: SimpleNamespace  # get_token_of_user
     moderation: SimpleNamespace  # validate
     mqtt: FakeMQTT  # публикация команд в Telegram
@@ -274,6 +273,15 @@ def make_db_factory(marker_id: int | None = 7) -> tuple[Any, list[_FakeSession]]
     return factory, sessions
 
 
+def make_fresh_db_factory() -> Any:
+    """Фабрика сессий для нескольких выкупов подряд: каждый получает свой дедуп-маркер.
+
+    ``make_db_factory`` выдаёт маркер только первому выкупу — для тестов повтора
+    («награду включили заново») это выглядело бы как дубль доставки.
+    """
+    return lambda: _FakeSession([_FakeResult(7)])
+
+
 def build_rewards(
     *,
     handle: AsyncMock | None = None,
@@ -293,7 +301,12 @@ def build_rewards(
 
     chat = SimpleNamespace(send_message=AsyncMock())
     sse = SimpleNamespace(has_clients=AsyncMock(return_value=False), broadcast=AsyncMock())
-    twitch = SimpleNamespace(cancel_redemption=AsyncMock(), fulfill_redemption=AsyncMock(), send_warning=AsyncMock())
+    twitch = SimpleNamespace(
+        cancel_redemption=AsyncMock(),
+        fulfill_redemption=AsyncMock(),
+        disable_reward=AsyncMock(),
+        send_warning=AsyncMock(),
+    )
     mqtt = FakeMQTT()
     actions = RedemptionActions(twitch, telegram=TelegramGateway(mqtt))
     deps = RewardDeps(chat=chat, sse=sse, actions=actions, statistics=statistics)
@@ -301,7 +314,6 @@ def build_rewards(
         moderation = SimpleNamespace(validate=lambda text: SimpleNamespace(is_banned=False, found_word=None))
 
     stickers = SimpleNamespace(build_sticker=AsyncMock(return_value="st-1"))
-    memealerts = SimpleNamespace(give_bonus=AsyncMock(return_value=True))
     memealerts_v2 = SimpleNamespace(give_bonus=AsyncMock(return_value=True))
     memealerts_auth = SimpleNamespace(get_token_of_user=AsyncMock(return_value="v2-token"))
 
@@ -311,7 +323,6 @@ def build_rewards(
         handlers = (
             MemealertsReward(
                 deps,
-                memealerts=memealerts,
                 memealerts_v2=memealerts_v2,
                 memealerts_auth=memealerts_auth,
                 db_session_factory=db_session_factory,
@@ -328,7 +339,6 @@ def build_rewards(
         sse=sse,
         twitch=twitch,
         stickers=stickers,
-        memealerts=memealerts,
         memealerts_v2=memealerts_v2,
         memealerts_auth=memealerts_auth,
         moderation=moderation,

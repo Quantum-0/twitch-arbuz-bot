@@ -1,12 +1,10 @@
-from memealerts.types.exceptions import MAError, MATokenExpiredError, MAUserNotFoundError
-
 __all__ = [
     "UserNotFoundInDatabase",
     "NotInBetaTest",
     "ToManyChatUnsubscribesStartupException",
     "UserBannedError",
+    "MAError",
     "MADuplicateUserError",
-    "MATokenInvalidError",
     "MARefreshTokenError",
     "MATokenRefreshError",
     "MAInvalidTokenError",
@@ -44,13 +42,13 @@ class UserBannedError(Exception):
         super().__init__(f"User {target_twitch_id} is banned")
 
 
+class MAError(Exception):
+    """Базовая ошибка интеграции Memealerts: API, OAuth-токен, получатель бонуса."""
+
+
 class MADuplicateUserError(MAError):
     def __init__(self, supporter: str):
         self.supporter: str = supporter
-
-
-class MATokenInvalidError(MAError):
-    pass
 
 
 class MARefreshTokenError(MAError):
@@ -102,3 +100,11 @@ class MAInvalidScopeError(MAError):
     """
     Неверный скоуп у пользователя.
     """
+
+
+class MATokenExpiredError(MAError):
+    """Истёк access-токен Memealerts (бросает ``Tokens.require_access_token``)."""
+
+
+class MAUserNotFoundError(MAError):
+    """Получатель бонуса не найден в Memealerts."""
