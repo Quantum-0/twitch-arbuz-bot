@@ -7,7 +7,7 @@ from opentelemetry import trace
 from database.models import User
 from schemas.twitch import ChatMessageWebhookEventSchema
 from twitch.chat.base.base_command import Command
-from twitch.chat.base.cooldown import CooldownKey, release_cooldowns, take_cooldown
+from twitch.chat.base.cooldown import ArmedCooldown, CooldownKey, release_cooldowns, take_cooldown
 from twitch.chat.command_manager import text_without_reply_prefix
 from twitch.state_manager import COMMON_USER
 
@@ -48,7 +48,7 @@ class SimpleCDCommand(Command):
 
         # Сначала КД пользователя (его ответ приоритетнее), затем канала. Если второй
         # занять не вышло — снято будет и занятое этим вызовом: ответа команды не будет.
-        armed: list[CooldownKey] = []
+        armed: list[ArmedCooldown] = []
         for key_user, timer, kind in (
             (user_id, self.cooldown_timer_per_user, "per-user"),
             (COMMON_USER, self.cooldown_timer_per_chat, "per-channel"),
@@ -63,7 +63,7 @@ class SimpleCDCommand(Command):
                 response = await self._cooldown_reply(user, timer - int(time() - started_at))
                 await self.send_response(chat=streamer, message=response)
                 return
-            armed.append(key)
+            armed.append((key, started_at))
 
         logger.debug("Handling with command handler")
         try:

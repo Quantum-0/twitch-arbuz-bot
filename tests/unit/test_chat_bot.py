@@ -1412,6 +1412,36 @@ def _reads_container(path: Path) -> bool:
     )
 
 
+def _raw_text_reads(path: Path) -> list[int]:
+    """Номера строк, где читается сырой текст сообщения — ``message.message.text`` (по AST, не по тексту)."""
+    return sorted(
+        node.lineno
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if isinstance(node, ast.Attribute)
+        and node.attr == "text"
+        and isinstance(node.value, ast.Attribute)
+        and node.value.attr == "message"
+        and isinstance(node.value.value, ast.Name)
+        and node.value.value.id == "message"
+    )
+
+
+class TestCommandsGetPreparedText:
+    """Инвариант TWI-18: команды не читают ``message.message.text`` — в нём может быть reply-префикс
+    «@имя » (менеджер команд больше не срезает его в самом сообщении). Текст без префикса команда
+    получает параметром (``_handle``) или берёт через ``text_without_reply_prefix``."""
+
+    def test_base_classes_and_commands_do_not_read_raw_text(self):
+        offenders = [
+            f"{path}:{lineno}"
+            for folder in ("twitch/chat/base", "twitch/chat/commands")
+            for path in sorted(Path(folder).rglob("*.py"))
+            for lineno in _raw_text_reads(path)
+        ]
+
+        assert offenders == []
+
+
 class TestChatDependenciesAreExplicit:
     """Инвариант TWI-13: конвейер чата не тянет зависимости из глобального контейнера."""
 

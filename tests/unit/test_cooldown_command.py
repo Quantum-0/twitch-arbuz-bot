@@ -26,6 +26,7 @@ from database.models import TwitchUserSettings
 from schemas.enums import ChatterRole, TTSTrigger
 from schemas.twitch import ChatMessageWebhookEventSchema, MessageFragmentSchema
 from tests.unit.test_pants import make_event
+from twitch.chat.base.cooldown import CooldownKey, take_cooldown
 from twitch.chat.base.cooldown_command import SimpleCDCommand
 from twitch.chat.base.saving_result_command import SavingResultCommand
 from twitch.chat.base.target_command import LAST_APPLY_WINDOW_SEC, SimpleTargetCommand
@@ -59,12 +60,14 @@ class FakeCDCommand(SimpleCDCommand):
         self._answer = answer
         self._error = error
         self.calls = 0
+        self.texts: list[str] = []
 
     def is_enabled(self, streamer_settings: TwitchUserSettings) -> bool:
         return True
 
     async def _handle(self, streamer, user: str, message: str) -> str | None:
         self.calls += 1
+        self.texts.append(message)
         if self._error is not None:
             raise self._error
         return self._answer
@@ -268,6 +271,19 @@ class TtlRecorder(InMemoryStateManager):
         self.writes.append((param, ttl))
         await super().set_state(value, channel=channel, user=user, command=command, param=param, ttl=ttl)
 
+    async def set_state_nx(  # type: ignore[override]
+        self,
+        value,
+        *,
+        channel: str = COMMON_CHANNEL,
+        user=COMMON_USER,
+        command: str = COMMON_COMMAND,
+        param=PARAM_TYPE.DEFAULT,
+        ttl: int,
+    ) -> bool:
+        self.writes.append((param, ttl))
+        return await super().set_state_nx(value, channel=channel, user=user, command=command, param=param, ttl=ttl)
+
 
 @pytest.fixture
 def recorder() -> TtlRecorder:
@@ -287,6 +303,10 @@ class FakeTargetCommand(SimpleTargetCommand):
     cooldown_timer = 30
     cooldown_count = 2
 
+    def __init__(self, sm, send_message, *args, **kwargs) -> None:
+        super().__init__(sm, send_message, *args, **kwargs)
+        self.texts: list[str] = []
+
     def is_enabled(self, streamer_settings: TwitchUserSettings) -> bool:
         return True
 
@@ -303,6 +323,7 @@ class FakeTargetCommand(SimpleTargetCommand):
         return None
 
     async def _handle(self, streamer, user: str, message: str, targets: list[str]) -> str:
+        self.texts.append(message)
         return f"@{user} → {targets[0]}"
 
 
@@ -314,6 +335,10 @@ class FakeSavingCommand(SavingResultCommand):
     cooldown_timer = 10
     refresh_result_timer = 60
 
+    def __init__(self, sm, send_message, *args, **kwargs) -> None:
+        super().__init__(sm, send_message, *args, **kwargs)
+        self.texts: list[str] = []
+
     def is_enabled(self, streamer_settings: TwitchUserSettings) -> bool:
         return True
 
@@ -324,13 +349,57 @@ class FakeSavingCommand(SavingResultCommand):
         return None
 
     async def _handle_new(self, streamer, user: str, text: str, new_value: str) -> str:
+        self.texts.append(text)
         return new_value
 
     async def _handle_old(self, streamer, user: str, text: str, old_value: str, seconds_spend: str) -> str:
+        self.texts.append(text)
         return old_value
 
     async def _target_selected(self, user: str, targets: list[str]) -> str | None:
+        self.texts.append(f"target:{targets}")
         return None
+
+
+# (фабрика команды, текст команды, ответ на обычное сообщение, ответ на реплай «@Alice <текст>»)
+CASES = [
+    (lambda sm, send: FakeCDCommand(sm, send), "!fake_cd", "ответ", "ответ"),
+    # Реплай — команда применяется к автору сообщения: он первая цель, «@bob» из текста — вторая
+    (lambda sm, send: FakeTargetCommand(sm, send), "!fake_target @bob", "@A → @bob", "@A → @Alice"),
+    (lambda sm, send: FakeSavingCommand(sm, send), "!fake_saving", "42", "42"),
+]
+CASE_IDS = ["SimpleCDCommand", "SimpleTargetCommand", "SavingResultCommand"]
+
+
+class TestReplyPrefix:
+    """Реплай «@имя !команда …»: команда получает текст без «@имя » — и цели, и сам текст.
+    Само сообщение по конвейеру никто не меняет (docs/chatbot.md), так что готовит текст
+    каждая команда сама — через ``text_without_reply_prefix``."""
+
+    @pytest.mark.parametrize(("make_command", "text", "_", "reply_answer"), CASES, ids=CASE_IDS)
+    async def test_command_gets_text_without_reply_prefix(
+        self, sm, send_message_mock, streamer, make_command, text, _, reply_answer
+    ):
+        """Префикс «@Alice » не попадает ни в текст для ``_handle``, ни в цели из текста."""
+        command = make_command(sm, send_message_mock)
+        msg = make_event(f"@Alice {text}", "A", "a", 1, reply_parent_name="Alice")
+
+        await command.handle(streamer, msg)
+
+        assert command.texts == [text]
+        assert send_message_mock.messages == [reply_answer]
+        assert msg.message.text == f"@Alice {text}"
+
+    @pytest.mark.parametrize(("make_command", "text", "plain_answer", "_"), CASES, ids=CASE_IDS)
+    async def test_plain_message_is_untouched(
+        self, sm, send_message_mock, streamer, make_command, text, plain_answer, _
+    ):
+        command = make_command(sm, send_message_mock)
+
+        await command.handle(streamer, make_event(text, "A", "a", 1))
+
+        assert command.texts == [text]
+        assert send_message_mock.messages == [plain_answer]
 
 
 class TestCooldownTtl:
@@ -443,14 +512,8 @@ class SlowStateManager(InMemoryStateManager):
         param=PARAM_TYPE.DEFAULT,
         ttl: int,
     ) -> bool:
-        await asyncio.sleep(0)  # сеть
-        taken = await InMemoryStateManager.get_state(self, channel=channel, user=user, command=command, param=param)
-        if taken is not None:
-            return False
-        await InMemoryStateManager.set_state(
-            self, value, channel=channel, user=user, command=command, param=param, ttl=ttl
-        )
-        return True
+        await asyncio.sleep(0)  # сеть; сама проверка-запись атомарна по построению
+        return await super().set_state_nx(value, channel=channel, user=user, command=command, param=param, ttl=ttl)
 
 
 class SingleShotTargetCommand(FakeTargetCommand):
@@ -526,6 +589,30 @@ class TestCooldownIsAtomic:
         assert cmd.calls == 1
         assert (await cooldowns(sm, "fake_cd", 1))[1] > time() - 60
 
+    async def test_release_keeps_key_taken_over_by_another_call(self, sm, send_message_mock, streamer, monkeypatch):
+        """Команда выполнялась дольше КД: её ключ истёк, и тот же зритель вызвал команду снова.
+        Пустой ответ первого вызова не должен снять уже чужой ключ."""
+        clock = SimpleNamespace(now=1000.0)
+        monkeypatch.setattr("twitch.chat.base.cooldown.time", lambda: clock.now)
+        key = CooldownKey(CHANNEL, 1, "fake_cd")
+        later_calls: list[tuple[bool, float]] = []
+
+        class LongEmptyCommand(FakeCDCommand):
+            cooldown_timer_per_chat = None
+
+            async def _handle(self, streamer, user: str, message: str) -> str | None:
+                # Пока команда выполнялась, КД истёк (ключ исчез) — и зритель вызвал команду снова
+                await sm.del_state(channel=key.channel, user=key.user, command=key.command, param=SMParam.COOLDOWN)
+                clock.now += 3600
+                later_calls.append(await take_cooldown(sm, key, self.cooldown_timer_per_user))
+                return None
+
+        await LongEmptyCommand(sm, send_message_mock).handle(streamer, event("A", 1))
+
+        assert later_calls == [(True, 4600.0)]
+        # На месте ключ второго вызова; первый снял бы его «вслепую»
+        assert (await cooldowns(sm, "fake_cd", 1))[1] == 4600.0
+
 
 def tts_handler(sm, *, per_user: int, per_channel: int = 0) -> tuple[TTSHandler, SimpleNamespace]:
     """TTSHandler с подключённым оверлеем; зритель может озвучивать только по команде «!!!»."""
@@ -593,15 +680,18 @@ class TestTTSCooldown:
         handler.send_response.assert_awaited_once()
         assert "подожди" in handler.send_response.await_args.kwargs["message"]
 
-    async def test_reply_command_is_still_a_command(self):
-        """«!!!» реплаем: триггер смотрит на текст без «@имя », как и раньше на полном пути."""
+    @pytest.mark.parametrize("addressed_to", ["Alice", "quantum075bot"])
+    async def test_reply_command_is_a_command(self, addressed_to):
+        """«!!!» реплаем — на зрителя и на самого бота: триггер смотрит на текст без «@имя ».
+        Раньше реплай на бота проходил как обычное сообщение (ALL): хендлер приветствия
+        дописывал «@quantum075bot » в текст сообщения до TTS."""
         handler, streamer = tts_handler(InMemoryStateManager(), per_user=0)
-        msg = as_reply_to(tts_message(), "Alice")
-        msg.message.text = "@Alice !!!привет"
+        msg = as_reply_to(tts_message(), addressed_to)
+        msg.message.text = f"@{addressed_to} !!!привет"
 
         result = await handler.handle(streamer, msg)
 
-        assert result.name == "HANDLED_AND_CONTINUE"
+        assert result.name == "HANDLED_AND_CONTINUE"  # разрешена только команда «!!!»
         handler._sse_manager.broadcast.assert_awaited_once()
 
     async def test_busy_channel_cooldown_releases_taken_user_key(self):

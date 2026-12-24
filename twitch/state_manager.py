@@ -167,6 +167,27 @@ class InMemoryStateManager(StateManager):
             ],
         ]()
 
+    @staticmethod
+    def _normalize_key(
+        channel: str, user: USER_TYPE, command: str, param: PARAM_TYPE
+    ) -> tuple[CHANNEL_TYPE, USER_TYPE, COMMAND_TYPE, PARAM_TYPE]:
+        channel = channel.lower()
+        command = command.lower()
+        param = PARAM_TYPE(param.lower())
+        if isinstance(user, str):
+            user = user.lower()
+        return channel, user, command, param
+
+    def _params_of(
+        self, channel: CHANNEL_TYPE, user: USER_TYPE, command: COMMAND_TYPE
+    ) -> OrderedDict[PARAM_TYPE, VALUE_TYPE] | None:
+        """Параметры одного ключа по нормализованным частям (синхронно); None — ключа нет."""
+        users: OrderedDict[USER_TYPE, OrderedDict[COMMAND_TYPE, OrderedDict[PARAM_TYPE, VALUE_TYPE]]] = (
+            self._storage.get(channel) or OrderedDict()
+        )
+        commands: OrderedDict[COMMAND_TYPE, OrderedDict[PARAM_TYPE, VALUE_TYPE]] = users.get(user) or OrderedDict()
+        return commands.get(command)
+
     async def get_state(
         self,
         *,
@@ -175,17 +196,9 @@ class InMemoryStateManager(StateManager):
         command: str = COMMON_COMMAND,
         param: PARAM_TYPE = PARAM_TYPE.DEFAULT,
     ) -> VALUE_TYPE:
-        channel = channel.lower()
-        command = command.lower()
-        param = PARAM_TYPE(param.lower())
-        if isinstance(user, str):
-            user = user.lower()
-        if channel in self._storage:
-            if user in self._storage[channel]:
-                if command in self._storage[channel][user]:
-                    if param in self._storage[channel][user][command]:
-                        return self._storage[channel][user][command][param]
-        return None
+        channel, user, command, param = self._normalize_key(channel, user, command, param)
+        stored = self._params_of(channel, user, command)
+        return None if stored is None or param not in stored else stored[param]
 
     async def set_state(
         self,
@@ -197,21 +210,8 @@ class InMemoryStateManager(StateManager):
         param: PARAM_TYPE = PARAM_TYPE.DEFAULT,
         ttl: int | None = None,  # noqa: ARG002 — in-memory хранилище без TTL
     ):
-        channel = channel.lower()
-        command = command.lower()
-        param = PARAM_TYPE(param.lower())
-        if isinstance(user, str):
-            user = user.lower()
-        if channel not in self._storage:
-            self._storage[channel] = OrderedDict[USER_TYPE, OrderedDict[str, OrderedDict[SMParam, VALUE_TYPE]]]()
-        if user not in self._storage[channel]:
-            self._storage[channel][user] = OrderedDict[str, OrderedDict[SMParam, VALUE_TYPE]]()
-        if command not in self._storage[channel][user]:
-            self._storage[channel][user][command] = OrderedDict[SMParam, VALUE_TYPE]()
-        if value is None and param in self._storage[channel][user][command]:
-            del self._storage[channel][user][command][param]
-        else:
-            self._storage[channel][user][command][param] = value
+        channel, user, command, param = self._normalize_key(channel, user, command, param)
+        self._write(value, channel=channel, user=user, command=command, param=param)
 
     async def set_state_nx(
         self,
@@ -223,12 +223,36 @@ class InMemoryStateManager(StateManager):
         param: PARAM_TYPE = PARAM_TYPE.DEFAULT,
         ttl: int,  # noqa: ARG002 — in-memory хранилище без TTL
     ) -> bool:
-        # Без await между проверкой и записью: в одном event loop операция атомарна
-        existing = await self.get_state(channel=channel, user=user, command=command, param=param)
-        if existing is not None:
+        # Работает с хранилищем напрямую, без await: в одном event loop проверка «ключа ещё нет»
+        # и запись неотделимы, как SET NX EX в Redis — чего не давал бы вызов переопределяемых
+        # в подклассах get_state/set_state.
+        channel, user, command, param = self._normalize_key(channel, user, command, param)
+        stored = self._params_of(channel, user, command)
+        if stored is not None and stored.get(param) is not None:
             return False
-        await self.set_state(value, channel=channel, user=user, command=command, param=param, ttl=ttl)
+        self._write(value, channel=channel, user=user, command=command, param=param)
         return True
+
+    def _write(
+        self,
+        value: VALUE_TYPE,
+        *,
+        channel: CHANNEL_TYPE,
+        user: USER_TYPE,
+        command: COMMAND_TYPE,
+        param: PARAM_TYPE,
+    ) -> None:
+        """Запись по уже нормализованным частям ключа (синхронно)."""
+        if channel not in self._storage:
+            self._storage[channel] = OrderedDict[USER_TYPE, OrderedDict[str, OrderedDict[SMParam, VALUE_TYPE]]]()
+        if user not in self._storage[channel]:
+            self._storage[channel][user] = OrderedDict[str, OrderedDict[SMParam, VALUE_TYPE]]()
+        if command not in self._storage[channel][user]:
+            self._storage[channel][user][command] = OrderedDict[SMParam, VALUE_TYPE]()
+        if value is None and param in self._storage[channel][user][command]:
+            del self._storage[channel][user][command][param]
+        else:
+            self._storage[channel][user][command][param] = value
 
 
 async def acquire_cooldown(

@@ -21,6 +21,10 @@ class CooldownKey:
     command: str
 
 
+# Ключ, занятый текущим вызовом, и время начала, которое этот вызов в него записал
+ArmedCooldown = tuple[CooldownKey, float]
+
+
 async def cooldown_started_at(sm: StateManager, key: CooldownKey) -> float | None:
     """Когда начался действующий кулдаун; ``None`` — кулдауна нет."""
     started_at = await sm.get_state(channel=key.channel, user=key.user, command=key.command, param=SMParam.COOLDOWN)
@@ -44,6 +48,9 @@ async def take_cooldown(sm: StateManager, key: CooldownKey, cooldown_sec: int) -
             return False, started_at
         # Ключ ещё жив, хотя кулдаун закончился: запас TTL у ключей прошлой версии или
         # хранилище без TTL. В проде такое бывает лишь на границе кулдауна — перезаписываем.
+        # Перезапись не атомарна против конкурента: два одновременных вызова могут оба увидеть
+        # устаревший ключ и оба пройти. Окно — только пока жив устаревший ключ (первая минута
+        # после выкатки этой версии), а кулдаун в нём уже закончился — оба вызова законны.
         await acquire_cooldown_force(sm, key, cooldown_sec, now)
         return True, now
     # Дважды подряд «занять не вышло, а действующего нет» — пропускаем без кулдауна
@@ -61,10 +68,12 @@ async def acquire_cooldown_force(sm: StateManager, key: CooldownKey, cooldown_se
     )
 
 
-async def release_cooldowns(sm: StateManager, keys: Iterable[CooldownKey]) -> None:
-    """Снять кулдауны, занятые текущим вызовом (команда не ответила).
+async def release_cooldowns(sm: StateManager, armed: Iterable[ArmedCooldown]) -> None:
+    """Снять кулдауны, занятые текущим вызовом (команда не ответила или не занялся второй ключ).
 
-    Чужого действующего ключа среди них нет: каждый занят через ``SET NX EX`` этим вызовом.
+    Снимается ключ с тем же временем начала, что записал этот вызов. Если команда выполнялась
+    дольше кулдауна и ключ успел занять другой вызов — его не трогаем.
     """
-    for key in keys:
-        await sm.del_state(channel=key.channel, user=key.user, command=key.command, param=SMParam.COOLDOWN)
+    for key, started_at in armed:
+        if await cooldown_started_at(sm, key) == started_at:
+            await sm.del_state(channel=key.channel, user=key.user, command=key.command, param=SMParam.COOLDOWN)

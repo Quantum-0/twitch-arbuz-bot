@@ -24,7 +24,7 @@ from services.bans import BanService
 from services.moderation import ModerationService
 from services.sse_manager import SSEManager
 from services.statistics import StatisticsService
-from twitch.chat.base.cooldown import CooldownKey, release_cooldowns, take_cooldown
+from twitch.chat.base.cooldown import ArmedCooldown, CooldownKey, release_cooldowns, take_cooldown
 from twitch.chat.command_manager import text_without_reply_prefix
 from twitch.chat.handlers.handlers import CommonMessagesHandler, HandlerResult
 from twitch.state_manager import COMMON_USER, StateManager
@@ -196,14 +196,14 @@ class TTSHandler(CommonMessagesHandler):
 
         # Сначала КД зрителя (его ответ уходит в чат), затем канала. Не занялся второй —
         # снят будет и занятый этим вызовом: озвучки не будет.
-        armed: list[CooldownKey] = []
+        armed: list[ArmedCooldown] = []
         for key_user, timer in ((message.chatter_user_id, per_user), (COMMON_USER, per_channel)):
             if not timer:
                 continue
             key = CooldownKey(streamer.login_name, key_user, _TTS_CD_COMMAND)
             acquired, started_at = await take_cooldown(self._state_manager, key, timer)
             if acquired:
-                armed.append(key)
+                armed.append((key, started_at))
                 continue
 
             await release_cooldowns(self._state_manager, armed)

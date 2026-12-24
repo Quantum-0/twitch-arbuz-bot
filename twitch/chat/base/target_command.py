@@ -79,8 +79,10 @@ class SimpleTargetCommand(Command, ABC):
                 await self.send_response(chat=streamer, message=response)
                 return
             if self.cooldown_count > 1:
-                # Счётчик — чтение и запись двумя шагами: окно персональное (ключ по user_id),
-                # а один зритель не присылает два сообщения за одну итерацию event loop'а
+                # Счётчик — чтение и запись двумя шагами. Окно персональное (ключ по user_id), но
+                # два одновременных сообщения одного зрителя перемешиваются на await'ах Redis:
+                # инкримент может потеряться (окно пропустит на один вызов больше) или не успевший
+                # обновиться счётчик прошлого окна даст лишний отказ. Редко и дёшево.
                 await self._state_manager.set_state(
                     channel=streamer.login_name,
                     user=user_id,
@@ -106,7 +108,7 @@ class SimpleTargetCommand(Command, ABC):
                 await self.send_response(chat=streamer, message=response)
                 return
 
-        response = await self._handle(streamer, user, message.message.text, targets)
+        response = await self._handle(streamer, user, text_without_reply_prefix(message), targets)
         await self.send_response(chat=streamer, message=response)
 
         for target in targets:
