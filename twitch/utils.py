@@ -133,7 +133,7 @@ async def extract_targets(
 
     result: list[str] = []
     for o in other:
-        logger.info(f"Handle target `{o}`")
+        logger.debug("Handle target `%s`", o)
         # Алиасы-слова матчим без регистра («!трусы Бота»); @ники не трогаем
         if not o.startswith("@"):
             o = o.lower()

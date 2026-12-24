@@ -360,7 +360,7 @@ async def _read_reference_file(file: UploadFile | None, login: str) -> bytes:
     file_bytes = await file.read()
     if len(file_bytes) < 8 or file_bytes[:8] != b"\x89PNG\r\n\x1a\n":
         raise HTTPException(415, detail="Invalid file type. Only PNG images are allowed.")
-    logger.info(f"Reference image from {login} was loaded to server")
+    logger.info("Reference image from %s was loaded to server", login)
     return file_bytes
 
 
@@ -379,7 +379,7 @@ async def _upsert_character_info(
     existing_info = result.scalar_one_or_none()
 
     if existing_info:
-        logger.info(f"Found already existing character info from {login}")
+        logger.info("Found already existing character info from %s", login)
         session.add(existing_info)
         old_file_id: UUID | None = None
         if has_file:
@@ -445,12 +445,12 @@ async def upload_reference(
         except Exception as err:
             await session.rollback()
             raise HTTPException(status_code=500, detail="Database error occurred.") from err
-    logger.info(f"Character info from {user.login_name} saved to db")
+    logger.info("Character info from %s saved to db", user.login_name)
 
     if has_file and new_image_id:
         try:
             await s3.put_object(f"{FileStorageDir.REFS}/{new_image_id}.png", file_bytes)
-            logger.info(f"Reference image from {user.login_name} uploaded to s3 successfully")
+            logger.info("Reference image from %s uploaded to s3 successfully", user.login_name)
         except Exception as err:
             logger.critical(
                 "Failed to upload S3 reference user=%s image_id=%s",
@@ -463,9 +463,9 @@ async def upload_reference(
     if old_file_id_to_delete:
         try:
             await s3.delete_object(f"{FileStorageDir.REFS}/{old_file_id_to_delete}.png")
-            logger.info(f"Old reference image from {user.login_name} deleted from s3 successfully")
+            logger.info("Old reference image from %s deleted from s3 successfully", user.login_name)
         except Exception as e:
-            logger.error(f"Warning: Failed to delete old file {old_file_id_to_delete} from S3: {e}", exc_info=True)
+            logger.error("Warning: Failed to delete old file %s from S3: %s", old_file_id_to_delete, e, exc_info=True)
 
     return BoolResponseSchema(result=True)
 

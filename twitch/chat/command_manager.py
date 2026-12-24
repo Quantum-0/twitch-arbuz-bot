@@ -54,7 +54,7 @@ class CommandsManager:
         cmd = command(self._sm, self._send_message, self._db_session_factory, chatters=self._chatters, **services)
         self.commands.append(cmd)
         self._aliases.update(f"!{alias}".lower() for alias in cmd.command_aliases)
-        logger.info(f"Command {command} was registered")
+        logger.info("Command %s was registered", command)
 
     async def is_candidate(self, message: ChatMessageWebhookEventSchema) -> bool:
         """Префильтр до загрузки стримера из БД: начинается ли сообщение с алиаса
@@ -71,10 +71,12 @@ class CommandsManager:
         streamer: User,
         message: ChatMessageWebhookEventSchema,
     ):
-        logger.debug(f"Handling message with {self.__class__.__name__}")
+        logger.debug("Handling message with %s", self.__class__.__name__)
         if not user_settings.allow_shared_chat and message.source_broadcaster_user_id:
             logger.debug(
-                f"Skip message because of common chat. Source: {message.source_broadcaster_user_login}, Broadcaster: {message.broadcaster_user_login}"
+                "Skip message because of common chat. Source: %s, Broadcaster: %s",
+                message.source_broadcaster_user_login,
+                message.broadcaster_user_login,
             )
             return
         for cmd in self.commands:
@@ -88,7 +90,7 @@ class CommandsManager:
                 (message.message.text.lower().startswith(x + " ") or message.message.text.lower() == x)
                 for x in [f"!{alias}" for alias in cmd.command_aliases]
             ):
-                logger.debug(f"Handler for command was found: {cmd.__class__.__name__}")
+                logger.debug("Handler for command was found: %s", cmd.__class__.__name__)
                 await cmd.handle(streamer, message)
                 if self._statistics is not None:
                     self._statistics.inc(StatsType.COMMAND_HANDLED, subtype=cmd.command_name)

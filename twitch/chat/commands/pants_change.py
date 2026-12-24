@@ -84,7 +84,7 @@ class PantsChangeCommand(PantsRaffleMixin, Command):
         await self.send_response(chat=streamer, message=response)
 
     async def _handle(self, streamer: User, user: str, message: str) -> str | None:
-        logger.info("Handle pants change")
+        logger.debug("Handle pants change")
 
         # Пока идёт розыгрыш — новый не стартуем (потерянный после рестарта/сбоя
         # финишёра чистится внутри проверки и пропускает смену)

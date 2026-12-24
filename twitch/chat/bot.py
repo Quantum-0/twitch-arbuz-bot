@@ -1,6 +1,6 @@
 import asyncio
 import json
-import logging.config
+import logging
 from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -52,9 +52,7 @@ from twitch.user_list_manager import UserListManager
 from twitch.utils import delay_to_seconds
 from utils.chat_roles import classify_chatter
 from utils.enums import SSEChannel
-from utils.logging_conf import LOGGING_CONFIG
 
-logging.config.dictConfig(LOGGING_CONFIG)
 logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
 
@@ -299,7 +297,7 @@ class ChatBot:
             )
             user = result.scalar_one_or_none()
             if not user:
-                logger.error(f"User id={channel_id} not found")
+                logger.error("User id=%s not found", channel_id)
                 raise UserNotFoundInDatabase
             # if not user.in_beta_test:
             #     logger.error(f"User {channel_name} not in beta test")
@@ -427,7 +425,7 @@ class ChatBot:
         if self._statistics is not None:
             self._statistics.inc(StatsType.MESSAGE_INCOMING)
             self._statistics.inc(StatsType.BAN_BLOCKED, subtype=BanFeature.CHAT_BOT.value)
-        logger.info(f"Skip commands for banned chatter `{message.chatter_user_login}` on `{channel}`")
+        logger.debug("Skip commands for banned chatter `%s` on `%s`", message.chatter_user_login, channel)
         await self._user_list_manager.handle(channel, message)
         await self._broadcast_message_to_sse(message)
         return True
@@ -491,9 +489,9 @@ class ChatBot:
             *(channel for channel in desired_channels if channel.twitch_id not in current_channels)
         ):
             if success:
-                logger.info(f"Subscribed to EventSub chat messages for {channel.login_name}")
+                logger.info("Subscribed to EventSub chat messages for %s", channel.login_name)
             else:
-                logger.error(f"Error to join user's channel as chat bot. User: `{channel.login_name}`")
+                logger.error("Error to join user's channel as chat bot. User: `%s`", channel.login_name)
                 if response.get("message") == "subscription missing proper authorization":
                     remove_channels.add(channel.id)
 
@@ -503,7 +501,7 @@ class ChatBot:
                 channel.twitch_id for channel in desired_channels
             }:
                 await self._twitch.unsubscribe_event_sub(sub.id)
-                logger.info(f"Unsubscribed from {sub.condition}")
+                logger.info("Unsubscribed from %s", sub.condition)
 
         # Удаляем из БД ненужные подписки
         if remove_channels:

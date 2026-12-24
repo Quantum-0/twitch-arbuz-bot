@@ -270,12 +270,20 @@ poetry run uvicorn main:app --reload   # запустить дев-сервер
 
 - Root-уровень — INFO (env `LOG_LEVEL`, локально `LOG_LEVEL=DEBUG`). Пер-сообщный
   INFO (на каждое сообщение чата/вебхук) — нельзя, это debug. Полный текст сообщений
-  чата в логи не пишем (приватность; он есть в span-атрибуте `msg.text`).
-- Формат: lazy `%`, контекст как `key=value` (`user_id=%s`, `channel=%s`), в error
-  внутри except — всегда `exc_info` (трейсбек уходит в GlitchTip). Не передавать dict
-  как message (ломает %-формат).
+  чата в логи не пишем (приватность; он есть в span-атрибуте `msg.text`); тело
+  вебхука EventSub — тоже (для неизвестного типа логируем состав ключей).
+- Формат: lazy `%` (ruff `G004`), контекст как `key=value` (`user_id=%s`,
+  `channel=%s`), в error внутри except — всегда `exc_info` (трейсбек уходит в
+  GlitchTip). Не передавать dict как message (ломает %-формат). Единственное
+  исключение — ошибка валидации вебхука в `routers/helpers.py:parse_eventsub_payload`:
+  без `exc_info`, потому что локальные переменные фреймов (тело вебхука, данные
+  pydantic) уходят в GlitchTip вместе с текстами чата.
+- Настройку логирования применяет только `main.py` (`dictConfig(LOGGING_CONFIG)`);
+  `dictConfig` при импорте модуля — глобальный побочный эффект (страхует тест
+  `tests/unit/test_logging_rules.py`).
 - Fire-and-forget — только через `spawn_logged_task(coro, name=...)`: голый
-  `asyncio.create_task` теряет исключение до GC.
+  `asyncio.create_task` теряет исключение до GC. Голый вызов допустим только там, где
+  задача не fire-and-forget: ссылку хранят и дожидаются её (или снимают при остановке).
 - Повторяющиеся ошибки одного источника (Redis недоступен и т.п.) — через
   `error_throttled(logger, key, msg, ...)` (error раз в 30с, повторы — debug), не голым
   `logger.error` на каждую операцию.

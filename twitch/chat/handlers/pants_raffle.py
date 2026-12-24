@@ -37,11 +37,11 @@ class PantsRaffleHandler(CommonMessagesHandler):
         if message.message.text.strip() not in ("+", "-"):
             return HandlerResult.SKIPED
 
-        logger.info(f"Handled `{message.message.text.strip()}`")
+        logger.debug("Handled `%s`", message.message.text.strip())
         # Потерянный розыгрыш (рестарт/сбой убили финишёр) чистится здесь же
         target = await get_live_raffle_target(self._state_manager, streamer.login_name)
         if target is None:
-            logger.info("Raffle was not ran on the channel")
+            logger.debug("Raffle was not ran on the channel")
             return HandlerResult.SKIPED
         # Участники-тройки [twitch_id, login, display_name] — twitch_id нужен для
         # записи передачи в журнал при финале розыгрыша
@@ -49,7 +49,7 @@ class PantsRaffleHandler(CommonMessagesHandler):
             channel=streamer.login_name, command=PantsCommand.command_name, param=SMParam.PARTICIPANTS
         )
         if participants is None:
-            logger.info("Raffle was not ran on the channel")
+            logger.debug("Raffle was not ran on the channel")
             return HandlerResult.SKIPED
         # Легаси-формат (set имён от деплоя посреди розыгрыша): таймер финала
         # того процесса мёртв, розыгрыш не завершится — не мусорим в стейте
@@ -61,11 +61,11 @@ class PantsRaffleHandler(CommonMessagesHandler):
             return await self._handle_minus(streamer, message, target)
 
         if any(entry[1] == message.chatter_user_login for entry in participants):
-            logger.info("Already in participants. Skip.")
+            logger.debug("Already in participants. Skip.")
             return HandlerResult.SKIPED
 
         if await self.check_denied(message.chatter_user_login):
-            logger.info("Skip because in DenyPants list")
+            logger.debug("Skip because in DenyPants list")
             return HandlerResult.HANDLED
 
         participants.append([message.chatter_user_id, message.chatter_user_login, message.chatter_user_name])
@@ -76,7 +76,7 @@ class PantsRaffleHandler(CommonMessagesHandler):
             param=SMParam.PARTICIPANTS,
             ttl=RAFFLE_STATE_TTL_SEC,
         )
-        logger.info("Added to raffle!")
+        logger.debug("Added to raffle!")
 
         if len(participants) == 5:
             await self.send_response(

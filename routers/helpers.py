@@ -89,8 +89,12 @@ async def parse_eventsub_payload(
         schema_cls = SCHEMA_BY_TYPE.get(eventsub_subscription_type)
 
     if not schema_cls:
-        logger.warning(f"Determine schema {schema_cls} by eventsub_subscription_type: {eventsub_subscription_type}")
-        logger.debug(body)
+        logger.warning("Determine schema %s by eventsub_subscription_type: %s", schema_cls, eventsub_subscription_type)
+        # Тело вебхука в лог не пишем — в нём тексты сообщений чата. Для разбора
+        # неизвестного типа хватает состава ключей.
+        logger.debug(
+            "Unknown EventSub payload keys: %s", sorted(body) if isinstance(body, dict) else type(body).__name__
+        )
         raise HTTPException(
             status_code=400,
             detail=f"Unknown EventSub message type: {eventsub_subscription_type}",
@@ -99,11 +103,11 @@ async def parse_eventsub_payload(
     try:
         return schema_cls(**body)  # type: ignore[return-value]
     except ValidationError as exc:
-        logger.error(
-            "Eventsub payload validation failed: schema=%s errors=%s body=%r",
-            schema_cls.__name__,
-            exc.errors(),
-            body,
-            exc_info=exc,
-        )
-        raise HTTPException(status_code=422, detail=exc.errors()) from exc
+        # Без exc_info — исключение из правила «error внутри except → exc_info»
+        # (AGENTS.md, «Логирование»): трейсбек унёс бы тело вебхука в GlitchTip
+        # локальными переменными фреймов (наше ``body`` и данные внутри pydantic),
+        # а в теле — тексты сообщений чата. Место ошибки известно и так; из самого
+        # ``errors`` берём только loc/type/msg — во ``input`` лежит провалившееся значение.
+        errors = [{"loc": err["loc"], "type": err["type"], "msg": err["msg"]} for err in exc.errors()]
+        logger.error("EventSub payload validation failed: schema=%s errors=%s", schema_cls.__name__, errors)
+        raise HTTPException(status_code=422, detail=errors) from exc

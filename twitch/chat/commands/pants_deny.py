@@ -40,17 +40,17 @@ class PantsDenyCommand(SimpleCDCommand):
         return streamer_settings.enable_pants
 
     async def _handle(self, streamer: User, user: str, message: str) -> str | None:
-        logger.info("Handle deny raffle")
+        logger.debug("Handle deny raffle")
         user_is_denied = bool(await self.check_denied(user))
-        logger.info(f"User denied = {user_is_denied}")
+        logger.debug("User denied = %s", user_is_denied)
 
         if not user_is_denied:
             await self.add_to_denied(user)
-            logger.info(f"User {user} deny to raffle their pants")
+            logger.info("User %s deny to raffle their pants", user)
             return f"Отныне @{user} запрещает использовать свои трусы для розыгрыша!"
 
         await self.remove_from_denied(user)
-        logger.info(f"User {user} allows to raffle their pants")
+        logger.info("User %s allows to raffle their pants", user)
         return f"@{user} вновь разрешает использовать свои трусы для розыгрыша!"
 
     async def _cooldown_reply(self, user: str, delay: int) -> str | None:

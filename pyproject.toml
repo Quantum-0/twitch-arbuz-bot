@@ -111,6 +111,7 @@ select = [
     "E", # pycodestyle
     "F", # pyflakes
     "FAST", # fastapi
+    "G004", # flake8-logging-format: логи через lazy %, не f-строки
     "I", # isort
     "N", # pep8-naming
     "PT", # flake8-pytest-style

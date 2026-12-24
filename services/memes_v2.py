@@ -179,7 +179,7 @@ class MemealertsOAuthService:
             if isinstance(new_tokens_result, BaseException):
                 await self._handle_refresh_error(user, new_tokens_result)
             elif old_tokens == new_tokens_result:
-                logger.debug(f"Токен для {user} не обновлён, т.к. не был изменён")
+                logger.debug("Токен для %s не обновлён, т.к. не был изменён", user)
             else:
                 success_updates.append((user, new_tokens_result))
 
@@ -188,7 +188,7 @@ class MemealertsOAuthService:
                 for user, new_token in success_updates:
                     await self._save_token(new_token, user, session=db)
                 await db.commit()
-                logger.info(f"Успешно обновлено токенов в БД: {len(success_updates)}")
+                logger.info("Успешно обновлено токенов в БД: %s", len(success_updates))
 
     async def _handle_refresh_error(self, user_id: int, exc: BaseException) -> None:
         """Реакция на ошибку обновления токена в фоновой задаче."""
@@ -572,7 +572,7 @@ class MemealertsV2Service:
             if response.status_code in {500, 502}:
                 raise MAUnavailableError
             if response.status_code != 200:
-                logger.error(f"Access error from MA. Resp: {response.json()}")
+                logger.error("Access error from MA. Resp: %s", response.json())
                 raise MAInvalidTokenError
             data = response.json()["data"]
             try:
@@ -586,7 +586,7 @@ class MemealertsV2Service:
         Внешний метод начисления бонуса саппортеру от стримера
         Инитим тут клиент и выполняем с ним поиск и выдачу коинов
         """
-        logger.info(f"Giving bonus {amount} memecoins from {streamer} to {supporter}")
+        logger.info("Giving bonus %s memecoins from %s to %s", amount, streamer, supporter)
         current_span = trace.get_current_span()
         if current_span.is_recording():
             current_span.set_attribute("ma.streamer", streamer)
@@ -596,7 +596,7 @@ class MemealertsV2Service:
         try:
             result: bool = await self.find_and_give_bonus(ma_token, supporter, amount)
         except MAError as exc:
-            logger.warning(f"Error! Failed to give bonus to `{supporter}` form `{streamer}. Error {exc}")
+            logger.warning("Error! Failed to give bonus to `%s` form `%s. Error %s", supporter, streamer, exc)
             raise exc
 
         if current_span.is_recording():
@@ -618,28 +618,28 @@ class MemealertsV2Service:
         # Результат не глотаем: result:false на 2xx значит «не начислено» —
         # выше по цепочке вернут баллы и запишут провал в историю покупок.
         if self.is_id(username_clean):
-            logger.info(f"Giving memecoins by user_id=`{username}`")
+            logger.info("Giving memecoins by user_id=`%s`", username)
             return await self._give_bonus(ma_token=ma_token, user_id=UserID(username_clean), value=amount)
 
         # Пытаемся достать из БД закэшированного саппортера
         try:
             supporter_from_db = await self.search_supporter_from_db(username_clean)
         except MultipleResultsFound:
-            logger.warning(f"Found multiple rows in database with username=`{username_clean}`")
+            logger.warning("Found multiple rows in database with username=`%s`", username_clean)
             supporter_from_db = None
         except Exception:
             logger.error("Database error during pre-search", exc_info=True)
             supporter_from_db = None
 
         if supporter_from_db:
-            logger.info(f"Giving memecoins for supporter from DB cache by username=`{username_clean}`")
+            logger.info("Giving memecoins for supporter from DB cache by username=`%s`", username_clean)
             return await self._give_bonus(ma_token=ma_token, user_id=UserID(supporter_from_db.id), value=amount)
 
         # Ищем пользователя среди саппортеров стримера через API (сначала точечно, затем полностью)
         user_in_supporters = await self.find_user_in_supporters(ma_token, username_clean)
 
         if user_in_supporters:
-            logger.info(f"Giving memecoins for supporter by username=`{username_clean}`")
+            logger.info("Giving memecoins for supporter by username=`%s`", username_clean)
             return await self._give_bonus(ma_token=ma_token, user_id=user_in_supporters.supporter_id, value=amount)
 
         # Последний шанс: Глобальный поиск через API
@@ -689,7 +689,7 @@ class MemealertsV2Service:
                     resp_body = response.json()
                 except ValueError:
                     resp_body = {}
-                logger.error(f"Access error from MA. Resp: {resp_body}")
+                logger.error("Access error from MA. Resp: %s", resp_body)
                 if resp_body.get("message") == MA_NOT_A_SUPPORTER_MESSAGE:
                     raise MANotSupporterError
                 raise MAInvalidTokenError
@@ -723,7 +723,7 @@ class MemealertsV2Service:
             if response.status_code in {500, 502}:
                 raise MAUnavailableError
             if response.status_code in {401, 403}:
-                logger.error(f"Access error from MA. Resp: {response.json()}")
+                logger.error("Access error from MA. Resp: %s", response.json())
                 raise MAInvalidTokenError
             data = response.json()
             try:
@@ -750,7 +750,7 @@ class MemealertsV2Service:
             if len(items) != total_count:
                 logger.warning("Total count = %s, items = %s", total_count, len(items))
 
-        logger.info(f"Loaded {len(items)} supporters for query='{query}' ({total_count} total)")
+        logger.info("Loaded %s supporters for query='%s' (%s total)", len(items), query, total_count)
 
         # Безопасный запуск фоновой задачи с сохранением сильной ссылки
         task = asyncio.create_task(self._safe_save_supporters(items))
@@ -766,7 +766,7 @@ class MemealertsV2Service:
         username: str,
     ) -> MASupporter | None:
         # ШАГ А: Точечный поиск по подстроке через API саппортеров
-        logger.debug(f"Targeted search from supporters with query=`{username}`")
+        logger.debug("Targeted search from supporters with query=`%s`", username)
         with tracer.start_as_current_span("Search by query"):
             try:
                 targeted_users = await self.load_supporters(ma_token, query=username)
@@ -774,14 +774,14 @@ class MemealertsV2Service:
             except MADuplicateUserError:
                 raise
             except Exception:
-                logger.warning(f"Targeted search error for `{username}`", exc_info=True)
+                logger.warning("Targeted search error for `%s`", username, exc_info=True)
                 target_user = None
 
         if target_user:
             return target_user
 
         # ШАГ Б: Фолбэк на полный скан, если по query ничего не нашлось
-        logger.warning(f"Targeted search failed for `{username}`. Falling back to full scan.")
+        logger.warning("Targeted search failed for `%s`. Falling back to full scan.", username)
         with tracer.start_as_current_span("Full list search"):
             all_users = await self.load_supporters(ma_token, query=None)
             return self._pick_user_from_list(all_users, username)
@@ -806,7 +806,7 @@ class MemealertsV2Service:
                     if value_clean == username:
                         target_user = user
                 elif existing.supporter_id != user.supporter_id:
-                    logger.warning(f"Duplicate memealerts value=`{value_clean}`")
+                    logger.warning("Duplicate memealerts value=`%s`", value_clean)
                     if value_clean == username:
                         raise MADuplicateUserError(username)
 

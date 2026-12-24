@@ -96,7 +96,7 @@ async def _claim_delivery(cache: Cache, redemption_id: UUID) -> Callable[[], Awa
 
 
 async def _handle_revocation(payload: EventSubRevocationSchema, service: EventSubDispatcher) -> None:
-    logger.info("Handling eventsub revocation")
+    logger.debug("Handling eventsub revocation")
     await service.handle_revocation(payload)
 
 
@@ -106,17 +106,17 @@ async def _handle_revocation(payload: EventSubRevocationSchema, service: EventSu
 
 
 async def _handle_follow(payload: FollowWebhookSchema, service: EventSubDispatcher) -> None:
-    logger.info("Handling follow")
+    logger.debug("Handling follow")
     spawn_logged_task(service.handle_follow(payload), name=f"eventsub:follow:{payload.event.broadcaster_user_id}")
 
 
 async def _handle_subscribe(payload: SubscribeWebhookSchema, service: EventSubDispatcher) -> None:
-    logger.info("Handling subscribe")
+    logger.debug("Handling subscribe")
     spawn_logged_task(service.handle_subscribe(payload), name=f"eventsub:subscribe:{payload.event.broadcaster_user_id}")
 
 
 async def _handle_subscription_message(payload: SubscriptionMessageWebhookSchema, service: EventSubDispatcher) -> None:
-    logger.info("Handling subscription message")
+    logger.debug("Handling subscription message")
     spawn_logged_task(
         service.handle_subscription_message(payload),
         name=f"eventsub:resub:{payload.event.broadcaster_user_id}",
@@ -137,10 +137,10 @@ async def _handle_reward_redemption(
     service: EventSubDispatcher,
     cache: Cache,
 ) -> None:
-    logger.info("Handling reward redemption")
+    logger.debug("Handling reward redemption")
     release = await _claim_delivery(cache, payload.event.redemption_id)
     if release is None:
-        logger.info("Duplicate reward redemption delivery skipped: %s", payload.event.redemption_id)
+        logger.debug("Duplicate reward redemption delivery skipped: %s", payload.event.redemption_id)
         return
     try:
         await mqtt.publish(f"twitch/{payload.subscription.condition.broadcaster_user_id}/reward-redemption", payload)
@@ -159,13 +159,13 @@ async def _handle_reward_redemption(
 
 
 async def _handle_raid(payload: RaidWebhookSchema, mqtt: MQTTClient, service: EventSubDispatcher) -> None:
-    logger.info("Handling raid")
+    logger.debug("Handling raid")
     spawn_logged_task(service.handle_raid(payload), name=f"eventsub:raid:{payload.event.to_broadcaster_user_id}")
     await mqtt.publish(f"twitch/{payload.subscription.condition.to_broadcaster_user_id}/raid", payload)
 
 
 async def _handle_chat_message(payload: ChatMessageSchema, chat_bot: ChatBot, mqtt: MQTTClient) -> None:
-    logger.info("Handling message webhook")
+    logger.debug("Handling message webhook")
     if settings.app.direct_handle_messages:
         spawn_logged_task(
             chat_bot.on_message(payload.event),
@@ -215,7 +215,7 @@ async def eventsub_handler(
     cache: Annotated[Cache, Depends(Provide[Container.cache])],
     streamer_id: Annotated[int, Path(...)],  # noqa: ARG001
 ):
-    logger.info(f"Got eventsub. Type: {type(payload)}")
+    logger.debug("Got eventsub. Type: %s", type(payload))
 
     if isinstance(payload, TwitchChallengeSchema):
         return PlainTextResponse(content=payload.challenge, media_type="text/plain")
@@ -226,10 +226,10 @@ async def eventsub_handler(
     elif isinstance(payload, ChatMessageSchema):
         await _handle_chat_message(payload, chat_bot, mqtt)
     elif isinstance(payload, StreamOnlineSchema):
-        logger.info("Handling stream.online")
+        logger.debug("Handling stream.online")
         await stream_notifications.handle_stream_online(payload)
     elif isinstance(payload, StreamOfflineSchema):
-        logger.info("Handling stream.offline")
+        logger.debug("Handling stream.offline")
         await stream_notifications.handle_stream_offline(payload)
     elif (handler := _SERVICE_HANDLERS.get(type(payload))) is not None:
         await handler(payload, service)

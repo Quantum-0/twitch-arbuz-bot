@@ -177,7 +177,7 @@ class TTSHandler(CommonMessagesHandler):
         if banned:
             if self._statistics is not None:
                 self._statistics.inc(StatsType.TTS_BLOCKED, subtype="banned")
-            logger.info("TTS skip: banned chatter %s on %s", message.chatter_user_login, streamer.login_name)
+            logger.debug("TTS skip: banned chatter %s on %s", message.chatter_user_login, streamer.login_name)
         return banned
 
     async def _check_and_set_cooldown(self, streamer: User, message: ChatMessageWebhookEventSchema, tts) -> str | None:

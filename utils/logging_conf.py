@@ -1,4 +1,9 @@
-import logging.config
+"""Конфигурация логирования. Применяет её ``main.py`` (``logging.config.dictConfig``).
+
+Здесь только словарь: ``dictConfig`` при импорте модуля — глобальный побочный эффект
+(перетирает хендлеры посреди процесса, например в тестах).
+"""
+
 import os
 
 # Уровень root-логгера. Прод-дефолт — INFO: root DEBUG заливал stdout
@@ -69,14 +74,9 @@ LOGGING_CONFIG = {
         "aiobotocore.regions": {"level": "WARN", "propagate": False},
         "openai._base_client": {"level": "INFO", "propagate": False},
         # "twitch.bot": {"level": "DEBUG", "propagate": False},
-        # Ингресс вебхуков: 1-2 INFO на каждый вебхук (в т.ч. на каждое сообщение
-        # чата) — подавляем до WARN, но WARN+ пускаем в root (раньше propagate=False
-        # без handlers ронял их на неформатированный lastResort/stderr).
-        "routers.api.twitch_eventsub": {"level": "WARN", "propagate": True},
-        # twitch.chat.command_manager / twitch.chat.handlers.handlers отдельной
-        # настройкой больше не нужны: пер-сообщные INFO понижены до debug в коде,
-        # логгеры наследуют root (INFO) — см. git-историю, если понадобится заглушить.
+        # twitch.chat.command_manager / twitch.chat.handlers.handlers и
+        # routers.api.twitch_eventsub отдельной настройкой больше не нужны:
+        # пер-сообщные (пер-вебхукные) INFO понижены до debug в коде, логгеры
+        # наследуют root (INFO) — см. git-историю, если понадобится заглушить.
     },
 }
-
-logging.config.dictConfig(LOGGING_CONFIG)

@@ -1,4 +1,3 @@
-import asyncio
 import logging
 import random
 import re
@@ -18,6 +17,7 @@ from twitch.chat.commands.lurk import LurkStatus, lurk_status
 from twitch.state_manager import SMParam, StateManager
 from twitch.user_list_manager import UserListManager
 from utils.misc import call_with_delay
+from utils.observability import spawn_logged_task
 
 logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
@@ -279,16 +279,18 @@ class MessagesHandlerManager:
         message: ChatMessageWebhookEventSchema,
         previous_active: float | None = None,
     ):
-        logger.debug(f"Handling message with {self.__class__.__name__}")
+        logger.debug("Handling message with %s", self.__class__.__name__)
         if not user_settings.allow_shared_chat and message.source_broadcaster_user_id:
             logger.debug(
-                f"Skip message because of common chat. Source: {message.source_broadcaster_user_login}, Broadcaster: {message.broadcaster_user_login}"
+                "Skip message because of common chat. Source: %s, Broadcaster: %s",
+                message.source_broadcaster_user_login,
+                message.broadcaster_user_login,
             )
             return
         for handler in self.handlers:
             if not handler.is_enabled(user_settings):
                 continue
-            logger.debug(f"Handling message with {handler.__class__.__name__}")
+            logger.debug("Handling message with %s", handler.__class__.__name__)
             res: HandlerResult = await handler.handle_message(streamer, message, previous_active=previous_active)
             if res == HandlerResult.HANDLED:
                 return
@@ -428,17 +430,15 @@ class IAmBotHandler(CommonMessagesHandler):
     async def handle(self, streamer: User, message: ChatMessageWebhookEventSchema) -> HandlerResult:
         if self._RE_BOT_QUESTION.match(message.message.text.lower()):
             if random.random() < 0.1:
-                asyncio.create_task(
+                spawn_logged_task(
                     call_with_delay(
-                        0.5,
-                        self.send_response(chat=streamer, message="Конеяно я бот!"),  # опечатка намеренно
-                    )
+                        0.5, self.send_response(chat=streamer, message="Конеяно я бот!")
+                    ),  # опечатка намеренно
+                    name="chat:iam_bot:typo",
                 )
-                asyncio.create_task(
-                    call_with_delay(
-                        2.5,
-                        self.send_response(chat=streamer, message="конечно* 👀"),
-                    )
+                spawn_logged_task(
+                    call_with_delay(2.5, self.send_response(chat=streamer, message="конечно* 👀")),
+                    name="chat:iam_bot:typo_fix",
                 )
             else:
                 replies = [

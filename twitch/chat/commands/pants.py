@@ -21,6 +21,7 @@ from twitch.state_manager import SMParam, StateManager, cooldown_ttl
 from twitch.user_list_manager import ActiveChatter, UserListManager
 from twitch.utils import BOT_ALIAS, MOD_ALIAS, extract_targets
 from utils.misc import call_with_delay, run_in_clean_otel_context
+from utils.observability import spawn_logged_task
 from utils.pants import PantsStyle
 
 logger = logging.getLogger(__name__)
@@ -240,10 +241,11 @@ class PantsRaffleMixin:
                 param=param,
                 ttl=RAFFLE_STATE_TTL_SEC,
             )
-        asyncio.create_task(
+        spawn_logged_task(
             call_with_delay(
                 RAFFLE_FINISH_DELAY_SEC, run_in_clean_otel_context(self.finish_raffle(channel, target.name))
-            )
+            ),
+            name=f"pants_raffle_finish:{channel.login_name}",
         )
 
     async def _raffle_intact(self, channel: User, target: str, winner_entry: list[Any]) -> bool:
@@ -274,7 +276,7 @@ class PantsRaffleMixin:
 
     async def finish_raffle(self, channel: User, target: str) -> None:
         """Финал: выбор победителя, анонс, запись передачи в журнал, ачивка."""
-        logger.info(f"Finishing raffle for channel {channel.login_name}")
+        logger.info("Finishing raffle for channel %s", channel.login_name)
         with tracer.start_as_current_span("Pants Raffle: Processing Result"):
             target_from_sm = await self._state_manager.get_state(
                 channel=channel.login_name, command=self._raffle_command_name, param=SMParam.USER
@@ -286,7 +288,7 @@ class PantsRaffleMixin:
                 channel=channel.login_name, command=self._raffle_command_name, param=SMParam.RAFFLE_INFO
             )
             ctx = RaffleContext.from_state(ctx_raw)
-            logger.info(f"Participants: {participants}")
+            logger.info("Participants: %s", participants)
             if participants is None or not target_from_sm or target_from_sm.lower() != target.lower():
                 logger.info("Raffle was canceled")
                 return
@@ -317,7 +319,7 @@ class PantsRaffleMixin:
             winner_entry: list[Any] = random.choice(list(participants))
             winner_name: str = winner_entry[2]
             fight_rival = _fight_rival(participants, winner_entry)
-            logger.info(f"winner = {winner_name}")
+            logger.info("winner = %s", winner_name)
 
             # Информируем об окончании розыгрыша
             participants_count = len(participants)
@@ -442,7 +444,7 @@ class PantsCommand(PantsRaffleMixin, SimpleCDCommand):
             partial(self.chatters.get_random_active_bot, streamer, include_self=False),
             partial(self.chatters.get_random_active_mod, streamer),
         )
-        logger.info(f"Target = {targets}")
+        logger.debug("Target = %s", targets)
         if not targets:
             words = {word.lower() for word in message.split()}
             if words & BOT_ALIAS:
@@ -493,10 +495,10 @@ class PantsCommand(PantsRaffleMixin, SimpleCDCommand):
         targets = [usr for usr in targets if not (await self.check_denied(usr))]
         if len(targets) > 0:
             target = random.choice(targets)
-            logger.info(f"Chosen random target: {target}")
+            logger.debug("Chosen random target: %s", target)
             return target, None
 
-        logger.info("No targets")
+        logger.debug("No targets")
         users_with_cd = [(k, v) for k, v in users_last_ts.items() if v is not None]
         if not users_with_cd:
             return None, "К сожалению, в чате нет пользователей, чьи трусы можно было бы разыграть"
@@ -510,13 +512,13 @@ class PantsCommand(PantsRaffleMixin, SimpleCDCommand):
         )
 
     async def _handle(self, streamer: User, user: str, message: str) -> str | None:
-        logger.info("Handle pants raffle")
+        logger.debug("Handle pants raffle")
 
         # Проверка — идёт ли уже розыгрыш (потерянный после рестарта/сбоя
         # финишёра чистится прямо здесь и пускает новый)
         pants_user = await get_live_raffle_target(self._state_manager, streamer.login_name)
         if pants_user:
-            logger.info("Cancel, because raffle is active on channel")
+            logger.debug("Cancel, because raffle is active on channel")
             return f"Невозможно начать новый розыгрыш трусов, пока не разыграли трусы @{pants_user}"
 
         # Берём активных чаттерсов: имя + twitch-id (ключ TARGET_COOLDOWN — по id,
@@ -530,7 +532,7 @@ class PantsCommand(PantsRaffleMixin, SimpleCDCommand):
         if reject:
             return reject
 
-        logger.info(f"Parsed target: {target}")
+        logger.debug("Parsed target: %s", target)
 
         # Выбор рандомной цели
         if not target:
@@ -550,8 +552,11 @@ class PantsCommand(PantsRaffleMixin, SimpleCDCommand):
             user=_target_key(target_ids, target),
             param=SMParam.TARGET_COOLDOWN,
         )
-        logger.info(
-            f"last_ts for target = {last_ts}, time = {time()}, delta = {(time() - last_ts) if last_ts else None}"
+        logger.debug(
+            "last_ts for target = %s, time = %s, delta = %s",
+            last_ts,
+            time(),
+            (time() - last_ts) if last_ts else None,
         )
         if last_ts and time() - last_ts < self.cooldown_timer_per_target:
             return f"Трусы @{target} уже были недавно разыграны. Давайте позволим @{target} сперва найти и надеть новые трусы, а потом уже разыграем их"

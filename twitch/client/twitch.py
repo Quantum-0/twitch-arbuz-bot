@@ -755,7 +755,7 @@ class Twitch:
             )
             app_token = response.json()["access_token"]
             for user in users:
-                logger.info(f"Subscribing to messages to channel `{user.login_name}`...")
+                logger.info("Subscribing to messages to channel `%s`...", user.login_name)
                 response = await client.post(
                     "https://api.twitch.tv/helix/eventsub/subscriptions",
                     headers={

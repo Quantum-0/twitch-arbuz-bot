@@ -1,4 +1,3 @@
-import asyncio
 import logging
 from collections.abc import Callable
 from typing import Annotated
@@ -17,6 +16,7 @@ from container import Container
 from database.models import TelegramSettings, User
 from dependencies import get_db
 from twitch.client.twitch import Twitch
+from utils.observability import spawn_logged_task
 
 router = APIRouter(prefix="", tags=["Service"])
 
@@ -86,7 +86,7 @@ async def callback(
         db.add(user)
 
     await db.commit()
-    asyncio.create_task(_run_login_callback_task(user), name="login_callback_task")
+    spawn_logged_task(_run_login_callback_task(user), name="login_callback_task")
 
     request.session["user_id"] = user_id
     return RedirectResponse(url="/panel")
@@ -170,10 +170,10 @@ async def login_callback_task(  # noqa: C901
     ]
 
     if shoutout_to_raid_is_enabled and not subs_for_raid:
-        logger.warning(f"Found missing raid eventsub for user `{user}`. Re-subscribed!")
+        logger.warning("Found missing raid eventsub for user `%s`. Re-subscribed!", user)
         await twitch.subscribe_raid(user)
     elif not shoutout_to_raid_is_enabled and subs_for_raid:
-        logger.warning(f"Found unused raid eventsubs for user `{user}`. Unsubscribing..")
+        logger.warning("Found unused raid eventsubs for user `%s`. Unsubscribing..", user)
         for sub in subs_for_raid:
             await twitch.unsubscribe_event_sub(sub.id)
 
@@ -181,7 +181,7 @@ async def login_callback_task(  # noqa: C901
     # Если тогл включён, но подписок нет — пытаемся пересоздать. При неудаче
     # снимаем галочку, чтобы юзер видел реальное состояние в панели управления.
     if telegram_stream_enabled and (not subs_for_stream_online or not subs_for_stream_offline):
-        logger.warning(f"Found missing stream eventsub for user `{user}`. Re-subscribing!")
+        logger.warning("Found missing stream eventsub for user `%s`. Re-subscribing!", user)
         try:
             if not subs_for_stream_online:
                 await twitch.subscribe_stream_online(user)
@@ -189,7 +189,8 @@ async def login_callback_task(  # noqa: C901
                 await twitch.subscribe_stream_offline(user)
         except Exception:
             logger.error(
-                f"Failed to re-subscribe stream eventsub for user `{user}`. Disabling toggle.",
+                "Failed to re-subscribe stream eventsub for user `%s`. Disabling toggle.",
+                user,
                 exc_info=True,
             )
             async with db_session_factory() as session:
@@ -200,13 +201,13 @@ async def login_callback_task(  # noqa: C901
                 )
                 await session.commit()
     elif not telegram_stream_enabled and (subs_for_stream_online or subs_for_stream_offline):
-        logger.warning(f"Found unused stream eventsubs for user `{user}`. Unsubscribing..")
+        logger.warning("Found unused stream eventsubs for user `%s`. Unsubscribing..", user)
         for sub in [*subs_for_stream_online, *subs_for_stream_offline]:
             await twitch.unsubscribe_event_sub(sub.id)
 
     for sub in subs_for_rewards:
         if sub.condition.get("reward_id") not in {str(ai_stickers_reward), str(memealerts_reward)}:
-            logger.warning(f"Found extra eventsubs for user `{user}`. Unsubscribing..")
+            logger.warning("Found extra eventsubs for user `%s`. Unsubscribing..", user)
             await twitch.unsubscribe_event_sub(sub.id)
 
     sub_for_memecoins_exist = any(
@@ -217,14 +218,14 @@ async def login_callback_task(  # noqa: C901
     )
 
     if memealerts_reward and not sub_for_memecoins_exist:
-        logger.warning(f"Found missing memealerts reward eventsub for user `{user}`. Re-subscribed!")
+        logger.warning("Found missing memealerts reward eventsub for user `%s`. Re-subscribed!", user)
         await twitch.subscribe_reward(user, memealerts_reward)
 
     if ai_stickers_reward and not sub_for_ai_stickers_exist:
-        logger.warning(f"Found missing ai sticker reward eventsub for user `{user}`. Re-subscribed!")
+        logger.warning("Found missing ai sticker reward eventsub for user `%s`. Re-subscribed!", user)
         await twitch.subscribe_reward(user, ai_stickers_reward)
 
-    logger.info(f"Post-login validation for user {user} is done!")
+    logger.info("Post-login validation for user %s is done!", user)
 
 
 async def _run_login_callback_task(user: User) -> None:

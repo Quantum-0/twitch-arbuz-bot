@@ -339,7 +339,7 @@ class RedisStateManager(StateManager):
                         if expired_key.startswith("sm:"):
                             await _cleanup_expired_sm_key(client, expired_key)
                 except aioredis.RedisError as e:
-                    logger.warning(f"Ошибка соединения: {e}. Ожидание 5 секунд...")
+                    logger.warning("Ошибка соединения: %s. Ожидание 5 секунд...", e)
                     await asyncio.sleep(5)
                     if pubsub:
                         with suppress(aioredis.RedisError):
