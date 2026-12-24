@@ -822,7 +822,7 @@ class TestUserListManager:
         assert [entry[:2] for entry in entries] == [("Vasya", 42)]
         # Прежний API не изменился
         assert ulm.get_active_users("chan")[0][0] == "Vasya"
-        assert ulm.get_last_active("chan", "vasya") is not False
+        assert ulm.get_last_active("chan", "vasya") is not None  # известный зритель — timestamp
 
     async def test_handle_returns_previous_activity(self, monkeypatch):
         """handle возвращает прежнюю активность автора — до записи текущего сообщения."""
