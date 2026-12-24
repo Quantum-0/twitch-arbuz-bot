@@ -7,7 +7,7 @@ from twitchAPI.type import AuthScope, TwitchResourceNotFound, UnauthorizedExcept
 import twitch.client.twitch as twitch_module
 from config import user_scope
 from services.twitch_token_service import TwitchTokenExpiredError
-from twitch.client.twitch import Twitch
+from twitch.client.twitch import RewardProblem, Twitch
 
 
 def build_user(access_token: str | None = "token", refresh_token: str | None = "refresh") -> SimpleNamespace:
@@ -88,7 +88,7 @@ async def test_validate_reward_subscription_treats_404_as_missing(monkeypatch: p
 
     problems = await Twitch.validate_reward_subscription(user=build_user(), reward_id="abc")  # type: ignore[arg-type]
 
-    assert problems == ["Награда не найдена"]
+    assert problems == [RewardProblem.REWARD_MISSING]
 
 
 async def test_reauth_decorator_converts_auth_errors() -> None:

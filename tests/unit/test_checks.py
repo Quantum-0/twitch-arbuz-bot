@@ -25,6 +25,7 @@ from exceptions import (
 from main import app
 from schemas.memealerts import MAChannel, MAUserInfo
 from services.twitch_token_service import TwitchTokenExpiredError
+from twitch.client.twitch import RewardProblem
 
 
 def _make_override(fake):
@@ -262,8 +263,8 @@ class TestMemealertsToken:
 class TestRewardChecks:
     async def test_reward_response_states(self):
         assert checks_mod._reward_check_response([]).state == "ok"
-        assert checks_mod._reward_check_response(["Награда не найдена"]).state == "missing"
-        assert checks_mod._reward_check_response(["Что-то сломалось"]).state == "broken"
+        assert checks_mod._reward_check_response([RewardProblem.REWARD_MISSING]).state == "missing"
+        assert checks_mod._reward_check_response([RewardProblem.SUBSCRIPTION_NOT_ACTIVE]).state == "broken"
 
     async def test_memealerts_reward_ok(self, client, user_auth_mock, twitch_fake, db_session, test_user):
         test_user.memealerts.memealerts_reward = uuid4()

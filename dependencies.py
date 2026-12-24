@@ -378,6 +378,7 @@ async def lifespan(app: "FastAPI | None" = None):
     except Exception:
         logging.getLogger(__name__).warning("reward_eventsub: подписки не сняты при остановке", exc_info=True)
 
+    await twitch.close()  # общий httpx-клиент прямых запросов к Helix
     await tts_service.shutdown()
     await stickers_processor.stop()
     await async_engine.dispose()

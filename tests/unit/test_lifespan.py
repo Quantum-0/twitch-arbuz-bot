@@ -83,6 +83,7 @@ class FakeContainer:
         self.redis_inst = FakeRedis()
         self.twitch_svc = SimpleNamespace(
             startup=AsyncMock(),
+            close=AsyncMock(),
             unsubscribe_event_sub=AsyncMock(),
             find_channel_reward_subscriptions=AsyncMock(return_value=[]),
         )
@@ -225,7 +226,8 @@ class TestLifespanStartup:
         assert set(c.scheduler_svc.jobs) == EXPECTED_JOBS
         assert c.scheduler_svc.started
         assert c.scheduler_svc.shutdown_called
-        # Shutdown-порядок: tts → stickers → engine → redis → unwire
+        # Shutdown-порядок: twitch (общий http-клиент) → tts → stickers → engine → redis → unwire
+        c.twitch_svc.close.assert_awaited_once()
         c.tts_svc.shutdown.assert_awaited_once()
         c.stickers_svc.stop.assert_awaited_once()
         assert c.wired

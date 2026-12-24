@@ -30,6 +30,7 @@ from routers.api.user_api import (
     upload_reference,
 )
 from services.twitch_token_service import TwitchTokenExpiredError
+from twitch.client.twitch import RewardProblem
 from utils.enums import SSEChannel
 from utils.overlay_secret import compute_legacy_overlay_secret
 
@@ -252,6 +253,41 @@ async def test_update_settings_saves_fields(client, user_auth_mock, test_user, d
     chat_bot.update_bot_channels.assert_awaited_once()
 
 
+async def test_update_settings_without_chat_bot_flag_skips_channel_rebuild(client, user_auth_mock, test_user):
+    """Пересборка подписок на чаты листает все подписки приложения — только при смене флага."""
+    chat_bot = Mock(update_bot_channels=AsyncMock(), send_message=AsyncMock())
+
+    with provide_overrides(update_settings, {"chat_bot": chat_bot, "twitch": fake_twitch()}):
+        resp = await client.post("/api/user/update_settings", data={"enable_dice": "true"})
+
+    assert resp.status_code == 200
+    chat_bot.update_bot_channels.assert_not_awaited()
+
+
+async def test_update_settings_same_chat_bot_flag_skips_channel_rebuild(client, user_auth_mock, test_user, db_session):
+    test_user.settings.enable_chat_bot = True
+    await db_session.commit()
+    chat_bot = Mock(update_bot_channels=AsyncMock(), send_message=AsyncMock())
+
+    with provide_overrides(update_settings, {"chat_bot": chat_bot, "twitch": fake_twitch()}):
+        resp = await client.post("/api/user/update_settings", data={"enable_chat_bot": "true", "enable_dice": "true"})
+
+    assert resp.status_code == 200
+    chat_bot.update_bot_channels.assert_not_awaited()
+
+
+async def test_update_settings_chat_bot_off_rebuilds_channels(client, user_auth_mock, test_user, db_session):
+    test_user.settings.enable_chat_bot = True
+    await db_session.commit()
+    chat_bot = Mock(update_bot_channels=AsyncMock(), send_message=AsyncMock())
+
+    with provide_overrides(update_settings, {"chat_bot": chat_bot, "twitch": fake_twitch()}):
+        resp = await client.post("/api/user/update_settings", data={"enable_chat_bot": "false"})
+
+    assert resp.status_code == 200
+    chat_bot.update_bot_channels.assert_awaited_once()
+
+
 async def test_update_settings_shoutout_conflict(client, user_auth_mock, test_user):
     chat_bot = Mock(update_bot_channels=AsyncMock())
     twitch = fake_twitch(subscribe_raid=AsyncMock(side_effect=http_error(409)))
@@ -315,7 +351,7 @@ async def test_setup_ai_stickers_already_enabled(client, user_auth_mock, test_us
 async def test_setup_ai_stickers_reward_lost_recreates(client, user_auth_mock, test_user, db_session):
     test_user.settings.ai_sticker_reward_id = uuid.uuid4()
     await db_session.commit()
-    twitch = fake_twitch(validate_reward_subscription=AsyncMock(return_value="Награда не найдена"))
+    twitch = fake_twitch(validate_reward_subscription=AsyncMock(return_value=[RewardProblem.REWARD_MISSING]))
 
     with provide_overrides(setup_ai_stickers, {"twitch": twitch}):
         resp = await client.post("/api/user/setup-ai-stickers", params={"enable": "true"})
@@ -329,7 +365,7 @@ async def test_setup_ai_stickers_reward_lost_recreates(client, user_auth_mock, t
 async def test_setup_ai_stickers_restores_subscription(client, user_auth_mock, test_user, db_session):
     test_user.settings.ai_sticker_reward_id = uuid.uuid4()
     await db_session.commit()
-    twitch = fake_twitch(validate_reward_subscription=AsyncMock(return_value="подписка сломана"))
+    twitch = fake_twitch(validate_reward_subscription=AsyncMock(return_value=[RewardProblem.SUBSCRIPTION_MISSING]))
 
     with provide_overrides(setup_ai_stickers, {"twitch": twitch}):
         resp = await client.post("/api/user/setup-ai-stickers", params={"enable": "true"})
@@ -505,7 +541,7 @@ async def test_setup_tts_restores_subscription(client, user_auth_mock, test_user
     twitch = fake_twitch()
     with provide_overrides(setup_tts, {"twitch": twitch}):
         await client.post("/api/user/setup-tts", params={"enable": "true"})
-        twitch.validate_reward_subscription = AsyncMock(return_value="подписка сломана")
+        twitch.validate_reward_subscription = AsyncMock(return_value=[RewardProblem.SUBSCRIPTION_MISSING])
 
         resp = await client.post("/api/user/setup-tts", params={"enable": "true"})
 

@@ -6,7 +6,7 @@ import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from functools import wraps
-from typing import Any, TypeVar, overload
+from typing import Any, TypeVar, cast, overload
 from uuid import UUID
 
 import httpx
@@ -112,10 +112,47 @@ async def _user_twitch_client(user: User, scope: list[AuthScope] | None = None) 
 _APP_TOKEN_REDIS_KEY = "twitch:app_access_token"  # noqa: S105
 _APP_TOKEN_TTL = 300
 
-# ── Подписка «на все награды канала» для SSE-канала reward (services/reward_eventsub.py) ──
+# ── Адреса Helix и OAuth для прямых запросов (мимо twitchAPI) ──
+_OAUTH_TOKEN_URL = "https://id.twitch.tv/oauth2/token"  # noqa: S105
+_CHAT_MESSAGES_URL = "https://api.twitch.tv/helix/chat/messages"
+_EXTENSION_CHAT_URL = "https://api.twitch.tv/helix/extensions/chat"
 _EVENTSUB_SUBSCRIPTIONS_URL = "https://api.twitch.tv/helix/eventsub/subscriptions"
 # Страховка от бесконечной пагинации (размер страницы выбирает Twitch).
 _EVENTSUB_MAX_PAGES = 200
+
+# Тип подписки на сообщения чата канала (condition.user_id — бот-аккаунт).
+_CHAT_MESSAGE_SUB_TYPE = "channel.chat.message"
+
+# Таймаут общего httpx-клиента, сек — на каждый запрос целиком (connect/read/write/pool).
+_HTTP_TIMEOUT = 10.0
+
+# Срок жизни списка подписок приложения в памяти (``Twitch.get_subscriptions``).
+_SUBSCRIPTIONS_CACHE_TTL = 5.0
+
+# Ключи условия подписки, в которых стоит id канала: по ним отписка находит подписки
+# канала среди всех подписок приложения.
+_CHANNEL_CONDITION_KEYS = ("broadcaster_user_id", "to_broadcaster_user_id")
+
+
+@dataclass(frozen=True)
+class _EventSubKind:
+    """Тип подписки EventSub (cost=0, хватает app-токена): версия и условие по id канала."""
+
+    version: str
+    condition: Callable[[str], dict[str, str]]
+
+
+# Подписки, которые ``Twitch.subscribe`` создаёт по имени типа.
+_EVENTSUB_KINDS: dict[str, _EventSubKind] = {
+    "channel.raid": _EventSubKind("1", lambda channel: {"to_broadcaster_user_id": channel}),
+    "channel.follow": _EventSubKind(
+        "2", lambda channel: {"broadcaster_user_id": channel, "moderator_user_id": channel}
+    ),
+    "channel.subscribe": _EventSubKind("1", lambda channel: {"broadcaster_user_id": channel}),
+    "channel.subscription.message": _EventSubKind("1", lambda channel: {"broadcaster_user_id": channel}),
+    "stream.online": _EventSubKind("1", lambda channel: {"broadcaster_user_id": channel}),
+    "stream.offline": _EventSubKind("1", lambda channel: {"broadcaster_user_id": channel}),
+}
 
 # ── Авто-shoutout: POST /helix/chat/shoutouts напрямую, в обход twitchAPI ────
 # twitchAPI на 429 молча засыпает до Ratelimit-Reset и возвращает None, не повторив
@@ -142,6 +179,42 @@ def _twitch_error_message(resp: httpx.Response) -> str:
     except ValueError:
         return resp.text[:200]
     return str(data.get("message", "")) if isinstance(data, dict) else resp.text[:200]
+
+
+def _app_auth_headers(app_token: str) -> dict[str, str]:
+    """Заголовки Helix для запроса с app access token (client_credentials grant)."""
+    return {
+        "Authorization": f"Bearer {app_token}",
+        "Client-Id": settings.twitch.client_id,
+        "Content-Type": "application/json",
+    }
+
+
+class TwitchApiError(Exception):
+    """Twitch ответил ошибкой на прямой запрос к Helix (мимо twitchAPI).
+
+    ``status_code`` — статус ответа, ``message`` — его тело. Что делать дальше, решает
+    вызывающий код: ``send_chat_message`` повторяет отправку через twitchAPI.
+    """
+
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(f"Twitch error: {status_code} {message}")
+        self.status_code = status_code
+        self.message = message
+
+
+class RewardProblem(enum.Enum):
+    """Что не так с наградой или подпиской на неё (``Twitch.validate_reward_subscription``).
+
+    Только коды: тексты для панели — в роутерах (``routers/api/user/checks.py``).
+    """
+
+    REWARD_MISSING = "reward_missing"  # удалена на стороне Twitch
+    REWARD_DISABLED = "reward_disabled"
+    USER_INPUT_DISABLED = "user_input_disabled"
+    SKIP_REQUEST_QUEUE = "skip_request_queue"  # включён пропуск очереди на награды
+    SUBSCRIPTION_NOT_ACTIVE = "subscription_not_active"
+    SUBSCRIPTION_MISSING = "subscription_missing"
 
 
 class ShoutoutStatus(enum.Enum):
@@ -204,35 +277,51 @@ class Twitch:
 
     def __init__(self, redis: aioredis.Redis):
         self._redis = redis
+        self._http_client: httpx.AsyncClient | None = None
+        # (момент выборки, подписки) — кэш get_subscriptions
+        self._subscriptions_cache: tuple[float, list[EventSubSubscription]] | None = None
+
+    def _http(self) -> httpx.AsyncClient:
+        """Общий httpx-клиент с таймаутом по умолчанию — один на все прямые запросы к Helix,
+        соединения переиспользуются. Создаётся при первом запросе, закрывается в ``close``."""
+        if self._http_client is None:
+            self._http_client = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
+        return self._http_client
+
+    async def close(self) -> None:
+        """Закрыть общий httpx-клиент — при остановке приложения."""
+        if self._http_client is not None:
+            await self._http_client.aclose()
+            self._http_client = None
 
     async def _get_app_access_token(self) -> str:
         """App access token (client_credentials grant) с кэшем в Redis (TTL 5 мин).
 
-        Используется для EventSub-подписок stream.online / stream.offline / channel.raid.
-        Все эти подписки cost=0 и не требуют user-scopes — достаточно app token.
+        Единственная точка получения app-токена: подписки EventSub и прямые запросы к Helix
+        (stream.online / stream.offline / channel.raid, «все награды канала» — cost=0,
+        user-scopes не нужны).
         """
         cached = await self._redis.get(_APP_TOKEN_REDIS_KEY)
         if cached:
             return cached  # type: ignore[return-value]
 
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                "https://id.twitch.tv/oauth2/token",
-                params={
-                    "client_id": settings.twitch.client_id,
-                    "client_secret": settings.twitch.client_secret.get_secret_value(),
-                    "grant_type": "client_credentials",
-                },
-                timeout=10,
-            )
-            response.raise_for_status()
-            token = response.json()["access_token"]
+        response = await self._http().post(
+            _OAUTH_TOKEN_URL,
+            params={
+                "client_id": settings.twitch.client_id,
+                "client_secret": settings.twitch.client_secret.get_secret_value(),
+                "grant_type": "client_credentials",
+            },
+        )
+        response.raise_for_status()
+        token = response.json()["access_token"]
 
         await self._redis.set(_APP_TOKEN_REDIS_KEY, token, ex=_APP_TOKEN_TTL)
         return token
 
-    async def startup(self):
-        """Инициализация ботового клиента Helix.
+    @staticmethod
+    async def _build_bot_client() -> TwitchClient:
+        """Клиент twitchAPI от лица бота: токены из env, счётчик live-метрики на месте.
 
         Access-токен из env почти всегда протухший (Twitch выдаёт их на часы):
         twitchAPI валидирует его, получает 401 и сам делает refresh по
@@ -246,10 +335,10 @@ class Twitch:
             settings.twitch.bot_refresh_token.get_secret_value(),
         )
         # Live-метрика twitch_api_calls: обёртка над приватным _api_request
-        # twitchAPI ловит все вызовы Helix через клиент (они идут через aiohttp
+        # twitchAPI ловит все вызовы Helix через клиента (они идут через aiohttp
         # мимо httpx-счётчика). Приватный метод — хрупкое место при апгрейде
         # twitchAPI (пин 4.5.x): если метод пропадёт — warning и без счётчика,
-        # а не падение стартапа.
+        # а не падение старта.
         orig_api_request = getattr(twitch, "_api_request", None)
         if orig_api_request is not None:
 
@@ -260,7 +349,11 @@ class Twitch:
             twitch._api_request = _counting_api_request  # type: ignore[method-assign]
         else:
             logger.warning("twitchAPI _api_request not found; twitch_api_calls live-metric disabled")
-        self._twitch = twitch
+        return twitch
+
+    async def startup(self):
+        """Инициализация ботового клиента Helix."""
+        self._twitch = await self._build_bot_client()
 
     def get_bot_auth_token(self) -> str | None:
         """Текущий user-токен бот-аккаунта (None — клиент ещё не стартовал)."""
@@ -275,30 +368,25 @@ class Twitch:
         message: str,
         reply_parent_message_id: str | None = None,
     ):
-        async with httpx.AsyncClient() as client:
-            payload = {
-                "broadcaster_id": broadcaster_id,
-                "sender_id": sender_id,
-                "message": message,
-            }
+        payload: dict[str, str] = {
+            "broadcaster_id": broadcaster_id,
+            "sender_id": sender_id,
+            "message": message,
+        }
+        if reply_parent_message_id:
+            payload["reply_parent_message_id"] = reply_parent_message_id
 
-            if reply_parent_message_id:
-                payload["reply_parent_message_id"] = reply_parent_message_id
+        resp = await self._http().post(
+            _CHAT_MESSAGES_URL,
+            # Пустой токен (клиент twitchAPI ещё без app-токена) даст 401 — как и «Bearer None» раньше
+            headers=_app_auth_headers(self._twitch.get_app_token() or ""),
+            json=payload,
+        )
 
-            resp = await client.post(
-                "https://api.twitch.tv/helix/chat/messages",
-                headers={
-                    "Authorization": f"Bearer {self._twitch.get_app_token()}",
-                    "Client-Id": settings.twitch.client_id,
-                    "Content-Type": "application/json",
-                },
-                json=payload,
-            )
+        if resp.status_code != 200:
+            raise TwitchApiError(resp.status_code, resp.text)
 
-            if resp.status_code != 200:
-                raise Exception(f"Twitch error: {resp.status_code} {resp.text}")
-
-            return resp.json()
+        return resp.json()
 
     @tracer.start_as_current_span("Twitch: Sending extension chat message")
     async def send_extension_chat_message(
@@ -313,21 +401,20 @@ class Twitch:
             current_span.set_attribute("msg.text", text)
             current_span.set_attribute("msg.broadcaster_id", broadcaster_id)
 
-        async with httpx.AsyncClient() as client:
-            return await client.post(
-                "https://api.twitch.tv/helix/extensions/chat",
-                params={"broadcaster_id": broadcaster_id},
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Client-Id": settings.twitch.extension_id,
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "text": text[:280],
-                    "extension_id": settings.twitch.extension_id,
-                    "extension_version": settings.twitch.extension_version,
-                },
-            )
+        return await self._http().post(
+            _EXTENSION_CHAT_URL,
+            params={"broadcaster_id": broadcaster_id},
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Client-Id": settings.twitch.extension_id,
+                "Content-Type": "application/json",
+            },
+            json={
+                "text": text[:280],
+                "extension_id": settings.twitch.extension_id,
+                "extension_version": settings.twitch.extension_version,
+            },
+        )
 
     async def build_chat_client(self) -> Chat:
         return await Chat(self._twitch)
@@ -344,19 +431,18 @@ class Twitch:
         """
         resp: httpx.Response
         for attempt in (0, 1):
-            async with httpx.AsyncClient(timeout=10) as client:
-                resp = await client.post(
-                    _SHOUTOUT_URL,
-                    params={
-                        "from_broadcaster_id": user.twitch_id,
-                        "to_broadcaster_id": str(shoutout_to),
-                        "moderator_id": _SHOUTOUT_MODERATOR_ID,
-                    },
-                    headers={
-                        "Authorization": f"Bearer {self._twitch.get_user_auth_token()}",
-                        "Client-Id": settings.twitch.client_id,
-                    },
-                )
+            resp = await self._http().post(
+                _SHOUTOUT_URL,
+                params={
+                    "from_broadcaster_id": user.twitch_id,
+                    "to_broadcaster_id": str(shoutout_to),
+                    "moderator_id": _SHOUTOUT_MODERATOR_ID,
+                },
+                headers={
+                    "Authorization": f"Bearer {self._twitch.get_user_auth_token()}",
+                    "Client-Id": settings.twitch.client_id,
+                },
+            )
             if resp.status_code != 401 or attempt:
                 break
             try:
@@ -414,10 +500,9 @@ class Twitch:
             is_user_input_required=is_user_input_required,
         )
 
-    @classmethod
     @_reauth_on_auth_error
     async def update_reward(
-        cls,
+        self,
         user: User,
         reward_id: UUID,
         *,
@@ -472,7 +557,7 @@ class Twitch:
             memecoins_reward_subscription = None
 
         if not memecoins_reward_subscription:
-            await cls.subscribe_reward(user=user, reward_id=reward_id)
+            await self.subscribe_reward(user=user, reward_id=reward_id)
 
     @staticmethod
     @_reauth_on_auth_error
@@ -503,7 +588,8 @@ class Twitch:
         user: User,
         reward_id: str,
         subscription_id: str | None = None,
-    ) -> list[str]:
+    ) -> list[RewardProblem]:
+        """Что не так с наградой и подпиской на неё; пустой список — всё в порядке."""
         twitch_user = await _user_twitch_client(user)
         try:
             rewards = await twitch_user.get_custom_reward(
@@ -514,17 +600,17 @@ class Twitch:
         except TwitchResourceNotFound:
             # Награда удалена на стороне Twitch: get_custom_reward отвечает 404,
             # а не пустым списком — это ожидаемое состояние «missing» для панели.
-            return ["Награда не найдена"]
+            return [RewardProblem.REWARD_MISSING]
         if len(rewards) == 0:
-            return ["Награда не найдена"]
+            return [RewardProblem.REWARD_MISSING]
 
-        problems = []
+        problems: list[RewardProblem] = []
         if not rewards[0].is_enabled:
-            problems.append("Награда отключена")
+            problems.append(RewardProblem.REWARD_DISABLED)
         if not rewards[0].is_user_input_required:
-            problems.append("Ввод имени пользователя отключён")
+            problems.append(RewardProblem.USER_INPUT_DISABLED)
         if rewards[0].should_redemptions_skip_request_queue:
-            problems.append("Включён пропуск очереди на награды")
+            problems.append(RewardProblem.SKIP_REQUEST_QUEUE)
         if problems:
             return problems
 
@@ -543,23 +629,30 @@ class Twitch:
                 continue
             if sub.status == "enabled":
                 return []
-            return ["Подписка на награду не активна"]
-        return ["Подписка на награду не найдена"]
+            return [RewardProblem.SUBSCRIPTION_NOT_ACTIVE]
+        return [RewardProblem.SUBSCRIPTION_MISSING]
+
+    @overload
+    async def get_streams(self, users: Sequence[User]) -> dict[User, Stream | None]: ...
+
+    @overload
+    async def get_streams(self, users: Sequence[str]) -> dict[str, Stream | None]: ...
 
     async def get_streams(
         self, users: Sequence[User] | Sequence[str]
     ) -> dict[User, Stream | None] | dict[str, Stream | None]:
+        """Живые стримы по пользователям (``User`` или логин): значение — стрим или None."""
+
+        def login_of(user: User | str) -> str:
+            return user if isinstance(user, str) else user.login_name
+
         streams: dict[str, Stream] = {}
-        for batch in batched(users, 100):
-            streams.update(
-                {
-                    x.user_login: x
-                    async for x in self._twitch.get_streams(
-                        user_login=[(user if isinstance(user, str) else user.login_name) for user in batch]
-                    )
-                }
-            )
-        return {user: streams.get(user if isinstance(user, str) else user.login_name) for user in users}
+        for batch in batched([login_of(user) for user in users], 100):
+            streams.update({x.user_login: x async for x in self._twitch.get_streams(user_login=list(batch))})
+        return cast(
+            "dict[User, Stream | None] | dict[str, Stream | None]",
+            {user: streams.get(login_of(user)) for user in users},
+        )
 
     async def search_categories(self, query: str, first: int = 20) -> list[SearchCategoryResult]:
         """Поиск категорий по названию (GET /helix/search/categories) — только первая страница.
@@ -595,17 +688,12 @@ class Twitch:
         if not user.access_token or not user.refresh_token:
             raise TwitchTokenExpiredError("no_token", "У пользователя нет токенов Twitch")
         token = await get_container().twitch_token_service().get_valid_access_token(user)
-        async with httpx.AsyncClient(timeout=10) as client:
-            resp = await client.patch(
-                _CHANNELS_URL,
-                params={"broadcaster_id": user.twitch_id},
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Client-Id": settings.twitch.client_id,
-                    "Content-Type": "application/json",
-                },
-                json={"game_id": game_id},
-            )
+        resp = await self._http().patch(
+            _CHANNELS_URL,
+            params={"broadcaster_id": user.twitch_id},
+            headers=_app_auth_headers(token),
+            json={"game_id": game_id},
+        )
         if resp.status_code == 204:
             return SetChannelGameResult(SetChannelGameStatus.SUCCESS, http_status=204)
         statuses = {
@@ -722,132 +810,120 @@ class Twitch:
             )
 
     async def get_subscriptions(self) -> list[EventSubSubscription]:
+        """Все подписки приложения EventSub.
+
+        Держит список ``_SUBSCRIPTIONS_CACHE_TTL`` секунд: каждый вызов листает у Helix
+        все подписки приложения, а ``update_bot_channels`` и панели зовут его подряд.
+        Создание и снятие подписок через этот клиент сбрасывают кэш.
+        """
+        cached = self._subscriptions_cache
+        if cached is not None and time.monotonic() - cached[0] < _SUBSCRIPTIONS_CACHE_TTL:
+            return list(cached[1])
+        subs = await self._fetch_subscriptions()
+        self._subscriptions_cache = (time.monotonic(), subs)
+        return list(subs)
+
+    async def _fetch_subscriptions(self) -> list[EventSubSubscription]:
         try:
-            result = await self._twitch.get_eventsub_subscriptions()
-            res = []
-            async for item in result:
-                res.append(item)
-            return res
+            return [sub async for sub in await self._twitch.get_eventsub_subscriptions()]
         except UnauthorizedException:
-            # await self._twitch.refresh_used_token() ???
-            twitch = await TwitchClient(settings.twitch.client_id, settings.twitch.client_secret.get_secret_value())
-            await twitch.set_user_authentication(
-                settings.twitch.bot_access_token.get_secret_value(),
-                bot_scope,
-                settings.twitch.bot_refresh_token.get_secret_value(),
-            )
-            self._twitch = twitch
-            result = await self._twitch.get_eventsub_subscriptions()
-        res = []
-        async for item in result:
-            res.append(item)
-        return res
+            # Токен бота из env отклонён: клиент пересобирается на том же refresh-токене
+            # (он остаётся действительным), и список читается заново.
+            self._twitch = await self._build_bot_client()
+            return [sub async for sub in await self._twitch.get_eventsub_subscriptions()]
 
-    async def subscribe_chat_messages(self, *users: User) -> AsyncGenerator[tuple[User, bool, dict[str, Any]]]:
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                "https://id.twitch.tv/oauth2/token",
-                params={
-                    "client_id": settings.twitch.client_id,
-                    "client_secret": settings.twitch.client_secret.get_secret_value(),
-                    "grant_type": "client_credentials",
-                },
-            )
-            app_token = response.json()["access_token"]
-            for user in users:
-                logger.info("Subscribing to messages to channel `%s`...", user.login_name)
-                response = await client.post(
-                    "https://api.twitch.tv/helix/eventsub/subscriptions",
-                    headers={
-                        "Authorization": "Bearer " + app_token,
-                        "Client-Id": settings.twitch.client_id,
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "type": "channel.chat.message",
-                        "version": "1",
-                        "condition": {
-                            "broadcaster_user_id": str(user.twitch_id),
-                            "user_id": "957818216",
-                        },
-                        "transport": {
-                            "method": "webhook",
-                            "callback": str(settings.twitch.reward_redemption_webhook) + f"/{user.twitch_id}",
-                            "secret": settings.twitch.webhook_secret.get_secret_value(),
-                        },
-                    },
-                )
-                if not response.is_success:
-                    logger.error(response.json())
-                yield user, response.is_success, response.json()
+    def _drop_subscriptions_cache(self) -> None:
+        self._subscriptions_cache = None
 
-    async def unsubscribe_event_sub(self, sub_id: UUID | str):
-        await self._twitch.delete_eventsub_subscription(str(sub_id))
+    async def _create_subscription(
+        self, sub_type: str, version: str, condition: dict[str, str], *, callback_channel_id: str
+    ) -> httpx.Response:
+        """POST /helix/eventsub/subscriptions: webhook transport, app access token.
 
-    @staticmethod
-    async def subscribe_reward(user: User, reward_id: UUID | str):
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                "https://id.twitch.tv/oauth2/token",
-                params={
-                    "client_id": settings.twitch.client_id,
-                    "client_secret": settings.twitch.client_secret.get_secret_value(),
-                    "grant_type": "client_credentials",
-                },
+        Возвращает ответ как есть — статус проверяет вызывающий код (конфликт 409 и другие
+        ошибки прокидываются как ``httpx.HTTPStatusError``). Если Twitch отклонил app-токен
+        из кэша (401), токен берётся заново и запрос повторяется один раз.
+        """
+        payload = {
+            "type": sub_type,
+            "version": version,
+            "condition": condition,
+            "transport": {
+                "method": "webhook",
+                "callback": str(settings.twitch.reward_redemption_webhook) + f"/{callback_channel_id}",
+                "secret": settings.twitch.webhook_secret.get_secret_value(),
+            },
+        }
+        self._drop_subscriptions_cache()
+        app_token = await self._get_app_access_token()
+        response = await self._http().post(
+            _EVENTSUB_SUBSCRIPTIONS_URL, headers=_app_auth_headers(app_token), json=payload
+        )
+        if response.status_code == 401:
+            await self._redis.delete(_APP_TOKEN_REDIS_KEY)
+            app_token = await self._get_app_access_token()
+            response = await self._http().post(
+                _EVENTSUB_SUBSCRIPTIONS_URL, headers=_app_auth_headers(app_token), json=payload
             )
-            app_token = response.json()["access_token"]
-            response = await client.post(
-                "https://api.twitch.tv/helix/eventsub/subscriptions",
-                headers={
-                    "Authorization": "Bearer " + app_token,
-                    "Client-Id": settings.twitch.client_id,
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "type": "channel.channel_points_custom_reward_redemption.add",
-                    "version": "1",
-                    "condition": {
-                        "broadcaster_user_id": user.twitch_id,
-                        "reward_id": str(reward_id),
-                    },
-                    "transport": {
-                        "method": "webhook",
-                        "callback": str(settings.twitch.reward_redemption_webhook) + f"/{user.twitch_id}",
-                        "secret": settings.twitch.webhook_secret.get_secret_value(),
-                    },
-                },
-            )
-            response.raise_for_status()
-            return response.json()
+        return response
+
+    async def subscribe(self, user: User, sub_type: str) -> dict:
+        """Подписать канал на события ``sub_type`` — один из ``_EVENTSUB_KINDS``. Ответ Helix.
+
+        :raises httpx.HTTPStatusError: Twitch отказал (409 — подписка уже существует).
+        """
+        kind = _EVENTSUB_KINDS[sub_type]
+        channel_id = str(user.twitch_id)
+        response = await self._create_subscription(
+            sub_type, kind.version, kind.condition(channel_id), callback_channel_id=channel_id
+        )
+        response.raise_for_status()
+        return response.json()
+
+    async def subscribe_raid(self, user: User) -> dict:
+        return await self.subscribe(user, "channel.raid")
+
+    async def subscribe_follow(self, user: User) -> dict:
+        return await self.subscribe(user, "channel.follow")
+
+    async def subscribe_subscribe(self, user: User) -> dict:
+        return await self.subscribe(user, "channel.subscribe")
+
+    async def subscribe_subscription_message(self, user: User) -> dict:
+        return await self.subscribe(user, "channel.subscription.message")
+
+    async def subscribe_stream_online(self, user: User) -> dict:
+        return await self.subscribe(user, "stream.online")
+
+    async def subscribe_stream_offline(self, user: User) -> dict:
+        return await self.subscribe(user, "stream.offline")
+
+    async def subscribe_reward(self, user: User, reward_id: UUID | str) -> dict:
+        """Подписка на выкуп отдельной награды (мемкоины, TTS, ИИ-стикеры)."""
+        channel_id = str(user.twitch_id)
+        response = await self._create_subscription(
+            REWARD_REDEMPTION_SUB_TYPE,
+            "1",
+            {"broadcaster_user_id": channel_id, "reward_id": str(reward_id)},
+            callback_channel_id=channel_id,
+        )
+        response.raise_for_status()
+        return response.json()
 
     async def subscribe_channel_rewards(self, twitch_id: str) -> str:
         """Подписка «на все награды канала» (без reward_id) — для SSE-канала reward.
 
         Возвращает id созданной подписки. Конфликт 409 (подписку только что создал
-        параллельный запрос) не обрабатывает — прокидается как HTTPStatusError.
+        параллельный запрос) не обрабатывает — прокидывается как HTTPStatusError.
         """
-        app_token = await self._get_app_access_token()
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                _EVENTSUB_SUBSCRIPTIONS_URL,
-                headers={
-                    "Authorization": "Bearer " + app_token,
-                    "Client-Id": settings.twitch.client_id,
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "type": REWARD_REDEMPTION_SUB_TYPE,
-                    "version": "1",
-                    "condition": {"broadcaster_user_id": str(twitch_id)},
-                    "transport": {
-                        "method": "webhook",
-                        "callback": str(settings.twitch.reward_redemption_webhook) + f"/{twitch_id}",
-                        "secret": settings.twitch.webhook_secret.get_secret_value(),
-                    },
-                },
-            )
-            response.raise_for_status()
-            return str(response.json()["data"][0]["id"])
+        response = await self._create_subscription(
+            REWARD_REDEMPTION_SUB_TYPE,
+            "1",
+            {"broadcaster_user_id": str(twitch_id)},
+            callback_channel_id=str(twitch_id),
+        )
+        response.raise_for_status()
+        return str(response.json()["data"][0]["id"])
 
     async def find_channel_reward_subscriptions(self, twitch_id: str | None = None) -> list[dict[str, Any]]:
         """Подписки «на все награды» (без reward_id в условии) — одного канала или все приложения.
@@ -858,275 +934,117 @@ class Twitch:
         приложения постранично, для часовой сверки (services/reward_eventsub.py:reconcile).
         Подписки на отдельные награды (TTS, ИИ-стикеры, мемкоины) отсеиваются по условию.
         """
-        headers = {
-            "Authorization": "Bearer " + await self._get_app_access_token(),
-            "Client-Id": settings.twitch.client_id,
-        }
+        headers = _app_auth_headers(await self._get_app_access_token())
         found: list[dict[str, Any]] = []
         after: str | None = None
-        async with httpx.AsyncClient() as client:
-            for _ in range(_EVENTSUB_MAX_PAGES):
-                params: dict[str, str] = (
-                    {"type": REWARD_REDEMPTION_SUB_TYPE} if twitch_id is None else {"user_id": str(twitch_id)}
-                )
-                if after:
-                    params["after"] = after
-                response = await client.get(_EVENTSUB_SUBSCRIPTIONS_URL, headers=headers, params=params)
-                response.raise_for_status()
-                body = response.json()
-                for sub in body["data"]:
-                    condition = sub.get("condition") or {}
-                    if sub.get("type") != REWARD_REDEMPTION_SUB_TYPE or "reward_id" in condition:
-                        continue
-                    if twitch_id is None or condition.get("broadcaster_user_id") == twitch_id:
-                        found.append(sub)
-                after = (body.get("pagination") or {}).get("cursor") or None
-                if not after:
-                    break
+        for _ in range(_EVENTSUB_MAX_PAGES):
+            params: dict[str, str] = (
+                {"type": REWARD_REDEMPTION_SUB_TYPE} if twitch_id is None else {"user_id": str(twitch_id)}
+            )
+            if after:
+                params["after"] = after
+            response = await self._http().get(_EVENTSUB_SUBSCRIPTIONS_URL, headers=headers, params=params)
+            response.raise_for_status()
+            body = response.json()
+            for sub in body["data"]:
+                condition = sub.get("condition") or {}
+                if sub.get("type") != REWARD_REDEMPTION_SUB_TYPE or "reward_id" in condition:
+                    continue
+                if twitch_id is None or condition.get("broadcaster_user_id") == twitch_id:
+                    found.append(sub)
+            after = (body.get("pagination") or {}).get("cursor") or None
+            if not after:
+                break
         return found
 
-    async def subscribe_raid(self, user: User):
-        # result = await self._twitch.create_eventsub_subscription(
-        #     "channel.raid",
-        #     version="1",
-        #     condition={
-        #         "to_broadcaster_user_id": user.twitch_id,
-        #     },
-        #     transport={
-        #         "method": "webhook",
-        #         "callback": str(settings.twitch.reward_redemption_webhook) + f"/{user.twitch_id}",
-        #         "secret": settings.twitch.webhook_secret.get_secret_value(),
-        #     },
-        # )
-        # return result
-        app_token = await self._get_app_access_token()
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                "https://api.twitch.tv/helix/eventsub/subscriptions",
-                headers={
-                    "Authorization": "Bearer " + app_token,
-                    "Client-Id": settings.twitch.client_id,
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "type": "channel.raid",
-                    "version": "1",
-                    "condition": {
-                        "to_broadcaster_user_id": user.twitch_id,
-                    },
-                    "transport": {
-                        "method": "webhook",
-                        "callback": str(settings.twitch.reward_redemption_webhook) + f"/{user.twitch_id}",
-                        "secret": settings.twitch.webhook_secret.get_secret_value(),
-                    },
-                },
+    async def subscribe_chat_messages(self, *users: User) -> AsyncGenerator[tuple[User, bool, dict[str, Any]]]:
+        """Подписаться на сообщения чата каналов. На каждый канал — свой результат: отказ
+        одного не прерывает остальные (``update_bot_channels`` по нему снимает ``enable_chat_bot``)."""
+        for user in users:
+            logger.info("Subscribing to messages to channel `%s`...", user.login_name)
+            response = await self._create_subscription(
+                _CHAT_MESSAGE_SUB_TYPE,
+                "1",
+                {"broadcaster_user_id": str(user.twitch_id), "user_id": "957818216"},
+                callback_channel_id=str(user.twitch_id),
             )
-            response.raise_for_status()
-            return response.json()
+            if not response.is_success:
+                logger.error(
+                    "Twitch refused %s subscription for channel %s: %s",
+                    _CHAT_MESSAGE_SUB_TYPE,
+                    user.login_name,
+                    response.json(),
+                )
+            yield user, response.is_success, response.json()
 
-    @overload
-    async def unsubscribe_raid(self, *, user: User) -> bool | None: ...
-
-    @overload
-    async def unsubscribe_raid(self, *, subscription_id: UUID) -> bool | None: ...
-
-    async def unsubscribe_raid(self, *, user: User | None = None, subscription_id: UUID | None = None) -> bool | None:
-        if (user is None) == (subscription_id is None):
-            raise ValueError("Required exactly one of user or subscription_id")
-        if user:
-            subscriptions = await self.get_subscriptions()
-            for sub in subscriptions:
-                if sub.type == "channel.raid" and sub.condition["to_broadcaster_user_id"] == str(user.twitch_id):
-                    await self._twitch.delete_eventsub_subscription(subscription_id=sub.id)
-                    return True
-            return False
-        if subscription_id:
-            await self._twitch.delete_eventsub_subscription(subscription_id=str(subscription_id))
-            return True
-
-        return None
-
-    async def _subscribe_eventsub(
-        self,
-        user: User,
-        sub_type: str,
-        version: str,
-        condition: dict[str, str],
-    ) -> dict:
-        """Создать EventSub-подписку (webhook transport, app access token, cost=0 типы)."""
-        app_token = await self._get_app_access_token()
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                "https://api.twitch.tv/helix/eventsub/subscriptions",
-                headers={
-                    "Authorization": "Bearer " + app_token,
-                    "Client-Id": settings.twitch.client_id,
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "type": sub_type,
-                    "version": version,
-                    "condition": condition,
-                    "transport": {
-                        "method": "webhook",
-                        "callback": str(settings.twitch.reward_redemption_webhook) + f"/{user.twitch_id}",
-                        "secret": settings.twitch.webhook_secret.get_secret_value(),
-                    },
-                },
-            )
-            response.raise_for_status()
-            return response.json()
-
-    async def subscribe_follow(self, user: User) -> dict:
-        """Подписаться на channel.follow v2 (cost=0, scope: moderator:read:followers)."""
-        return await self._subscribe_eventsub(
-            user,
-            "channel.follow",
-            "2",
-            {
-                "broadcaster_user_id": user.twitch_id,
-                "moderator_user_id": user.twitch_id,
-            },
-        )
-
-    async def subscribe_subscribe(self, user: User) -> dict:
-        """Подписаться на channel.subscribe v1 (cost=0, scope: channel:read:subscriptions)."""
-        return await self._subscribe_eventsub(
-            user,
-            "channel.subscribe",
-            "1",
-            {"broadcaster_user_id": user.twitch_id},
-        )
-
-    async def subscribe_subscription_message(self, user: User) -> dict:
-        """Подписаться на channel.subscription.message v1 (cost=0, scope: channel:read:subscriptions)."""
-        return await self._subscribe_eventsub(
-            user,
-            "channel.subscription.message",
-            "1",
-            {"broadcaster_user_id": user.twitch_id},
-        )
+    async def unsubscribe_event_sub(self, sub_id: UUID | str):
+        self._drop_subscriptions_cache()
+        await self._twitch.delete_eventsub_subscription(str(sub_id))
 
     async def unsubscribe_by_type(self, user: User, sub_type: str) -> bool:
-        """Отписаться от всех подписок заданного типа для пользователя.
+        """Отписать канал от всех подписок заданного типа.
 
         Удаляет ВСЕ совпадающие подписки (Twitch иногда создаёт дубликаты).
         Возвращает True если удалена хотя бы одна.
         """
-        subscriptions = await self.get_subscriptions()
+        channel_id = str(user.twitch_id)
         removed = False
-        for sub in subscriptions:
-            if sub.type != sub_type:
-                continue
-            cond = sub.condition
-            broadcaster_id = cond.get("broadcaster_user_id") or cond.get("to_broadcaster_user_id")
-            if broadcaster_id == str(user.twitch_id):
-                await self._twitch.delete_eventsub_subscription(subscription_id=sub.id)
+        for sub in await self.get_subscriptions():
+            if sub.type == sub_type and any(sub.condition.get(key) == channel_id for key in _CHANNEL_CONDITION_KEYS):
+                await self.unsubscribe_event_sub(sub.id)
                 removed = True
         return removed
 
-    async def subscribe_stream_online(self, user: User) -> dict:
-        """Подписаться на stream.online EventSub (cost=0, scopes не требуются).
+    @overload
+    async def unsubscribe_raid(self, *, user: User) -> bool: ...
 
-        Использует app access token (client_credentials grant) с кэшем в Redis.
-        """
-        app_token = await self._get_app_access_token()
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                "https://api.twitch.tv/helix/eventsub/subscriptions",
-                headers={
-                    "Authorization": "Bearer " + app_token,
-                    "Client-Id": settings.twitch.client_id,
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "type": "stream.online",
-                    "version": "1",
-                    "condition": {
-                        "broadcaster_user_id": user.twitch_id,
-                    },
-                    "transport": {
-                        "method": "webhook",
-                        "callback": str(settings.twitch.reward_redemption_webhook) + f"/{user.twitch_id}",
-                        "secret": settings.twitch.webhook_secret.get_secret_value(),
-                    },
-                },
-            )
-            response.raise_for_status()
-            return response.json()
+    @overload
+    async def unsubscribe_raid(self, *, subscription_id: UUID) -> bool: ...
 
-    async def subscribe_stream_offline(self, user: User) -> dict:
-        """Подписаться на stream.offline EventSub (cost=0, scopes не требуются).
-
-        Использует app access token (client_credentials grant) с кэшем в Redis.
-        """
-        app_token = await self._get_app_access_token()
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                "https://api.twitch.tv/helix/eventsub/subscriptions",
-                headers={
-                    "Authorization": "Bearer " + app_token,
-                    "Client-Id": settings.twitch.client_id,
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "type": "stream.offline",
-                    "version": "1",
-                    "condition": {
-                        "broadcaster_user_id": user.twitch_id,
-                    },
-                    "transport": {
-                        "method": "webhook",
-                        "callback": str(settings.twitch.reward_redemption_webhook) + f"/{user.twitch_id}",
-                        "secret": settings.twitch.webhook_secret.get_secret_value(),
-                    },
-                },
-            )
-            response.raise_for_status()
-            return response.json()
+    async def unsubscribe_raid(self, *, user: User | None = None, subscription_id: UUID | None = None) -> bool:
+        """Отписать канал от raid-событий (по пользователю) или удалить подписку по её id."""
+        if user is not None and subscription_id is None:
+            return await self.unsubscribe_by_type(user, "channel.raid")
+        if user is None and subscription_id is not None:
+            await self.unsubscribe_event_sub(subscription_id)
+            return True
+        raise ValueError("Required exactly one of user or subscription_id")
 
     async def unsubscribe_stream_online(self, user: User) -> bool:
-        """Отписаться от stream.online EventSub для конкретного пользователя."""
-        subscriptions = await self.get_subscriptions()
-        for sub in subscriptions:
-            if sub.type == "stream.online" and sub.condition.get("broadcaster_user_id") == str(user.twitch_id):
-                await self._twitch.delete_eventsub_subscription(subscription_id=sub.id)
-                return True
-        return False
+        """Отписать канал от stream.online (все подписки этого типа)."""
+        return await self.unsubscribe_by_type(user, "stream.online")
 
     async def unsubscribe_stream_offline(self, user: User) -> bool:
-        """Отписаться от stream.offline EventSub для конкретного пользователя."""
-        subscriptions = await self.get_subscriptions()
-        for sub in subscriptions:
-            if sub.type == "stream.offline" and sub.condition.get("broadcaster_user_id") == str(user.twitch_id):
-                await self._twitch.delete_eventsub_subscription(subscription_id=sub.id)
-                return True
-        return False
+        """Отписать канал от stream.offline (все подписки этого типа)."""
+        return await self.unsubscribe_by_type(user, "stream.offline")
 
-    @staticmethod
     async def get_user_access_refresh_tokens_by_authorization_code(
+        self,
         authorization_code: str,
     ) -> tuple[str, str, int] | None:
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                "https://id.twitch.tv/oauth2/token",
-                data={
-                    "client_id": settings.twitch.client_id,
-                    "client_secret": settings.twitch.client_secret.get_secret_value(),
-                    "code": authorization_code,
-                    "grant_type": "authorization_code",
-                    "redirect_uri": settings.twitch.login_redirect_url,
-                },
-            )
-            tokens = response.json()
-            try:
-                access_token = tokens["access_token"]
-                refresh_token = tokens["refresh_token"]
-                expires_in = tokens.get("expires_in", 0)
-                return access_token, refresh_token, expires_in
-            except KeyError:
-                logger.error("Error getting tokens from Twitch oauth. Resp: %s", tokens)
-                return None
+        """Обменять код авторизации на токены пользователя (authorization_code grant).
+
+        None — Twitch не вернул токены (например, код уже использован).
+        """
+        response = await self._http().post(
+            _OAUTH_TOKEN_URL,
+            data={
+                "client_id": settings.twitch.client_id,
+                "client_secret": settings.twitch.client_secret.get_secret_value(),
+                "code": authorization_code,
+                "grant_type": "authorization_code",
+                "redirect_uri": settings.twitch.login_redirect_url,
+            },
+        )
+        tokens = response.json()
+        try:
+            access_token = tokens["access_token"]
+            refresh_token = tokens["refresh_token"]
+            expires_in = tokens.get("expires_in", 0)
+            return access_token, refresh_token, expires_in
+        except KeyError:
+            logger.error("Error getting tokens from Twitch oauth. Resp: %s", tokens)
+            return None
 
     @staticmethod
     async def get_self(access_token, refresh_token) -> TwitchUser:

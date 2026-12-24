@@ -54,7 +54,7 @@ from services.sse_manager import SSEManager
 from services.stickers import StickersService
 from services.twitch_token_service import TwitchTokenExpiredError
 from twitch.chat.bot import ChatBot
-from twitch.client.twitch import Twitch
+from twitch.client.twitch import RewardProblem, Twitch
 from utils.enums import SSEChannel
 from utils.reference_moderation import ensure_reference_upload_allowed, is_reference_admin
 from utils.stickers_query import build_stickers_query, serialize_sticker_rows
@@ -213,6 +213,9 @@ async def update_settings(
     riot_error = _riot_settings_error(data, user)
     if riot_error is not None:
         return riot_error
+    # Подписки на чаты пересматриваются, только когда меняется сам флаг: пересборка листает
+    # все подписки приложения и ходит в Helix по каждому каналу.
+    chat_bot_toggled = data.enable_chat_bot is not None and data.enable_chat_bot != user.settings.enable_chat_bot
     for field in data.model_fields_set:
         value = getattr(data, field)
         if value is not None:
@@ -221,7 +224,8 @@ async def update_settings(
     await db.commit()
     await db.refresh(user.settings)
 
-    await chat_bot.update_bot_channels()
+    if chat_bot_toggled:
+        await chat_bot.update_bot_channels()
 
     if data.enable_shoutout_on_raid is not None:
         if data.enable_shoutout_on_raid is True:
@@ -269,7 +273,7 @@ async def _check_existing_ai_sticker_reward(db: AsyncSession, twitch: Twitch, us
         return JSONResponse(_REAUTH_ERROR, 400)
     if not problems:
         return JSONResponse({"title": "Без изменений", "message": "Уже включено."}, 208)
-    if "Награда не найдена" in problems:
+    if RewardProblem.REWARD_MISSING in problems:
         user.settings.ai_sticker_reward_id = None
         await db.commit()
         await db.refresh(user.settings)
@@ -484,7 +488,7 @@ async def _check_existing_tts_reward(
         return JSONResponse(_REAUTH_ERROR, 400)
     if not problems:
         return JSONResponse({"title": "Без изменений", "message": "Награда уже включена."}, 208)
-    if "Награда не найдена" in problems:
+    if RewardProblem.REWARD_MISSING in problems:
         tts.tts_reward_id = None
         await db.commit()
         await db.refresh(tts)

@@ -23,6 +23,47 @@
 до истечения, per-user Redis-лок, ретраи. `TwitchTokenExpiredError` → юзеру
 показывается «переавторизуйтесь». Имя/аватар юзера обновляются при перелогине.
 
+## Клиент Twitch API (`twitch/client/twitch.py`)
+
+Три транспорта, у каждого своя роль:
+
+- **twitchAPI от бота** — клиент с токенами бот-аккаунта из env (`_build_bot_client`;
+  пересобирается на том же refresh-токене, если Helix отвечает 401). Список подписок
+  приложения, отправка и удаление сообщений, модерация.
+- **twitchAPI от пользователя** — `_user_twitch_client(user)`: на каждый вызов, с
+  актуальным токеном пользователя от `TwitchTokenService`. Награды и редемпшны,
+  модераторы, фолловеры, расширения.
+- **Прямые запросы к Helix (`httpx`)** — там, где twitchAPI не отдаёт статус ответа
+  или требует лишний скоуп: shoutout, смена категории, подписки EventSub, «все награды
+  канала», сообщения расширения, обмен кода авторизации. Один общий `httpx.AsyncClient`
+  на экземпляр `Twitch` с таймаутом 10 с, соединения переиспользуются; закрывается при
+  остановке приложения (`Twitch.close`, `dependencies.py:lifespan`).
+
+**App access token** (client_credentials grant) получается в одном месте —
+`Twitch._get_app_access_token`, кэш в Redis (`twitch:app_access_token`, 5 мин). Если Helix
+отклонил закэшированный токен (401), подписка берёт токен заново и повторяет запрос один раз.
+
+**Подписки EventSub.** Один метод на все типы — `Twitch.subscribe(user, sub_type)` и реестр
+`_EVENTSUB_KINDS` (версия и условие по id канала); `subscribe_raid`, `subscribe_stream_online`
+и прочие — обёртки в одну строку. Отписка — `Twitch.unsubscribe_by_type(user, sub_type)`:
+снимает все подписки канала этого типа, включая дубликаты. Подписка на отдельную награду
+(`subscribe_reward`), на сообщения чата (`subscribe_chat_messages`) и «на все награды канала»
+(`subscribe_channel_rewards`) идут через тот же `_create_subscription`. Новый тип подписки —
+запись в `_EVENTSUB_KINDS`, а не очередная копия POST-блока.
+
+Список подписок приложения (`get_subscriptions`) держится в памяти 5 секунд — каждый вызов
+листает у Helix все подписки; созданная или снятая через клиент подписка сбрасывает кэш.
+Пересборка подписок на чаты (`ChatBot.update_bot_channels`) идёт на старте и только когда
+в панели меняется сам флаг `enable_chat_bot` (`routers/api/user_api.py:update_settings`).
+
+**Ошибки.** `TwitchApiError` — Helix ответил ошибкой на прямой запрос (статус и тело;
+`send_chat_message` после него повторяет отправку через twitchAPI). `TwitchTokenExpiredError` —
+токен пользователя мёртв, нужна повторная авторизация (`_reauth_on_auth_error`). Подписка,
+которую Twitch не создал, падает с `httpx.HTTPStatusError` — статус смотрит вызывающий роутер
+(409 — подписка уже есть). Проблемы награды `Twitch.validate_reward_subscription` возвращает
+кодами `RewardProblem`; тексты для панели — `REWARD_PROBLEM_TEXTS` в
+`routers/api/user/checks.py`.
+
 ## Уровни доступа (`routers/security_helpers.py`)
 
 - `user_auth` — залогиненный; `user_auth_optional` — аноним или юзер. Общий код —
@@ -99,5 +140,6 @@
 
 Ключевые файлы: `routers/web/service_routes.py`, `routers/security_helpers.py`,
 `services/users.py`, `services/user_activity.py`,
-`services/twitch_token_service.py`, `database/models.py` (User, EncryptedString),
+`services/twitch_token_service.py`, `twitch/client/twitch.py`,
+`database/models.py` (User, EncryptedString),
 `main.py` (cookie сессии, `SessionCrossSiteGuardMiddleware`), `config.py`.

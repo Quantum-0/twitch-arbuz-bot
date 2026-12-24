@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Sequence
 from typing import Annotated, Literal
 from urllib.parse import urlsplit, urlunsplit
 
@@ -29,7 +30,7 @@ from schemas.memealerts import MAChannel
 from services.memes_v2 import MemealertsOAuthService, MemealertsV2Service
 from services.sse_manager import SSEManager
 from services.twitch_token_service import TwitchTokenExpiredError
-from twitch.client.twitch import Twitch
+from twitch.client.twitch import RewardProblem, Twitch
 from utils.enums import SSEChannel
 from utils.tts import get_tts_settings
 
@@ -40,15 +41,34 @@ router = APIRouter(prefix="/check", tags=["User checks"])
 # Код проблемы для фронта: panel-scripts.js рендерит по нему HTML со ссылкой на /login.
 REAUTH_PROBLEM = "twitch_token_invalid"
 
+# Тексты проблем награды для панели. Клиент возвращает только коды (``RewardProblem``):
+# тексты — дело роутера.
+REWARD_PROBLEM_TEXTS: dict[RewardProblem, str] = {
+    RewardProblem.REWARD_MISSING: "Награда не найдена",
+    RewardProblem.REWARD_DISABLED: "Награда отключена",
+    RewardProblem.USER_INPUT_DISABLED: "Ввод имени пользователя отключён",
+    RewardProblem.SKIP_REQUEST_QUEUE: "Включён пропуск очереди на награды",
+    RewardProblem.SUBSCRIPTION_NOT_ACTIVE: "Подписка на награду не активна",
+    RewardProblem.SUBSCRIPTION_MISSING: "Подписка на награду не найдена",
+}
 
-def _reward_check_response(problems: list[str]) -> CheckMemealertsRewardStatusResponseSchema:
+
+def _reward_check_response(problems: Sequence[RewardProblem]) -> CheckMemealertsRewardStatusResponseSchema:
+    """Ответ проверки награды: ``state`` — ok / missing / broken, ``problems`` — тексты для панели."""
     if not problems:
         state = "ok"
-    elif "Награда не найдена" in problems:
+    elif RewardProblem.REWARD_MISSING in problems:
         state = "missing"
     else:
         state = "broken"
-    return CheckMemealertsRewardStatusResponseSchema(result=not problems, problems=problems, state=state)
+    return CheckMemealertsRewardStatusResponseSchema(
+        result=not problems, problems=[REWARD_PROBLEM_TEXTS[problem] for problem in problems], state=state
+    )
+
+
+def _reauth_check_response() -> CheckMemealertsRewardStatusResponseSchema:
+    """Токен Twitch недействителен: фронт по коду проблемы предлагает переавторизоваться."""
+    return CheckMemealertsRewardStatusResponseSchema(result=False, problems=[REAUTH_PROBLEM], state="broken")
 
 
 @router.get(
@@ -146,7 +166,7 @@ async def check_memealerts_reward(
             reward_id=str(user.memealerts.memealerts_reward),
         )
     except TwitchTokenExpiredError:
-        return _reward_check_response([REAUTH_PROBLEM])
+        return _reauth_check_response()
     return _reward_check_response(problems)
 
 
@@ -157,13 +177,13 @@ async def check_ai_stickers_reward(
     user: Annotated[User, Security(user_auth)],
 ) -> CheckMemealertsRewardStatusResponseSchema:
     if not user.settings.ai_sticker_reward_id:
-        return _reward_check_response(["Награда не найдена"])
+        return _reward_check_response([RewardProblem.REWARD_MISSING])
     try:
         problems = await twitch.validate_reward_subscription(
             user=user, reward_id=str(user.settings.ai_sticker_reward_id)
         )
     except TwitchTokenExpiredError:
-        return _reward_check_response([REAUTH_PROBLEM])
+        return _reauth_check_response()
     return _reward_check_response(problems)
 
 
@@ -175,11 +195,11 @@ async def check_tts_reward(
 ) -> CheckMemealertsRewardStatusResponseSchema:
     tts = get_tts_settings(user)
     if not tts.tts_reward_id:
-        return _reward_check_response(["Награда не найдена"])
+        return _reward_check_response([RewardProblem.REWARD_MISSING])
     try:
         problems = await twitch.validate_reward_subscription(user=user, reward_id=str(tts.tts_reward_id))
     except TwitchTokenExpiredError:
-        return _reward_check_response([REAUTH_PROBLEM])
+        return _reauth_check_response()
     return _reward_check_response(problems)
 
 

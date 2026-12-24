@@ -16,7 +16,7 @@ from twitchAPI.type import TwitchResourceNotFound, UnauthorizedException
 import twitch.client.twitch as tw
 from services.twitch_token_service import TwitchTokenExpiredError
 from tests.unit.fixtures.fake_redis import FakeRedis
-from twitch.client.twitch import SetChannelGameStatus, ShoutoutStatus, Twitch
+from twitch.client.twitch import RewardProblem, SetChannelGameStatus, ShoutoutStatus, Twitch, TwitchApiError
 
 
 class FakeResponse:
@@ -158,8 +158,11 @@ class TestSendMessages:
     async def test_raw_error_raises(self, client, http):
         client._twitch = SimpleNamespace(get_app_token=lambda: "bot-token")
         http.chat_response = FakeResponse(500, {"error": "boom"})
-        with pytest.raises(Exception, match="Twitch error"):
+        with pytest.raises(TwitchApiError) as exc_info:
             await client.send_chat_message_raw("111", "222", "hi")
+
+        assert exc_info.value.status_code == 500
+        assert "boom" in exc_info.value.message
 
     async def test_send_chat_message_fallback(self, client, http):
         client._twitch = SimpleNamespace(
@@ -305,7 +308,7 @@ class TestEventSubSubscribes:
 
     async def test_subscribe_reward_payload(self, client, http):
         reward_id = uuid4()
-        result = await Twitch.subscribe_reward(user_stub("111"), reward_id)
+        result = await client.subscribe_reward(user_stub("111"), reward_id)
         assert result == {"id": "sub-1"}
         sub_req = http.requests[1]
         assert sub_req["json"]["type"] == "channel.channel_points_custom_reward_redemption.add"
@@ -508,7 +511,7 @@ class TestUnsubscribes:
             delete_eventsub_subscription=delete,
         )
         assert await getattr(client, method)(user_stub("111")) is True
-        delete.assert_awaited_once_with(subscription_id="s1")
+        delete.assert_awaited_once_with("s1")
 
     async def test_unsubscribe_raid_by_user(self, client):
         subs = [make_sub("s1", "channel.raid", {"to_broadcaster_user_id": "111"})]
@@ -523,7 +526,7 @@ class TestUnsubscribes:
         delete = AsyncMock()
         client._twitch = SimpleNamespace(delete_eventsub_subscription=delete)
         assert await client.unsubscribe_raid(subscription_id="sub-x") is True
-        delete.assert_awaited_once_with(subscription_id="sub-x")
+        delete.assert_awaited_once_with("sub-x")
 
     async def test_unsubscribe_raid_requires_exactly_one_arg(self, client):
         with pytest.raises(ValueError):
@@ -572,18 +575,18 @@ def patch_user_client(monkeypatch):
 class TestValidateRewardSubscription:
     async def test_reward_not_found_404(self, patch_user_client):
         patch_user_client(FakeUserClient(raise_on_rewards=TwitchResourceNotFound()))
-        assert await Twitch.validate_reward_subscription(user_stub(), "r1") == ["Награда не найдена"]
+        assert await Twitch.validate_reward_subscription(user_stub(), "r1") == [RewardProblem.REWARD_MISSING]
 
     async def test_reward_empty_list(self, patch_user_client):
         patch_user_client(FakeUserClient(rewards=[]))
-        assert await Twitch.validate_reward_subscription(user_stub(), "r1") == ["Награда не найдена"]
+        assert await Twitch.validate_reward_subscription(user_stub(), "r1") == [RewardProblem.REWARD_MISSING]
 
     async def test_reward_flags_problems(self, patch_user_client):
         patch_user_client(FakeUserClient(rewards=[reward_stub(enabled=False, input_required=False, skip_queue=True)]))
         problems = await Twitch.validate_reward_subscription(user_stub(), "r1")
-        assert "Награда отключена" in problems
-        assert "Ввод имени пользователя отключён" in problems
-        assert "Включён пропуск очереди на награды" in problems
+        assert RewardProblem.REWARD_DISABLED in problems
+        assert RewardProblem.USER_INPUT_DISABLED in problems
+        assert RewardProblem.SKIP_REQUEST_QUEUE in problems
 
     async def test_enabled_subscription_ok(self, patch_user_client):
         subs = [
@@ -607,7 +610,7 @@ class TestValidateRewardSubscription:
             )
         ]
         patch_user_client(FakeUserClient(rewards=[reward_stub()], subs=subs))
-        assert await Twitch.validate_reward_subscription(user_stub(), "r1") == ["Подписка на награду не активна"]
+        assert await Twitch.validate_reward_subscription(user_stub(), "r1") == [RewardProblem.SUBSCRIPTION_NOT_ACTIVE]
 
     async def test_no_subscription(self, patch_user_client):
         subs = [
@@ -618,14 +621,14 @@ class TestValidateRewardSubscription:
             )
         ]
         patch_user_client(FakeUserClient(rewards=[reward_stub()], subs=subs))
-        assert await Twitch.validate_reward_subscription(user_stub(), "r1") == ["Подписка на награду не найдена"]
+        assert await Twitch.validate_reward_subscription(user_stub(), "r1") == [RewardProblem.SUBSCRIPTION_MISSING]
 
 
 class TestUpdateReward:
-    async def test_reward_missing_raises(self, patch_user_client):
+    async def test_reward_missing_raises(self, client, patch_user_client):
         patch_user_client(FakeUserClient(rewards=[]))
         with pytest.raises(TwitchResourceNotFound):
-            await Twitch.update_reward(
+            await client.update_reward(
                 user_stub(),
                 uuid4(),
                 is_enabled=True,
@@ -633,7 +636,7 @@ class TestUpdateReward:
                 should_redemptions_skip_request_queue=False,
             )
 
-    async def test_disabled_sub_resubscribed(self, patch_user_client, monkeypatch):
+    async def test_disabled_sub_resubscribed(self, client, patch_user_client, monkeypatch):
         reward_id = uuid4()
         subs = [
             make_sub(
@@ -649,9 +652,9 @@ class TestUpdateReward:
         async def fake_subscribe(user, reward_id):  # noqa: ARG001
             called["ok"] = True
 
-        monkeypatch.setattr(tw.Twitch, "subscribe_reward", staticmethod(fake_subscribe))
+        monkeypatch.setattr(client, "subscribe_reward", fake_subscribe)
 
-        await Twitch.update_reward(
+        await client.update_reward(
             user_stub(),
             reward_id,
             is_enabled=True,
@@ -662,7 +665,7 @@ class TestUpdateReward:
         fake.delete_eventsub_subscription.assert_awaited_once_with("s1")
         assert called.get("ok") is True
 
-    async def test_enabled_sub_kept(self, patch_user_client, monkeypatch):
+    async def test_enabled_sub_kept(self, client, patch_user_client, monkeypatch):
         reward_id = uuid4()
         subs = [
             make_sub(
@@ -673,9 +676,9 @@ class TestUpdateReward:
             )
         ]
         fake = patch_user_client(FakeUserClient(rewards=[reward_stub()], subs=subs))
-        monkeypatch.setattr(tw.Twitch, "subscribe_reward", staticmethod(AsyncMock()))
+        monkeypatch.setattr(client, "subscribe_reward", AsyncMock())
 
-        await Twitch.update_reward(
+        await client.update_reward(
             user_stub(),
             reward_id,
             is_enabled=True,
@@ -685,7 +688,7 @@ class TestUpdateReward:
 
         fake.delete_eventsub_subscription.assert_not_awaited()
 
-    async def test_cost_passed_to_update(self, patch_user_client, monkeypatch):
+    async def test_cost_passed_to_update(self, client, patch_user_client, monkeypatch):
         reward_id = uuid4()
         subs = [
             make_sub(
@@ -696,7 +699,7 @@ class TestUpdateReward:
         ]
         fake = patch_user_client(FakeUserClient(rewards=[reward_stub()], subs=subs))
 
-        await Twitch.update_reward(
+        await client.update_reward(
             user_stub(),
             reward_id,
             is_enabled=True,
@@ -708,7 +711,7 @@ class TestUpdateReward:
         kwargs = fake.update_custom_reward.await_args.kwargs
         assert kwargs["cost"] == 5000
 
-    async def test_cost_omitted_when_none(self, patch_user_client):
+    async def test_cost_omitted_when_none(self, client, patch_user_client):
         reward_id = uuid4()
         subs = [
             make_sub(
@@ -719,7 +722,7 @@ class TestUpdateReward:
         ]
         fake = patch_user_client(FakeUserClient(rewards=[reward_stub()], subs=subs))
 
-        await Twitch.update_reward(
+        await client.update_reward(
             user_stub(),
             reward_id,
             is_enabled=True,
@@ -1165,3 +1168,192 @@ class TestTopStreamViewers:
         client._twitch = SimpleNamespace(get_streams=get_streams)
 
         assert await client.get_top_stream_viewers("511224") == 0
+
+
+class _ClientSpy(SimpleNamespace):
+    """Счётчик созданных httpx-клиентов: аргументы конструктора и сами экземпляры."""
+
+    created: list[dict[str, Any]]
+    instances: list[HttpRouterFake]
+
+
+class TestSharedHttpClient:
+    """Один httpx.AsyncClient на все прямые запросы к Helix: таймаут по умолчанию, соединения
+    переиспользуются, закрывается при остановке приложения (``Twitch.close``)."""
+
+    @staticmethod
+    def _spy(monkeypatch) -> _ClientSpy:
+        spy = _ClientSpy(created=[], instances=[])
+
+        class CountingClient(HttpRouterFake):
+            def __init__(self, **kwargs: Any) -> None:
+                super().__init__()
+                spy.created.append(kwargs)
+                self.aclose = AsyncMock()
+                spy.instances.append(self)
+
+        monkeypatch.setattr(tw.httpx, "AsyncClient", CountingClient)
+        return spy
+
+    async def test_one_client_with_default_timeout_for_all_requests(self, monkeypatch):
+        spy = self._spy(monkeypatch)
+        client = Twitch(FakeRedis())
+        client._twitch = SimpleNamespace(get_app_token=lambda: "bot-token")
+
+        await client.send_chat_message_raw("111", "222", "hi")
+        await client.send_extension_chat_message("111", "hello")
+        await client._get_app_access_token()
+
+        assert len(spy.created) == 1
+        assert spy.created[0] == {"timeout": tw._HTTP_TIMEOUT}
+
+    async def test_close_releases_client_and_next_request_gets_a_new_one(self, monkeypatch):
+        spy = self._spy(monkeypatch)
+        client = Twitch(FakeRedis())
+        client._twitch = SimpleNamespace(get_app_token=lambda: "bot-token")
+        await client.send_chat_message_raw("111", "222", "hi")
+        first = spy.instances[0]
+
+        await client.close()
+
+        first.aclose.assert_awaited_once()
+        await client.close()  # повторно — без ошибки
+        first.aclose.assert_awaited_once()
+
+        await client.send_chat_message_raw("111", "222", "hi again")
+        assert len(spy.created) == 2
+
+
+class TestSubscriptionsCache:
+    """``get_subscriptions`` держит список несколько секунд (каждый вызов листает все подписки
+    приложения), а созданная или снятая через клиент подписка сбрасывает его."""
+
+    @staticmethod
+    def _client(subs: list[Any]) -> tuple[Twitch, AsyncMock, AsyncMock]:
+        client = Twitch(FakeRedis())
+        fetch = AsyncMock(side_effect=lambda: async_iter(list(subs)))
+        delete = AsyncMock()
+        client._twitch = SimpleNamespace(get_eventsub_subscriptions=fetch, delete_eventsub_subscription=delete)
+        return client, fetch, delete
+
+    async def test_repeat_call_within_ttl_reads_cache(self):
+        subs = [make_sub("s1", "stream.online", {"broadcaster_user_id": "1"})]
+        client, fetch, _ = self._client(subs)
+
+        first = await client.get_subscriptions()
+        second = await client.get_subscriptions()
+
+        assert [s.id for s in first] == ["s1"]
+        assert first is not second  # каждому вызову — своя копия списка
+        assert fetch.await_count == 1
+
+    async def test_expired_cache_is_refetched(self):
+        client, fetch, _ = self._client([make_sub("s1", "stream.online", {"broadcaster_user_id": "1"})])
+        client._subscriptions_cache = (tw.time.monotonic() - tw._SUBSCRIPTIONS_CACHE_TTL - 1, [])
+
+        assert [s.id for s in await client.get_subscriptions()] == ["s1"]
+
+        assert fetch.await_count == 1
+
+    async def test_unsubscribe_drops_cache(self):
+        client, fetch, _ = self._client([make_sub("s1", "stream.online", {"broadcaster_user_id": "1"})])
+        await client.get_subscriptions()
+
+        assert await client.unsubscribe_stream_online(user_stub("1")) is True
+        await client.get_subscriptions()
+
+        assert fetch.await_count == 2  # после снятия подписки список читается заново
+
+    async def test_unsubscribe_lists_subscriptions_once(self):
+        subs = [
+            make_sub("s1", "stream.online", {"broadcaster_user_id": "1"}),
+            make_sub("s2", "stream.online", {"broadcaster_user_id": "1"}),
+        ]
+        client, fetch, delete = self._client(subs)
+
+        assert await client.unsubscribe_stream_online(user_stub("1")) is True
+
+        assert fetch.await_count == 1
+        assert [c.args[0] for c in delete.await_args_list] == ["s1", "s2"]
+
+    async def test_create_subscription_drops_cache(self, client, http):
+        client._redis.values[tw._APP_TOKEN_REDIS_KEY] = "cached"
+        fetch = AsyncMock(side_effect=lambda: async_iter([]))
+        client._twitch = SimpleNamespace(get_eventsub_subscriptions=fetch)
+        await client.get_subscriptions()
+
+        await client.subscribe_stream_online(user_stub("1"))
+        await client.get_subscriptions()
+
+        assert fetch.await_count == 2
+
+
+class TestSubscribeByType:
+    """Подписка и отписка — по одному методу на все типы (реестр ``_EVENTSUB_KINDS``)."""
+
+    async def test_unknown_type_is_a_programming_error(self, client):
+        with pytest.raises(KeyError):
+            await client.subscribe(user_stub("1"), "channel.mystery")
+
+    async def test_raid_condition_keeps_to_broadcaster_key(self, client, http):
+        client._redis.values[tw._APP_TOKEN_REDIS_KEY] = "cached"
+
+        await client.subscribe_raid(user_stub("1"))
+
+        assert http.requests[0]["json"]["condition"] == {"to_broadcaster_user_id": "1"}
+
+    async def test_raid_unsubscribe_removes_duplicates(self):
+        subs = [
+            make_sub("s1", "channel.raid", {"to_broadcaster_user_id": "1"}),
+            make_sub("s2", "channel.raid", {"to_broadcaster_user_id": "1"}),
+            make_sub("s3", "channel.raid", {"to_broadcaster_user_id": "2"}),
+        ]
+        delete = AsyncMock()
+        client = Twitch(FakeRedis())
+        client._twitch = SimpleNamespace(
+            get_eventsub_subscriptions=AsyncMock(return_value=async_iter(subs)),
+            delete_eventsub_subscription=delete,
+        )
+
+        assert await client.unsubscribe_raid(user=user_stub("1")) is True
+
+        assert [c.args[0] for c in delete.await_args_list] == ["s1", "s2"]
+
+    @pytest.mark.parametrize("first_status", [409, 500])
+    async def test_other_errors_are_not_retried(self, client, http, first_status):
+        client._redis.values[tw._APP_TOKEN_REDIS_KEY] = "cached"
+        http.eventsub_response = FakeResponse(first_status)
+
+        with pytest.raises(RuntimeError, match=str(first_status)):
+            await client.subscribe_stream_online(user_stub("1"))
+
+        assert [req["url"] for req in http.requests] == [tw._EVENTSUB_SUBSCRIPTIONS_URL]
+
+    async def test_rejected_app_token_is_refreshed_and_request_retried_once(self, client, http):
+        client._redis.values[tw._APP_TOKEN_REDIS_KEY] = "stale"
+        replies = [FakeResponse(401, {"message": "Unauthorized"}), FakeResponse(200, {"id": "sub-new"})]
+
+        async def post(url: str, **kwargs: Any) -> FakeResponse:
+            http.requests.append({"url": url, **kwargs})
+            if "oauth2/token" in url:
+                return FakeResponse(200, {"access_token": "fresh"})
+            return replies.pop(0)
+
+        http.post = post  # type: ignore[method-assign]
+
+        result = await client.subscribe_stream_online(user_stub("1"))
+
+        assert result == {"id": "sub-new"}
+        assert client._redis.values[tw._APP_TOKEN_REDIS_KEY] == "fresh"
+        auths = [req["headers"]["Authorization"] for req in http.requests if "eventsub" in req["url"]]
+        assert auths == ["Bearer stale", "Bearer fresh"]
+
+    async def test_rejected_twice_is_raised(self, client, http):
+        client._redis.values[tw._APP_TOKEN_REDIS_KEY] = "stale"
+        http.eventsub_response = FakeResponse(401)
+
+        with pytest.raises(RuntimeError, match="401"):
+            await client.subscribe_stream_online(user_stub("1"))
+
+        subs = [req for req in http.requests if "eventsub" in req["url"]]
+        assert len(subs) == 2  # один повтор — не больше
