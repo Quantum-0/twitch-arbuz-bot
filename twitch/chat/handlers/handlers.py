@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database.models import TwitchUserSettings, User
 from schemas.twitch import ChatMessageWebhookEventSchema
 from twitch.chat.command_manager import text_without_reply_prefix
+from twitch.chat.commands.lurk import LurkStatus, lurk_status
 from twitch.state_manager import SMParam, StateManager
 from twitch.user_list_manager import UserListManager
 from utils.misc import call_with_delay
@@ -73,6 +74,21 @@ class CommonMessagesHandler:
     @abstractmethod
     async def handle(self, streamer: User, message: ChatMessageWebhookEventSchema) -> HandlerResult:
         raise NotImplementedError
+
+    async def handle_message(
+        self,
+        streamer: User,
+        message: ChatMessageWebhookEventSchema,
+        *,
+        previous_active: float | None = None,
+    ) -> HandlerResult:
+        """Вход ``MessagesHandlerManager``: ``handle`` плюс контекст конвейера.
+
+        ``previous_active`` — время предыдущего сообщения автора до текущего (``None`` —
+        автора не было в списке активных). Знает только конвейер: список активных
+        обновляется до хендлеров, а прежнее время возвращает ``UserListManager.handle``.
+        """
+        return await self.handle(streamer, message)
 
 
 class PyramidHandler(CommonMessagesHandler):
@@ -261,6 +277,7 @@ class MessagesHandlerManager:
         user_settings: TwitchUserSettings,
         streamer: User,
         message: ChatMessageWebhookEventSchema,
+        previous_active: float | None = None,
     ):
         logger.debug(f"Handling message with {self.__class__.__name__}")
         if not user_settings.allow_shared_chat and message.source_broadcaster_user_id:
@@ -272,14 +289,15 @@ class MessagesHandlerManager:
             if not handler.is_enabled(user_settings):
                 continue
             logger.debug(f"Handling message with {handler.__class__.__name__}")
-            res: HandlerResult = await handler.handle(streamer, message)
+            res: HandlerResult = await handler.handle_message(streamer, message, previous_active=previous_active)
             if res == HandlerResult.HANDLED:
                 return
 
 
 class UnlurkHandler(CommonMessagesHandler):
     COMMAND_NAME = "lurk"
-    UNLURK_AFTER = 300
+    # Текст самой команды лурка: у неё свой ответ, авто-«с возвращением» на неё не срабатывает
+    LURK_COMMAND_TEXTS = ("!lurk", "!unlurk", "!лурк", "!анлурк")
 
     def is_enabled(self, streamer_settings: TwitchUserSettings) -> bool:
         # Тот же тумблер, что и у команды !lurk: выключенный лурк не приветствует
@@ -288,8 +306,8 @@ class UnlurkHandler(CommonMessagesHandler):
 
     async def is_candidate(self, message: ChatMessageWebhookEventSchema) -> bool:
         # Триггер — любое сообщение от юзера в лурке: без лурк-стейта handler
-        # гарантированно SKIPED. Ключ стейта — display name (см. handle).
-        if any(x in message.message.text for x in ("!lurk", "!unlurk", "!лурк", "!анлурк")):
+        # гарантированно SKIPED. Ключ стейта — display name (см. _welcome_back).
+        if any(x in message.message.text for x in self.LURK_COMMAND_TEXTS):
             return False
         state = await self._state_manager.get_state(
             channel=message.broadcaster_user_login,
@@ -299,31 +317,49 @@ class UnlurkHandler(CommonMessagesHandler):
         return state is not None
 
     async def handle(self, streamer: User, message: ChatMessageWebhookEventSchema) -> HandlerResult:
-        if any(x in message.message.text for x in ("!lurk", "!unlurk", "!лурк", "!анлурк")):
+        # Прямой вызов (вне конвейера): прежняя активность автора неизвестна.
+        return await self._welcome_back(streamer, message, previous_active=None)
+
+    async def handle_message(
+        self, streamer: User, message: ChatMessageWebhookEventSchema, *, previous_active: float | None = None
+    ) -> HandlerResult:
+        return await self._welcome_back(streamer, message, previous_active=previous_active)
+
+    async def _welcome_back(
+        self, streamer: User, message: ChatMessageWebhookEventSchema, *, previous_active: float | None
+    ) -> HandlerResult:
+        if any(x in message.message.text for x in self.LURK_COMMAND_TEXTS):
             return HandlerResult.SKIPED
 
         display_name = message.chatter_user_name
         # Лурк-стейт ключуется по display name — так его пишет LurkCommand
-        # (SimpleCDCommand передаёт в _handle только chatter_user_name), и
-        # активность юзеров UserListManager хранит тоже по display name.
+        # (SimpleCDCommand передаёт в _handle только chatter_user_name).
         # Чтение по логину не находило стейт у юзеров с display ≠ логин.
         state_user = display_name.lower()
-
-        previous_state: float = await self._state_manager.get_state(
+        lurk_started_at: float | None = await self._state_manager.get_state(
             channel=streamer.login_name, user=state_user, command=self.COMMAND_NAME
         )
-        if previous_state is not None and time() - previous_state > self.UNLURK_AFTER:
-            await self._state_manager.set_state(
-                channel=streamer.login_name,
-                user=state_user,
-                command=self.COMMAND_NAME,
-                value=None,
-            )
-            last_active = await self.chatters.get_user_last_active(streamer.login_name, display_name)
-            if last_active is not None and time() - last_active > self.UNLURK_AFTER:
-                await self.send_response(chat=streamer, message=f"@{display_name}, с возвращением из лурка!")
-            return HandlerResult.HANDLED_AND_CONTINUE
-        return HandlerResult.SKIPED
+        if lurk_started_at is None:
+            return HandlerResult.SKIPED
+
+        # Когда зритель писал до этого сообщения, знает только конвейер: список активных
+        # уже затёрт текущим сообщением. Без этого (автор вне списка, прямой вызов)
+        # опора — время самого !лурк.
+        last_active = previous_active if previous_active is not None else lurk_started_at
+        status = lurk_status(lurk_started_at, last_active, time())
+        if status == LurkStatus.LURKING:
+            return HandlerResult.SKIPED
+
+        # Лурк снимаем до отправки: упавшее приветствие не повторится на следующем сообщении
+        await self._state_manager.set_state(
+            channel=streamer.login_name,
+            user=state_user,
+            command=self.COMMAND_NAME,
+            value=None,
+        )
+        if status == LurkStatus.RETURNED:
+            await self.send_response(chat=streamer, message=f"@{display_name}, с возвращением из лурка!")
+        return HandlerResult.HANDLED_AND_CONTINUE
 
 
 class HelloHandler(CommonMessagesHandler):

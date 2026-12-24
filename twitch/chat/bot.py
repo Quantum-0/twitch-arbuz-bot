@@ -360,9 +360,11 @@ class ChatBot:
                     self._statistics.mark_channel("incoming", int(user.twitch_id))
                 except (TypeError, ValueError):
                     pass
-            await self._user_list_manager.handle(channel, message)
+            # Список активных ведётся до команд и хендлеров. Прежняя активность автора
+            # (до этого сообщения) известна только в момент записи — handle и возвращает её.
+            previous_active = await self._user_list_manager.handle(channel, message)
             await self._command_manager.handle(user_settings, user, message)
-            await self._handler_manager.handle(user_settings, user, message)
+            await self._handler_manager.handle(user_settings, user, message, previous_active=previous_active)
 
         await self._broadcast_message_to_sse(message)
 

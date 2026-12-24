@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+import pytest_asyncio
 
 import twitch.chat.bot as bot_module
 from config import settings
@@ -28,7 +29,9 @@ from twitch.chat.base.base_command import Command
 from twitch.chat.bot import ChatBot, ChatServices
 from twitch.chat.command_manager import CommandsManager
 from twitch.chat.commands.category import CategoryCommand
+from twitch.chat.commands.lurk import LURK_MAX_AGE_SEC, UNLURK_AFTER_SEC, LurkCommand
 from twitch.chat.commands.riot import RiotRankCommand
+from twitch.chat.handlers.handlers import UnlurkHandler
 from twitch.state_manager import InMemoryStateManager
 from twitch.user_list_manager import ActiveChatter, UserListManager
 from utils.chat_roles import THIS_BOT_NAME
@@ -217,10 +220,10 @@ def chat_services(**overrides: Any) -> ChatServices:
     return ChatServices(**{**empty, **overrides})
 
 
-def make_bot(db_session, statistics=None, sse=None, bans=None, services=None) -> ChatBot:
+def make_bot(db_session, statistics=None, sse=None, bans=None, services=None, state_manager=None) -> ChatBot:
     return ChatBot(
         db_session_factory=lambda: SessionCtx(db_session),
-        state_manager=InMemoryStateManager(),
+        state_manager=state_manager if state_manager is not None else InMemoryStateManager(),
         mqtt=SimpleNamespace(),
         statistics=statistics,
         sse_manager=sse,
@@ -445,7 +448,7 @@ class TestOnMessageIntegration:
         """on_message принимает и dict, и модель — валидация EventSub-пейлоада."""
         calls = []
 
-        async def _handle(user_settings, streamer, message):
+        async def _handle(user_settings, streamer, message, previous_active=None):
             calls.append("m")
 
         bot._command_manager = ManagerStub(handle=_handle)
@@ -461,7 +464,7 @@ class TestOnMessageIntegration:
         statistics = FakeStatistics()
         bot = make_bot(db_session, statistics=statistics)
 
-        async def _handle(user_settings, streamer, message):
+        async def _handle(user_settings, streamer, message, previous_active=None):
             calls.append("m")
 
         calls: list[str] = []
@@ -478,7 +481,7 @@ class TestOnMessageIntegration:
         bot = make_bot(db_session)
         calls: list[str] = []
 
-        async def _handle(user_settings, streamer, message):
+        async def _handle(user_settings, streamer, message, previous_active=None):
             calls.append(streamer.login_name)
 
         bot._command_manager = ManagerStub(handle=_handle)
@@ -541,7 +544,7 @@ class TestPrefilter:
         bot = make_bot(db_session, statistics=statistics)
         handles: list[str] = []
 
-        async def _handle(user_settings, streamer, message):  # noqa: ARG001
+        async def _handle(user_settings, streamer, message, previous_active=None):  # noqa: ARG001
             handles.append(streamer.login_name)
 
         bot._command_manager = ManagerStub(handle=_handle)
@@ -680,6 +683,134 @@ def _with_badges(message: ChatMessageWebhookEventSchema, *set_ids: str) -> ChatM
     return message
 
 
+class _Clock:
+    """Управляемый ``time()`` для модулей конвейера чата."""
+
+    def __init__(self, now: float) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+WELCOME_BACK = "@Vasya, с возвращением из лурка!"
+
+
+class TestUnlurkPipeline:
+    """Авто-«с возвращением из лурка» в прод-порядке конвейера: реальный ``UserListManager``
+    обновляется до хендлеров, хендлеру прежняя активность передаёт ``on_message``.
+
+    Регрессия: хендлер читал активность автора уже после записи текущего сообщения —
+    всегда «сейчас», и приветствие не уходило никогда.
+    """
+
+    @pytest_asyncio.fixture(loop_scope="session")
+    async def chat(self, db_session, test_user, monkeypatch):
+        test_user.settings.enable_lurk = True
+        await db_session.commit()
+        # Список активных, !лурк, кулдаун команды и хендлер — на одних часах
+        clock = _Clock(time())
+        for module in (
+            "twitch.user_list_manager",
+            "twitch.chat.commands.lurk",
+            "twitch.chat.base.cooldown_command",
+            "twitch.chat.handlers.handlers",
+        ):
+            monkeypatch.setattr(f"{module}.time", clock)
+
+        state_manager = InMemoryStateManager()
+        bot = make_bot(db_session, state_manager=state_manager)
+        bot._twitch = SimpleNamespace(send_chat_message=AsyncMock())
+        bot._command_manager.register(LurkCommand)
+        bot._handler_manager.register(UnlurkHandler)
+        monkeypatch.setattr(bot, "_broadcast_message_to_sse", AsyncMock())
+        return SimpleNamespace(bot=bot, clock=clock, state_manager=state_manager)
+
+    @staticmethod
+    async def _say(chat, text: str, *, later: float = 0) -> None:
+        """Зритель Vasya пишет в канале test_user — через ``later`` секунд после предыдущего."""
+        chat.clock.now += later
+        await chat.bot.on_message(make_event(text=text, chatter_id=42, chatter_login="vasya"))
+
+    @staticmethod
+    def _replies(chat) -> list[str]:
+        return [call.kwargs["message"] for call in chat.bot._twitch.send_chat_message.await_args_list]
+
+    @staticmethod
+    async def _lurk_state(chat):
+        return await chat.state_manager.get_state(channel="test_user", user="vasya", command="lurk")
+
+    async def test_welcome_back_after_five_minutes_of_silence(self, chat):
+        """!лурк → молчал 5+ минут → написал: приветствие, лурк снят."""
+        await self._say(chat, "!лурк")
+        assert len(self._replies(chat)) == 1  # только объявление лурка
+
+        await self._say(chat, "снова здесь", later=UNLURK_AFTER_SEC + 1)
+
+        assert self._replies(chat)[-1] == WELCOME_BACK
+        assert await self._lurk_state(chat) is None
+
+    async def test_too_early_stays_in_lurk(self, chat):
+        """Раньше 5 минут молчания приветствия нет — зритель ещё прощается, лурк остаётся."""
+        await self._say(chat, "!лурк")
+
+        await self._say(chat, "забыл сказать", later=UNLURK_AFTER_SEC - 10)
+
+        assert len(self._replies(chat)) == 1
+        assert await self._lurk_state(chat) is not None
+
+        await self._say(chat, "снова здесь", later=UNLURK_AFTER_SEC + 1)
+        assert self._replies(chat)[-1] == WELCOME_BACK
+
+    async def test_farewell_messages_keep_the_lurk(self, chat):
+        """«а, кстати…» → «теперь точно убежал» → «всем удачки» → пауза 20 минут → «с возвращением»."""
+        await self._say(chat, "!лурк")
+        for later, text in (
+            (10, "а, кстати, стример, я тебе ещё хотел сказать"),
+            (15, "всё, теперь точно убежал"),
+            (20, "всем удачки"),
+            (15, "вернусь через пол часика, ждите"),
+        ):
+            await self._say(chat, text, later=later)
+
+        assert len(self._replies(chat)) == 1
+        assert await self._lurk_state(chat) is not None
+
+        await self._say(chat, "я вернулся", later=20 * 60)
+
+        assert self._replies(chat)[-1] == WELCOME_BACK
+        assert await self._lurk_state(chat) is None
+
+    async def test_chatter_who_stayed_is_never_welcomed(self, chat):
+        """Кто после !лурк продолжает общаться дольше окна прощаний — в лурк не уходил."""
+        await self._say(chat, "!лурк")
+        for _ in range(6):
+            await self._say(chat, "болтаю", later=2 * 60)
+
+        assert len(self._replies(chat)) == 1
+        assert await self._lurk_state(chat) is None  # молча снят первым сообщением после окна прощаний
+
+        await self._say(chat, "опять здесь", later=20 * 60)
+
+        assert len(self._replies(chat)) == 1
+
+    async def test_after_a_couple_of_hours_still_welcomed(self, chat):
+        await self._say(chat, "!лурк")
+
+        await self._say(chat, "я вернулся", later=2 * 60 * 60)
+
+        assert self._replies(chat)[-1] == WELCOME_BACK
+
+    async def test_too_late_is_not_welcomed(self, chat):
+        """Через несколько часов (или на следующий день) лурк протух — приветствия нет."""
+        await self._say(chat, "!лурк")
+
+        await self._say(chat, "я вернулся", later=LURK_MAX_AGE_SEC + 1)
+
+        assert len(self._replies(chat)) == 1
+        assert await self._lurk_state(chat) is None
+
+
 class TestUserListManager:
     """Реальный UserListManager: хранит имя и twitch-id активного чаттера и выбирает цели команд."""
 
@@ -692,6 +823,21 @@ class TestUserListManager:
         # Прежний API не изменился
         assert ulm.get_active_users("chan")[0][0] == "Vasya"
         assert ulm.get_last_active("chan", "vasya") is not False
+
+    async def test_handle_returns_previous_activity(self, monkeypatch):
+        """handle возвращает прежнюю активность автора — до записи текущего сообщения."""
+        ulm = UserListManager()
+        monkeypatch.setattr("twitch.user_list_manager.time", lambda: 1000.0)
+        assert await ulm.handle("chan", make_event(chatter_id=42, chatter_login="vasya")) is None  # первое сообщение
+
+        monkeypatch.setattr("twitch.user_list_manager.time", lambda: 1060.0)
+        assert await ulm.handle("Chan", make_event(chatter_id=42, chatter_login="vasya")) == 1000.0
+        assert ulm.get_last_active("chan", "vasya") == 1060.0  # запись уже затёрта — прежнее время только через return
+
+    async def test_last_active_of_unknown_chatter_is_none(self):
+        """Неизвестный активному списку зритель — None, а не False (ложно «недавно писал»)."""
+        ulm = UserListManager()
+        assert ulm.get_last_active("chan", "nobody") is None
 
     async def test_entries_fresh_first_and_timeout(self):
         ulm = UserListManager()
@@ -731,7 +877,6 @@ class TestUserListManager:
         assert (await ulm.get_active_chatter("chan", "vasya")).twitch_id == 42
         assert (await ulm.get_active_chatter(channel, "VASYA")).login == "vasya"
         assert await ulm.get_active_chatter("chan", "petya") is None
-        assert await ulm.get_user_last_active("chan", "vasya") == ulm.get_last_active("chan", "vasya")
         assert await ulm.get_random_active_user(channel) == "Vasya"
 
     async def test_random_targets_by_role(self, monkeypatch):

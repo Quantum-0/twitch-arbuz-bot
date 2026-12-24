@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from schemas.twitch import ChatMessageSchema, ChatMessageWebhookEventSchema
+from twitch.chat.commands.lurk import LurkCommand, LurkStatus, lurk_status
 from twitch.chat.handlers.handlers import (
     HelloHandler,
     IAmBotHandler,
@@ -362,26 +363,91 @@ async def test_unlurk_is_candidate(state_manager, send_message_mock):
     assert not await handler.is_candidate(_msg("vasya", "ВАСЯ", "!лурк"))
 
 
-async def test_unlurk_after_lurk_command(state_manager, send_message_mock):
-    """Сквозной сценарий с display ≠ логин: !лурк → сообщение через >5 минут → авто-анлурк."""
-    from twitch.chat.commands.lurk import LurkCommand
+LURKED_AT = 1_000_000.0
 
-    class FakeChatters:
-        async def get_user_last_active(self, channel, user):  # noqa: ARG002
-            return time() - 400  # неактивен дольше UNLURK_AFTER (300с)
 
+@pytest.mark.parametrize(
+    ("since_lurk", "since_last_active", "expected"),
+    [
+        (60, 60, LurkStatus.LURKING),  # только зашёл в лурк
+        (240, 240, LurkStatus.LURKING),  # молчит меньше 5 минут
+        (301, 301, LurkStatus.RETURNED),  # молчал 5 минут и вернулся
+        (20 * 60, 19 * 60 + 30, LurkStatus.RETURNED),  # полминуты прощался, потом пауза 19.5 минут
+        (9 * 60, 5 * 60, LurkStatus.RETURNED),  # прощание в окне, вернулся через 5 минут после него
+        (4 * 60 * 60, 4 * 60 * 60, LurkStatus.RETURNED),  # ровно 4 часа — ещё приветствуем
+        (4 * 60 * 60 + 1, 4 * 60 * 60 + 1, LurkStatus.NOT_LURKING),  # позже 4 часов (или на следующий день)
+        (10 * 60, 2 * 60, LurkStatus.NOT_LURKING),  # продолжал общаться после окна прощаний
+        (40 * 60, 20 * 60, LurkStatus.NOT_LURKING),  # общался дольше окна; пауза после — не возвращение из лурка
+    ],
+)
+def test_lurk_status(since_lurk: int, since_last_active: int, expected: LurkStatus):
+    """Лурк состоялся, если зритель замолчал на 5 минут не позже 5 минут после !лурк."""
+    last_active = LURKED_AT + since_lurk - since_last_active
+
+    assert lurk_status(LURKED_AT, last_active, LURKED_AT + since_lurk) == expected
+
+
+async def test_unlurk_welcomes_back_after_lurk_command(state_manager, send_message_mock):
+    """Сквозной сценарий с display ≠ логин: !лурк → молчал >5 минут → авто-анлурк.
+
+    ``previous_active`` — прежняя активность автора, как её передаёт конвейер
+    (``UserListManager.handle`` возвращает её до записи текущего сообщения).
+    """
     streamer = _streamer("streamer")
-    lurk_cmd = LurkCommand(state_manager, send_message_mock)
-    await lurk_cmd._handle(streamer, "ВАСЯ", "!лурк")
+    await LurkCommand(state_manager, send_message_mock)._handle(streamer, "ВАСЯ", "!лурк")
 
-    # Имитируем прошествие 5+ минут с момента захода в лурк
-    await state_manager.set_state(channel="streamer", user="ВАСЯ", command="lurk", value=time() - 400)
+    # Прошло 5+ минут с момента захода в лурк и с последнего сообщения зрителя
+    lurked_at = time() - 400
+    await state_manager.set_state(channel="streamer", user="ВАСЯ", command="lurk", value=lurked_at)
 
-    handler = UnlurkHandler(sm=state_manager, send_message=send_message_mock, chatters=FakeChatters())
-    result = await handler.handle(streamer, _msg("vasya", "ВАСЯ", "снова здесь"))
+    handler = UnlurkHandler(sm=state_manager, send_message=send_message_mock)
+    result = await handler.handle_message(streamer, _msg("vasya", "ВАСЯ", "снова здесь"), previous_active=lurked_at)
 
     assert result.name == "HANDLED_AND_CONTINUE"
     send_message_mock.assert_sent("@ВАСЯ, с возвращением из лурка!")
+    assert await state_manager.get_state(channel="streamer", user="ВАСЯ", command="lurk") is None
+
+
+async def test_unlurk_without_pipeline_context_uses_lurk_time(state_manager, send_message_mock):
+    """Прямой вызов хендлера: прежняя активность неизвестна — опора на время самого !лурк."""
+    lurked_at = time() - 400
+    await state_manager.set_state(channel="streamer", user="ВАСЯ", command="lurk", value=lurked_at)
+    handler = UnlurkHandler(sm=state_manager, send_message=send_message_mock)
+
+    result = await handler.handle(_streamer("streamer"), _msg("vasya", "ВАСЯ", "снова здесь"))
+
+    assert result.name == "HANDLED_AND_CONTINUE"
+    send_message_mock.assert_sent("@ВАСЯ, с возвращением из лурка!")
+
+
+async def test_unlurk_keeps_lurk_while_farewell_lasted(state_manager, send_message_mock):
+    """Прощание в пределах 5 минут после !лурк: лурк остаётся, бот молчит."""
+    now = time()
+    await state_manager.set_state(channel="streamer", user="ВАСЯ", command="lurk", value=now - 30)
+    handler = UnlurkHandler(sm=state_manager, send_message=send_message_mock)
+
+    result = await handler.handle_message(
+        _streamer("streamer"), _msg("vasya", "ВАСЯ", "всем удачки"), previous_active=now - 10
+    )
+
+    assert result.name == "SKIPED"
+    send_message_mock.assert_not_sent()
+    assert await state_manager.get_state(channel="streamer", user="ВАСЯ", command="lurk") is not None
+
+
+async def test_unlurk_drops_chatter_who_stayed_in_chat(state_manager, send_message_mock):
+    """Кто общается дольше окна прощаний — не луркал: стейт снимается молча, без приветствия."""
+    now = time()
+    await state_manager.set_state(channel="streamer", user="ВАСЯ", command="lurk", value=now - 600)
+    handler = UnlurkHandler(sm=state_manager, send_message=send_message_mock)
+
+    # Предыдущее сообщение — через 9 минут после !лурк, это — через минуту после него
+    result = await handler.handle_message(
+        _streamer("streamer"), _msg("vasya", "ВАСЯ", "болтаю"), previous_active=now - 60
+    )
+
+    assert result.name == "HANDLED_AND_CONTINUE"
+    send_message_mock.assert_not_sent()
     assert await state_manager.get_state(channel="streamer", user="ВАСЯ", command="lurk") is None
 
 

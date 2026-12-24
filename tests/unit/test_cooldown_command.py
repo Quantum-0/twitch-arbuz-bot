@@ -18,7 +18,7 @@ from tests.unit.test_pants import make_event
 from twitch.chat.base.cooldown_command import SimpleCDCommand
 from twitch.chat.base.saving_result_command import SavingResultCommand
 from twitch.chat.base.target_command import LAST_APPLY_WINDOW_SEC, SimpleTargetCommand
-from twitch.chat.commands.lurk import LurkCommand
+from twitch.chat.commands.lurk import LURK_MAX_AGE_SEC, LurkCommand
 from twitch.state_manager import (
     COMMON_CHANNEL,
     COMMON_COMMAND,
@@ -343,13 +343,14 @@ class TestCooldownTtl:
 
         assert recorder.writes == [(SMParam.COOLDOWN, 300 + MARGIN)]
 
-    async def test_lurk_state_keeps_default_ttl(self, recorder, send_message_mock, streamer):
-        """Не-кулдаунный стейт (лурк) пишется как раньше — с дефолтным TTL менеджера."""
+    async def test_lurk_state_lives_as_long_as_the_lurk(self, recorder, send_message_mock, streamer):
+        """Стейт лурка — не кулдаун, но живёт ровно срок лурка (4 ч), а не дефолтные сутки:
+        вернувшемуся позже «с возвращением» не пишут (docs/chatbot.md, `UnlurkHandler`)."""
         await LurkCommand(recorder, send_message_mock, None).handle(
             streamer, make_event("!лурк", chatter_id=5, chatter_login="cat", chatter_name="Cat")
         )
 
-        assert (SMParam.DEFAULT, None) in recorder.writes
+        assert (SMParam.DEFAULT, LURK_MAX_AGE_SEC) in recorder.writes
         assert (SMParam.COOLDOWN, 30 + MARGIN) in recorder.writes
 
     async def test_target_command_cooldown_count_and_last_apply(self, recorder, send_message_mock, streamer):

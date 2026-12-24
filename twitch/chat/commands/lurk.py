@@ -1,8 +1,37 @@
 import random
+from enum import Enum, auto
 from time import time
 
 from database.models import TwitchUserSettings, User
 from twitch.chat.base.cooldown_command import SimpleCDCommand
+
+# «С возвращением из лурка» получает вернувшийся после паузы не короче этой
+UNLURK_AFTER_SEC = 300
+# После !лурк можно ещё попрощаться, но не дольше этого окна: кто общается позже —
+# в лурк не уходил, и пауза после его сообщений — просто перерыв
+LURK_FAREWELL_SEC = 300
+# Срок жизни лурка: вернувшемуся через несколько часов или на следующий день не пишем
+LURK_MAX_AGE_SEC = 4 * 60 * 60
+
+
+class LurkStatus(Enum):
+    """Что значит новое сообщение зрителя с лурк-стейтом."""
+
+    LURKING = auto()  # ещё прощается или только что зашёл в лурк — остаётся в лурке
+    RETURNED = auto()  # молчал не меньше UNLURK_AFTER_SEC — вернулся
+    NOT_LURKING = auto()  # продолжал общаться после окна прощаний, либо лурк протух
+
+
+def lurk_status(lurk_started_at: float, last_active: float, now: float) -> LurkStatus:
+    """Решение по лурку: время ``!лурк``, время предыдущего сообщения зрителя и «сейчас»."""
+    if now - lurk_started_at > LURK_MAX_AGE_SEC:
+        return LurkStatus.NOT_LURKING
+    # Лурк состоялся, только если зритель замолчал не позже окна прощаний
+    if last_active > lurk_started_at + LURK_FAREWELL_SEC:
+        return LurkStatus.NOT_LURKING
+    if now - last_active >= UNLURK_AFTER_SEC:
+        return LurkStatus.RETURNED
+    return LurkStatus.LURKING
 
 
 class LurkCommand(SimpleCDCommand):
@@ -39,6 +68,7 @@ class LurkCommand(SimpleCDCommand):
                 user=user.lower(),
                 command=self.command_name,
                 value=time(),
+                ttl=LURK_MAX_AGE_SEC,
             )
             variants = [
                 f"@{user} прячется за холодильник и наблюдает за стримом оттуда. Спасибо за лурк!",

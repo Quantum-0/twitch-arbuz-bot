@@ -18,7 +18,8 @@ TTL ключа — по фактическому сроку жизни знач�
 |---|---|---|
 | Кулдауны команд, TTS, «что за игра», КД целей `!трусы`, `LAST_APPLY` | длительность КД + 60 с | `cooldown_ttl()` в `twitch/state_manager.py` |
 | Стейт розыгрыша трусов (`user`, `participants`, `raffle_info`) | 5 мин | `RAFFLE_STATE_TTL_SEC` в `twitch/chat/commands/pants.py` |
-| Остальное: лурк, «упавший кубик», запоминаемые результаты | 24 ч (дефолт менеджера) | `container.py:state_manager` |
+| Лурк | 4 ч | `LURK_MAX_AGE_SEC` в `twitch/chat/commands/lurk.py` |
+| Остальное: «упавший кубик», запоминаемые результаты | 24 ч (дефолт менеджера) | `container.py:state_manager` |
 
 Кулдаун проверяется сравнением timestamp, поэтому ключу достаточно пережить сам кулдаун.
 Время старта розыгрыша хранится в `raffle_info` (`started_at`): розыгрыш старше

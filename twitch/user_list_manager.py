@@ -74,7 +74,13 @@ class UserListManager:
         return forgotten
 
     @tracer.start_as_current_span("ChatBot: Handle User List")
-    async def handle(self, channel: str, message: ChatMessageWebhookEventSchema):
+    async def handle(self, channel: str, message: ChatMessageWebhookEventSchema) -> float | None:
+        """Записать сообщение и вернуть время предыдущей активности автора — до этого сообщения.
+
+        ``None`` — автора не было в списке (первое сообщение, забыт cleanup'ом или
+        вытеснен лимитом). Прежнее время известно только здесь: текущая запись его
+        затирает, поэтому конвейер забирает его сразу (``ChatBot.on_message``).
+        """
         entry = ActiveChatter(
             name=message.chatter_user_name,
             twitch_id=message.chatter_user_id,
@@ -94,7 +100,7 @@ class UserListManager:
                 del q[i]
                 q.append(entry)
                 self._last_messages[channel.lower()] = q
-                return
+                return item.ts
 
         # Раз не нашли: просто добавляем в начало
         q.append(entry)
@@ -104,6 +110,7 @@ class UserListManager:
             q.popleft()
 
         self._last_messages[channel.lower()] = q
+        return None
 
     def is_user_active(self, channel: str, user: str, timeout: float | None = None) -> bool:
         for item in self._last_messages[channel.lower()]:
@@ -117,7 +124,7 @@ class UserListManager:
                 if timeout is not None and time() - item.ts > timeout:
                     return None
                 return item.ts
-        return False
+        return None
 
     def get_active_entries(self, channel: str, timeout: float | None = None) -> list[ActiveChatter]:
         """Активные чаттеры канала, свежие первыми."""
@@ -148,9 +155,6 @@ class UserListManager:
             (entry for entry in self.get_active_entries(_login(channel)) if entry.name.lower() == name.lower()),
             None,
         )
-
-    async def get_user_last_active(self, channel: str, user: str) -> float | None:
-        return self.get_last_active(channel, user)
 
     async def get_random_active_user(self, channel: User | str, max_period_sec: float = 30 * 60) -> str:
         users = self.get_active_users(_login(channel), timeout=max_period_sec)

@@ -379,7 +379,7 @@ def chat_bot(db_session, state_manager, ban_service):
     )
     calls: list[str] = []
 
-    async def _handle(user_settings, streamer, message):  # noqa: ARG001
+    async def _handle(user_settings, streamer, message, previous_active=None):  # noqa: ARG001
         calls.append("commands")
 
     bot._command_manager = _ManagerStub(handle=_handle)  # noqa: SLF001
