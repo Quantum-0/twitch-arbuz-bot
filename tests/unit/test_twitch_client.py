@@ -130,7 +130,10 @@ class TestAppAccessToken:
         assert redis.values[tw._APP_TOKEN_REDIS_KEY] == "app-token"
         assert redis.ttls[tw._APP_TOKEN_REDIS_KEY] == tw._APP_TOKEN_TTL
         token_req = http.requests[0]
-        assert token_req["params"]["grant_type"] == "client_credentials"
+        assert token_req["url"] == tw._OAUTH_TOKEN_URL
+        assert token_req["data"]["grant_type"] == "client_credentials"
+        assert set(token_req["data"]) == {"client_id", "client_secret", "grant_type"}
+        assert "params" not in token_req  # секрет не в адресе запроса: адрес уходит в логи и атрибуты спана
 
 
 class TestGetBotAuthToken:
@@ -653,6 +656,7 @@ class TestUpdateReward:
             called["ok"] = True
 
         monkeypatch.setattr(client, "subscribe_reward", fake_subscribe)
+        client._subscriptions_cache = (tw.time.monotonic(), [])  # список уже читался
 
         await client.update_reward(
             user_stub(),
@@ -664,6 +668,36 @@ class TestUpdateReward:
 
         fake.delete_eventsub_subscription.assert_awaited_once_with("s1")
         assert called.get("ok") is True
+        assert client._subscriptions_cache is None  # подписка снята — список читается заново
+
+    async def test_disabled_sub_delete_failure_still_drops_subscriptions_cache(
+        self, client, patch_user_client, monkeypatch
+    ):
+        """Удаление дошло до Twitch, а ответ потерялся: кэш не должен остаться со снятой подпиской."""
+        reward_id = uuid4()
+        subs = [
+            make_sub(
+                "s1",
+                "channel.channel_points_custom_reward_redemption.add",
+                {"broadcaster_user_id": "123456", "reward_id": str(reward_id)},
+                status="disabled",
+            )
+        ]
+        fake = patch_user_client(FakeUserClient(rewards=[reward_stub()], subs=subs))
+        fake.delete_eventsub_subscription = AsyncMock(side_effect=httpx.ConnectError("reply lost"))
+        monkeypatch.setattr(client, "subscribe_reward", AsyncMock())
+        client._subscriptions_cache = (tw.time.monotonic(), [])
+
+        with pytest.raises(httpx.ConnectError):
+            await client.update_reward(
+                user_stub(),
+                reward_id,
+                is_enabled=True,
+                is_user_input_required=True,
+                should_redemptions_skip_request_queue=False,
+            )
+
+        assert client._subscriptions_cache is None
 
     async def test_enabled_sub_kept(self, client, patch_user_client, monkeypatch):
         reward_id = uuid4()
@@ -1322,11 +1356,12 @@ class TestSubscribeByType:
     @pytest.mark.parametrize("first_status", [409, 500])
     async def test_other_errors_are_not_retried(self, client, http, first_status):
         client._redis.values[tw._APP_TOKEN_REDIS_KEY] = "cached"
-        http.eventsub_response = FakeResponse(first_status)
+        http.eventsub_response = HttpErrorFake(first_status)
 
-        with pytest.raises(RuntimeError, match=str(first_status)):
+        with pytest.raises(httpx.HTTPStatusError) as caught:
             await client.subscribe_stream_online(user_stub("1"))
 
+        assert caught.value.response.status_code == first_status  # статус смотрит вызывающий роутер
         assert [req["url"] for req in http.requests] == [tw._EVENTSUB_SUBSCRIPTIONS_URL]
 
     async def test_rejected_app_token_is_refreshed_and_request_retried_once(self, client, http):
@@ -1350,10 +1385,18 @@ class TestSubscribeByType:
 
     async def test_rejected_twice_is_raised(self, client, http):
         client._redis.values[tw._APP_TOKEN_REDIS_KEY] = "stale"
-        http.eventsub_response = FakeResponse(401)
+        http.eventsub_response = HttpErrorFake(401)
 
-        with pytest.raises(RuntimeError, match="401"):
+        with pytest.raises(httpx.HTTPStatusError) as caught:
             await client.subscribe_stream_online(user_stub("1"))
+
+        assert caught.value.response.status_code == 401
+        # ровно один повтор: свежий токен тоже отклонён — третьей попытки нет
+        assert [req["url"] for req in http.requests] == [
+            tw._EVENTSUB_SUBSCRIPTIONS_URL,
+            tw._OAUTH_TOKEN_URL,
+            tw._EVENTSUB_SUBSCRIPTIONS_URL,
+        ]
 
         subs = [req for req in http.requests if "eventsub" in req["url"]]
         assert len(subs) == 2  # один повтор — не больше

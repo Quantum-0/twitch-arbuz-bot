@@ -123,7 +123,8 @@ _EVENTSUB_MAX_PAGES = 200
 # Тип подписки на сообщения чата канала (condition.user_id — бот-аккаунт).
 _CHAT_MESSAGE_SUB_TYPE = "channel.chat.message"
 
-# Таймаут общего httpx-клиента, сек — на каждый запрос целиком (connect/read/write/pool).
+# Таймаут общего httpx-клиента, сек — на каждую фазу запроса (connect/read/write/pool),
+# как у прежних явных timeout=10.
 _HTTP_TIMEOUT = 10.0
 
 # Срок жизни списка подписок приложения в памяти (``Twitch.get_subscriptions``).
@@ -305,9 +306,11 @@ class Twitch:
         if cached:
             return cached  # type: ignore[return-value]
 
+        # Секрет — в теле запроса, не в query: httpx пишет адрес каждого запроса в лог (INFO),
+        # трейсер кладёт его в атрибуты спана — и там, и там client_secret не маскируется.
         response = await self._http().post(
             _OAUTH_TOKEN_URL,
-            params={
+            data={
                 "client_id": settings.twitch.client_id,
                 "client_secret": settings.twitch.client_secret.get_secret_value(),
                 "grant_type": "client_credentials",
@@ -553,6 +556,10 @@ class Twitch:
             memecoins_reward_subscription = sub
 
         if memecoins_reward_subscription and memecoins_reward_subscription.status != "enabled":
+            # Список подписок меняется в обход unsubscribe_event_sub — кэш сбрасываем сами и до
+            # запроса: если удаление дойдёт до Twitch, а ответ потеряется, кэш не останется со
+            # снятой подпиской.
+            self._drop_subscriptions_cache()
             await twitch_user.delete_eventsub_subscription(memecoins_reward_subscription.id)
             memecoins_reward_subscription = None
 
