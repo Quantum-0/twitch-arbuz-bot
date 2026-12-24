@@ -45,18 +45,21 @@ def webhook_deps() -> Iterator[None]:
         app.dependency_overrides.pop(key, None)
 
 
-async def _signed_webhook(client, subscription_type: str, event: dict[str, Any]):
-    raw = json.dumps(
-        {
-            "subscription": {
-                "id": "sub-privacy",
-                "type": subscription_type,
-                "version": "1",
-                "condition": {"broadcaster_user_id": BROADCASTER_ID, "user_id": "2"},
-            },
-            "event": event,
-        }
-    ).encode()
+def _chat_message_body(subscription_type: str, event: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "subscription": {
+            "id": "sub-privacy",
+            "type": subscription_type,
+            "version": "1",
+            "condition": {"broadcaster_user_id": BROADCASTER_ID, "user_id": "2"},
+        },
+        "event": event,
+    }
+
+
+async def _signed_webhook(client, subscription_type: str, payload: Any):
+    """POST вебхука с настоящей подписью; ``payload`` — тело целиком (любой JSON)."""
+    raw = json.dumps(payload).encode()
     msg_id, msg_ts = "msg-privacy", twitch_timestamp()
     signature = (
         "sha256="
@@ -86,7 +89,7 @@ async def test_invalid_chat_message_is_logged_without_chat_text(client, caplog) 
     event = {"broadcaster_user_id": "not-a-number", "message": {"text": CHAT_TEXT}}
 
     with caplog.at_level(logging.DEBUG, logger=LOGGER_NAME):
-        resp = await _signed_webhook(client, "channel.chat.message", event)
+        resp = await _signed_webhook(client, "channel.chat.message", _chat_message_body("channel.chat.message", event))
 
     assert resp.status_code == 422
     assert CHAT_TEXT not in resp.text
@@ -106,9 +109,23 @@ async def test_invalid_chat_message_is_logged_without_chat_text(client, caplog) 
 async def test_unknown_subscription_type_is_logged_by_keys_only(client, caplog) -> None:
     """Неизвестный тип подписки: 400, в логе — состав ключей, не содержимое."""
     with caplog.at_level(logging.DEBUG, logger=LOGGER_NAME):
-        resp = await _signed_webhook(client, "channel.unknown.new", {"message": {"text": CHAT_TEXT}})
+        resp = await _signed_webhook(
+            client, "channel.unknown.new", _chat_message_body("channel.unknown.new", {"message": {"text": CHAT_TEXT}})
+        )
 
     assert resp.status_code == 400
     assert CHAT_TEXT not in caplog.text
     keys_logs = [record.getMessage() for record in caplog.records if "payload keys" in record.getMessage()]
     assert keys_logs == ["Unknown EventSub payload keys: ['event', 'subscription']"]
+
+
+async def test_payload_that_is_not_an_object_is_rejected_without_chat_text(client, caplog) -> None:
+    """Тело — не JSON-объект: 400, а не 500 (трейсбек 500 уносил бы тело в GlitchTip)."""
+    with caplog.at_level(logging.DEBUG, logger=LOGGER_NAME):
+        resp = await _signed_webhook(client, "channel.chat.message", [CHAT_TEXT])
+
+    assert resp.status_code == 400
+    assert CHAT_TEXT not in resp.text
+    assert CHAT_TEXT not in caplog.text
+    warnings = [record.getMessage() for record in caplog.records if "not a JSON object" in record.getMessage()]
+    assert warnings == ["EventSub payload is not a JSON object: list"]

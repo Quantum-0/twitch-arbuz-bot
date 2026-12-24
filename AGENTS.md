@@ -274,16 +274,16 @@ poetry run uvicorn main:app --reload   # запустить дев-сервер
   вебхука EventSub — тоже (для неизвестного типа логируем состав ключей).
 - Формат: lazy `%` (ruff `G004`), контекст как `key=value` (`user_id=%s`,
   `channel=%s`), в error внутри except — всегда `exc_info` (трейсбек уходит в
-  GlitchTip). Не передавать dict как message (ломает %-формат). Единственное
-  исключение — ошибка валидации вебхука в `routers/helpers.py:parse_eventsub_payload`:
-  без `exc_info`, потому что локальные переменные фреймов (тело вебхука, данные
-  pydantic) уходят в GlitchTip вместе с текстами чата.
+  GlitchTip). Не передавать dict как message (ломает %-формат). Без `exc_info` — только
+  когда исключение перевыбрасывается дальше (трейсбек уйдёт в GlitchTip выше по стеку)
+  либо когда локальные переменные фреймов унесли бы туда приватные данные: ошибка
+  валидации вебхука в `routers/helpers.py:parse_eventsub_payload` (в теле — тексты чата).
 - Настройку логирования применяет только `main.py` (`dictConfig(LOGGING_CONFIG)`);
-  `dictConfig` при импорте модуля — глобальный побочный эффект (страхует тест
-  `tests/unit/test_logging_rules.py`).
+  `dictConfig` при импорте модуля — глобальный побочный эффект.
 - Fire-and-forget — только через `spawn_logged_task(coro, name=...)`: голый
   `asyncio.create_task` теряет исключение до GC. Голый вызов допустим только там, где
   задача не fire-and-forget: ссылку хранят и дожидаются её (или снимают при остановке).
+  Оба правила страхует `tests/unit/test_logging_rules.py`.
 - Повторяющиеся ошибки одного источника (Redis недоступен и т.п.) — через
   `error_throttled(logger, key, msg, ...)` (error раз в 30с, повторы — debug), не голым
   `logger.error` на каждую операцию.

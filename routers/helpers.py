@@ -78,6 +78,11 @@ async def parse_eventsub_payload(
         body = await request.json()
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON body") from None
+    if not isinstance(body, dict):
+        # Схема собирается из полей объекта. Список или скаляр без этой проверки роняли
+        # разбор в 500 — а трейсбек уносит тело вебхука в GlitchTip локальными переменными.
+        logger.warning("EventSub payload is not a JSON object: %s", type(body).__name__)
+        raise HTTPException(status_code=400, detail="EventSub payload must be a JSON object")
 
     # Сначала диспетчеризуем по message type: revocation и verification приходят
     # с типом подписки обычного события, но без поля event.
@@ -92,9 +97,7 @@ async def parse_eventsub_payload(
         logger.warning("Determine schema %s by eventsub_subscription_type: %s", schema_cls, eventsub_subscription_type)
         # Тело вебхука в лог не пишем — в нём тексты сообщений чата. Для разбора
         # неизвестного типа хватает состава ключей.
-        logger.debug(
-            "Unknown EventSub payload keys: %s", sorted(body) if isinstance(body, dict) else type(body).__name__
-        )
+        logger.debug("Unknown EventSub payload keys: %s", sorted(body))
         raise HTTPException(
             status_code=400,
             detail=f"Unknown EventSub message type: {eventsub_subscription_type}",

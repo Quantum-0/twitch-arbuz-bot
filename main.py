@@ -39,6 +39,10 @@ from services.live_metrics import install_httpx_twitch_counter, live_metrics
 from utils.logging_conf import LOGGING_CONFIG
 from utils.misc import scrub_sentry_event
 
+# Настройка логирования — до первой записи (в т.ч. предупреждения ниже): единственное
+# место, где применяется dictConfig (AGENTS.md, «Логирование»).
+logging.config.dictConfig(LOGGING_CONFIG)
+
 if settings.app.sentry_dsn:
     sentry_sdk.init(
         dsn=str(settings.app.sentry_dsn),
@@ -254,7 +258,6 @@ app.add_middleware(HttpRequestCounterMiddleware)
 #
 #     return response
 
-logging.config.dictConfig(LOGGING_CONFIG)
 logger = logging.getLogger(__name__)
 
 

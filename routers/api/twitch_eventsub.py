@@ -1,4 +1,4 @@
-import logging.config
+import logging
 import time
 from collections.abc import Awaitable, Callable
 from typing import Annotated, Any
