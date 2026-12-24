@@ -9,6 +9,8 @@ from database.models import User
 from schemas.enums import ChatbotDefaultTargetBehaviour
 from schemas.twitch import ChatMessageWebhookEventSchema
 from twitch.chat.base.base_command import Command
+from twitch.chat.base.cooldown import CooldownKey, take_cooldown
+from twitch.chat.command_manager import text_without_reply_prefix
 from twitch.state_manager import SMParam, cooldown_ttl
 from twitch.utils import extract_targets
 from utils.chat_roles import KNOWN_BOTS, THIS_BOT_NAME
@@ -46,7 +48,7 @@ class SimpleTargetCommand(Command, ABC):
         if self.need_target:
             targets.extend(
                 await extract_targets(
-                    message.message.text,
+                    text_without_reply_prefix(message),
                     message.broadcaster_user_name,
                     message.chatter_user_name,
                     partial(self.chatters.get_random_active_user, streamer),
@@ -65,53 +67,28 @@ class SimpleTargetCommand(Command, ABC):
                 elif streamer.settings.chatbot_default_target_behaviour == ChatbotDefaultTargetBehaviour.RANDOM:
                     targets = ["@" + await self.chatters.get_random_active_user(streamer)]
 
-        last_command_call = await self._state_manager.get_state(
-            channel=streamer.login_name,
-            user=user_id,
-            command=self.command_name,
-            param=SMParam.COOLDOWN,
-        )
-        command_calls_count = await self._state_manager.get_state(
-            channel=streamer.login_name,
-            user=user_id,
-            command=self.command_name,
-            param=SMParam.CALL_COUNT,
-        )
-
-        if last_command_call and self.cooldown_timer and time() - last_command_call < self.cooldown_timer:
-            if self.cooldown_count == 1 or (command_calls_count or 1) >= self.cooldown_count:
-                delay = self.cooldown_timer - int(time() - last_command_call)
+        if self.cooldown_timer:
+            # Окно КД открывает первый вызов — атомарно (SET NX EX), остальные лишь считают
+            # вызовы в нём: ``cooldown_count`` — сколько вызовов окно пропускает.
+            key = CooldownKey(streamer.login_name, user_id, self.command_name)
+            opened, window_started = await take_cooldown(self._state_manager, key, self.cooldown_timer)
+            calls_used = 1 if opened else await self._calls_in_window(streamer, user_id) + 1
+            if calls_used > self.cooldown_count:
+                delay = self.cooldown_timer - int(time() - window_started)
                 response = await self._cooldown_reply(user, delay)
                 await self.send_response(chat=streamer, message=response)
                 return
             if self.cooldown_count > 1:
+                # Счётчик — чтение и запись двумя шагами: окно персональное (ключ по user_id),
+                # а один зритель не присылает два сообщения за одну итерацию event loop'а
                 await self._state_manager.set_state(
                     channel=streamer.login_name,
                     user=user_id,
                     command=self.command_name,
                     param=SMParam.CALL_COUNT,
-                    value=command_calls_count + 1,
+                    value=calls_used,
                     ttl=cooldown_ttl(self.cooldown_timer),
                 )
-        else:
-            if self.cooldown_timer:
-                await self._state_manager.set_state(
-                    channel=streamer.login_name,
-                    user=user_id,
-                    command=self.command_name,
-                    param=SMParam.COOLDOWN,
-                    value=time(),
-                    ttl=cooldown_ttl(self.cooldown_timer),
-                )
-                if self.cooldown_count > 1:
-                    await self._state_manager.set_state(
-                        channel=streamer.login_name,
-                        user=user_id,
-                        command=self.command_name,
-                        param=SMParam.CALL_COUNT,
-                        value=1,
-                        ttl=cooldown_ttl(self.cooldown_timer),
-                    )
 
         if len(targets) == 1 and user.lower() == targets[0][1:].lower():
             response = await self._self_call_reply(user)
@@ -146,6 +123,13 @@ class SimpleTargetCommand(Command, ABC):
                 value=time(),
                 ttl=cooldown_ttl(LAST_APPLY_WINDOW_SEC),
             )
+
+    async def _calls_in_window(self, streamer: User, user_id: int) -> int:
+        """Сколько вызовов уже пропустило открытое окно КД. Окно открыто — значит минимум один."""
+        count = await self._state_manager.get_state(
+            channel=streamer.login_name, user=user_id, command=self.command_name, param=SMParam.CALL_COUNT
+        )
+        return int(count) if count else 1
 
     @abstractmethod
     async def _no_target_reply(self, user: str) -> str | None:

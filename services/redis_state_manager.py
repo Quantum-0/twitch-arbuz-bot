@@ -204,6 +204,37 @@ class RedisStateManager(StateManager):
             error_throttled(logger, "redis:sm_set_state", "Redis недоступен (set_state)")
             return
 
+    @tracer.start_as_current_span("SM: Set State NX")
+    async def set_state_nx(
+        self,
+        value: VALUE_TYPE,
+        *,
+        channel: str = COMMON_CHANNEL,
+        user: USER_TYPE = COMMON_USER,
+        command: str = COMMON_COMMAND,
+        param: PARAM_TYPE = PARAM_TYPE.DEFAULT,
+        ttl: int,
+    ) -> bool:
+        main_key = f"sm:{channel}:{command}:{user}:{param}"
+        redis_value: str | None = await self._encode_value(value)
+        try:
+            assert redis_value is not None  # noqa: S101 -- encode не-None значения всегда возвращает str
+            # Одна команда SET NX EX: проверка «ключа ещё нет» и запись неотделимы
+            if not await self._r.set(main_key, redis_value, ex=ttl, nx=True):
+                return False
+            for index in (
+                f"idx:channel:{channel}",
+                f"idx:command:{command}",
+                f"idx:user:{user}",
+                f"idx:param:{param}",
+            ):
+                await self._r.sadd(index, main_key)
+            return True
+        except aioredis.RedisError:
+            # Как и в set_state сбой не должен оставлять команду без ответа: ключ считаем своим
+            error_throttled(logger, "redis:sm_set_state_nx", "Redis недоступен (set_state_nx)")
+            return True
+
     @tracer.start_as_current_span("SM: Del State")
     async def del_state(
         self,

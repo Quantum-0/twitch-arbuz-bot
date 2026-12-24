@@ -37,10 +37,13 @@ COMMON_CHANNEL: CHANNEL_TYPE = "COMMON"
 COMMON_USER: USER_TYPE = -1
 COMMON_COMMAND: COMMAND_TYPE = "ALL_COMMANDS"
 
-# Запас к TTL ключей кулдаунов. Значение такого ключа — timestamp, кулдаун
-# проверяется сравнением времени, поэтому ключу достаточно пережить сам кулдаун:
-# без явного TTL он живёт дефолтные 24 ч (container.py), и в стейте копятся
-# тысячи мёртвых ключей секундных кулдаунов.
+# Запас к TTL ключей кулдаунов, которые ставятся простой записью (``!бан``,
+# ``!сменитьтрусы``, «что за игра», КД целей ``!трусы``, ``CALL_COUNT``/``LAST_APPLY``).
+# Значение такого ключа — timestamp, кулдаун проверяется сравнением времени, поэтому
+# ключу достаточно пережить сам кулдаун: без явного TTL он живёт дефолтные 24 ч
+# (container.py), и в стейте копятся тысячи мёртвых ключей секундных кулдаунов.
+# Кулдауны базовых классов команд и TTS занимает ``take_cooldown`` — их ключ живёт
+# ровно срок кулдауна, без запаса (twitch/chat/base/cooldown.py).
 COOLDOWN_TTL_MARGIN_SEC = 60
 
 
@@ -75,8 +78,27 @@ class StateManager(ABC):
         """Записать стейт.
 
         ``ttl`` — срок жизни ключа в секундах (Redis); None — дефолтный TTL
-        менеджера (24 ч, container.py). Для ключей кулдаунов — ``cooldown_ttl()``:
-        их значение имеет смысл только пока действует кулдаун.
+        менеджера (24 ч, container.py). Для ключей кулдаунов, которые ставятся
+        этой записью, — ``cooldown_ttl()``: их значение имеет смысл только пока
+        действует кулдаун.
+        """
+        raise NotImplementedError
+
+    @abstractmethod
+    async def set_state_nx(
+        self,
+        value: VALUE_TYPE,
+        *,
+        channel: str = COMMON_CHANNEL,
+        user: USER_TYPE = COMMON_USER,
+        command: str = COMMON_COMMAND,
+        param: PARAM_TYPE = PARAM_TYPE.DEFAULT,
+        ttl: int,
+    ) -> bool:
+        """Записать стейт, только если ключа ещё нет (Redis: ``SET NX EX``).
+
+        True — ключ записан этим вызовом, False — ключ уже существует. Атомарно:
+        из двух одновременных вызовов True получает ровно один.
         """
         raise NotImplementedError
 
@@ -190,3 +212,40 @@ class InMemoryStateManager(StateManager):
             del self._storage[channel][user][command][param]
         else:
             self._storage[channel][user][command][param] = value
+
+    async def set_state_nx(
+        self,
+        value: VALUE_TYPE,
+        *,
+        channel: str = COMMON_CHANNEL,
+        user: USER_TYPE = COMMON_USER,
+        command: str = COMMON_COMMAND,
+        param: PARAM_TYPE = PARAM_TYPE.DEFAULT,
+        ttl: int,  # noqa: ARG002 — in-memory хранилище без TTL
+    ) -> bool:
+        # Без await между проверкой и записью: в одном event loop операция атомарна
+        existing = await self.get_state(channel=channel, user=user, command=command, param=param)
+        if existing is not None:
+            return False
+        await self.set_state(value, channel=channel, user=user, command=command, param=param, ttl=ttl)
+        return True
+
+
+async def acquire_cooldown(
+    sm: StateManager, *, channel: str, user: USER_TYPE, command: str, cooldown_sec: int, now: float
+) -> bool:
+    """Занять кулдаун атомарно. True — занят этим вызовом, False — ключ уже существует.
+
+    Ключ живёт ровно срок кулдауна (без запаса ``COOLDOWN_TTL_MARGIN_SEC``): пока
+    он есть, кулдаун действует. Поэтому отдельной проверки «не действует ли уже»
+    перед записью нет — занятие и есть проверка, и два одновременных вызова не
+    проходят оба.
+    """
+    return await sm.set_state_nx(
+        now,
+        channel=channel,
+        user=user,
+        command=command,
+        param=SMParam.COOLDOWN,
+        ttl=max(1, int(cooldown_sec)),
+    )

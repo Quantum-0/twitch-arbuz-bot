@@ -215,22 +215,39 @@ def streamer() -> SimpleNamespace:
     return SimpleNamespace(login_name="Streamer", twitch_id="1001")
 
 
-def make_event(text: str, chatter_name: str = "Chatter", chatter_login: str = "chatter", chatter_id: int = 77):
-    return ChatMessageWebhookEventSchema.model_validate(
-        {
-            "broadcaster_user_id": 1,
-            "broadcaster_user_login": CHANNEL,
-            "broadcaster_user_name": "Streamer",
-            "chatter_user_id": chatter_id,
-            "chatter_user_login": chatter_login,
-            "chatter_user_name": chatter_name,
-            "message_id": str(uuid.uuid4()),
-            "message": {"text": text, "fragments": []},
-            "color": "#FFFFFF",
-            "badges": [],
-            "message_type": "text",
+def make_event(
+    text: str,
+    chatter_name: str = "Chatter",
+    chatter_login: str = "chatter",
+    chatter_id: int = 77,
+    reply_parent_name: str | None = None,
+):
+    event = {
+        "broadcaster_user_id": 1,
+        "broadcaster_user_login": CHANNEL,
+        "broadcaster_user_name": "Streamer",
+        "chatter_user_id": chatter_id,
+        "chatter_user_login": chatter_login,
+        "chatter_user_name": chatter_name,
+        "message_id": str(uuid.uuid4()),
+        "message": {"text": text, "fragments": []},
+        "color": "#FFFFFF",
+        "badges": [],
+        "message_type": "text",
+    }
+    if reply_parent_name is not None:
+        event["reply"] = {
+            "parent_message_id": "pm-1",
+            "parent_message_body": "parent",
+            "parent_user_id": "3",
+            "parent_user_name": reply_parent_name,
+            "parent_user_login": "parent",
+            "thread_message_id": "tm-1",
+            "thread_user_id": "3",
+            "thread_user_name": reply_parent_name,
+            "thread_user_login": "parent",
         }
-    )
+    return ChatMessageWebhookEventSchema.model_validate(event)
 
 
 async def get_target_cd(sm, target: str) -> float | None:
@@ -987,6 +1004,19 @@ class TestRaffleHandler:
         assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS) == [
             [201, "alice", "Alice"]
         ]
+
+    async def test_plus_as_reply_adds_participant(self, sm, send_message_mock, db_session, streamer):
+        """«+» реплаем на сообщение розыгрыша: Twitch вставляет в text «@имя ». Хендлер видит
+        исходный текст (сообщение по конвейеру не меняется) и находит «+» без адресата."""
+        handler = self.make_handler(sm, send_message_mock, db_session)
+        await set_raffle(sm, "User2", [])
+
+        msg = make_event("@Alice +", "Bob", "bob", 202, reply_parent_name="Alice")
+        result = await handler.handle(streamer, msg)
+
+        assert result is HandlerResult.HANDLED
+        assert msg.message.text == "@Alice +"
+        assert await sm.get_state(channel=CHANNEL, command="pants", param=SMParam.PARTICIPANTS) == [[202, "bob", "Bob"]]
 
     async def test_duplicate_plus_skipped(self, sm, send_message_mock, db_session, streamer):
         handler = self.make_handler(sm, send_message_mock, db_session)

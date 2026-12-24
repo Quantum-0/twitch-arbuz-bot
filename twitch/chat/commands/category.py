@@ -11,6 +11,7 @@ from database.models import TwitchUserSettings, User
 from schemas.twitch import ChatMessageWebhookEventSchema
 from services.stream_category import ApplyResult, StreamCategoryService
 from twitch.chat.base.base_command import Command
+from twitch.chat.command_manager import text_without_reply_prefix
 from twitch.user_list_manager import UserListManager
 from utils.chat_roles import is_streamer_or_moderator
 
@@ -41,7 +42,7 @@ class CategoryCommand(Command):
         await super().handle(streamer, message)
         service = self._stream_category
         issuer = message.chatter_user_name
-        _, _, query = message.message.text.partition(" ")
+        _, _, query = text_without_reply_prefix(message).partition(" ")
         query = query.strip()
 
         if not is_streamer_or_moderator(message):

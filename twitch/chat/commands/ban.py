@@ -18,6 +18,7 @@ from schemas.enums import VIEWER_BAN_FEATURES, BanScope
 from schemas.twitch import ChatMessageWebhookEventSchema
 from services.bans import MAX_BAN_DURATION, BanService, looks_like_duration, parse_ban_duration
 from twitch.chat.base.base_command import Command
+from twitch.chat.command_manager import text_without_reply_prefix
 from twitch.client.twitch import Twitch
 from twitch.state_manager import SMParam, StateManager, cooldown_ttl
 from twitch.user_list_manager import UserListManager
@@ -133,7 +134,7 @@ class BanCommand(_ModerationCommand):
             ttl=cooldown_ttl(self.cooldown_timer_per_user),
         )
 
-        parts = message.message.text.split()
+        parts = text_without_reply_prefix(message).split()
         if len(parts) < 2 or not parts[1].strip("@"):
             await self.send_response(chat=streamer, message="Использование: !бан <логин> [срок] [причина]")
             return
@@ -203,7 +204,7 @@ class UnbanCommand(_ModerationCommand):
             )
             return
 
-        parts = message.message.text.split()
+        parts = text_without_reply_prefix(message).split()
         if len(parts) < 2 or not parts[1].strip("@"):
             await self.send_response(chat=streamer, message="Использование: !разбан <логин>")
             return

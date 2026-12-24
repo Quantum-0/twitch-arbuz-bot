@@ -19,9 +19,10 @@ tracer = trace.get_tracer(__name__)
 def text_without_reply_prefix(message: ChatMessageWebhookEventSchema) -> str:
     """Текст сообщения без префикса реплая «@имя » (Twitch вставляет его в text реплая).
 
-    ВАЖНО: ``handle`` менеджера команд срезает этот префикс ДО хендлеров —
-    анкорные триггеры хендлеров (regex ``match``, «+»/«-») обязаны проверять
-    оба варианта текста (см. ``is_candidate`` хендлеров).
+    В таком виде команду и разбирают. Само сообщение по ходу конвейера никто не меняет:
+    хендлеры и SSE-оверлей чата всегда видят исходный текст, поэтому анкорные триггеры
+    хендлеров (regex ``match``, «+»/«-») проверяют оба варианта — и в ``is_candidate``,
+    и в ``handle`` один и тот же.
     """
     if (
         message.reply
@@ -79,15 +80,15 @@ class CommandsManager:
                 message.broadcaster_user_login,
             )
             return
+        # Команды разбирают текст без reply-префикса «@имя »; в самом сообщении его не срезаем
+        text = text_without_reply_prefix(message).lower()
         for cmd in self.commands:
             if not cmd.is_enabled(user_settings) or not cmd.is_available_for(streamer):
                 continue
-            # Обработка реплаев
-            message.message.text = text_without_reply_prefix(message)
 
             if any(
                 # текст сообщения начинается с "!cmd " или = "!cmd"
-                (message.message.text.lower().startswith(x + " ") or message.message.text.lower() == x)
+                (text.startswith(x + " ") or text == x)
                 for x in [f"!{alias}" for alias in cmd.command_aliases]
             ):
                 logger.debug("Handler for command was found: %s", cmd.__class__.__name__)

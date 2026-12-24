@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import pytest
 
+import twitch.chat.base.cooldown as cooldown_core_pkg
 import twitch.chat.base.cooldown_command as cooldown_pkg
 import twitch.chat.commands.riot as riot_commands_pkg
 from config import settings
@@ -184,7 +185,7 @@ class TestAnswers:
 
         # КД сбоя (15 с) и КД команды истекли — команда снова ходит в Riot и отвечает
         real_time = riot_commands_pkg.time
-        for module in (riot_commands_pkg, cooldown_pkg):
+        for module in (riot_commands_pkg, cooldown_pkg, cooldown_core_pkg):
             monkeypatch.setattr(module, "time", lambda: real_time() + 120)
         service.rank_text.side_effect = None
         await command.handle(streamer, _msg("!ранг"))

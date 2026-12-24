@@ -102,18 +102,18 @@ class PyramidHandler(CommonMessagesHandler):
         return False
 
     def _single_emote(self, message: ChatMessageWebhookEventSchema) -> tuple[str | None, int]:
-        """Единственный эмод в сообщении → (emote, количество); текст сообщения очищается от эмода."""
+        """Единственный эмод в сообщении → (emote, количество); иначе текст после вырезки эмодов не пуст."""
         if not (isinstance(message.emotes, dict) and len(message.emotes.keys()) == 1):
             return None, 0
         emote = list(message.emotes.keys())[0]
         emote_count = len(list(message.emotes.items())[0][1])
         ranges = [(int(x["start_position"]), int(x["end_position"])) for x in list(message.emotes.items())[0][1]]
         cutted = 0
+        text = message.message.text
         for rng in ranges:
-            message.message.text = message.message.text[: rng[0] - cutted] + message.message.text[1 + rng[1] - cutted :]
+            text = text[: rng[0] - cutted] + text[1 + rng[1] - cutted :]
             cutted += 1 + rng[1] - rng[0]
-        message.message.text = message.message.text.strip()
-        if message.message.text != "":
+        if text.strip() != "":
             return None, 0
         return emote, emote_count
 
@@ -382,11 +382,12 @@ class HelloHandler(CommonMessagesHandler):
         )
 
     async def handle(self, streamer: User, message: ChatMessageWebhookEventSchema) -> HandlerResult:
+        text = message.message.text.lower()
         if message.reply and message.reply.parent_user_name == "quantum075bot":
-            message.message.text = "@quantum075bot " + message.message.text
-        if any(hello_word in message.message.text.lower() for hello_word in self.HELLO_WORDS) and (
-            "@quantum075bot" in message.message.text.lower()
-            or ("всем" in message.message.text.lower() and random.random() < 0.25)
+            # Реплай на бота — то же, что обращение по нику
+            text = "@quantum075bot " + text
+        if any(hello_word in text for hello_word in self.HELLO_WORDS) and (
+            "@quantum075bot" in text or ("всем" in text and random.random() < 0.25)
         ):
             replies = [
                 f"@{message.chatter_user_name}, и тебе привет!",
@@ -414,21 +415,31 @@ class IAmBotHandler(CommonMessagesHandler):
     def is_enabled(self, streamer_settings: TwitchUserSettings) -> bool:
         return True
 
-    async def is_candidate(self, message: ChatMessageWebhookEventSchema) -> bool:
-        # Триггеры анкорные (re.match — от начала строки), а CommandsManager до
-        # хендлеров срезает reply-префикс «@имя » — проверяем оба варианта текста.
+    def _texts(self, message: ChatMessageWebhookEventSchema) -> tuple[str, str]:
+        """Текст сообщения в нижнем регистре: исходный и без reply-префикса «@имя ».
+
+        Реплай на бота без префикса в тексте — то же, что обращение по нику: вместо
+        срезанного адресата подставляется «@quantum075bot ».
+        """
         text = message.message.text.lower()
         stripped = text_without_reply_prefix(message).lower()
+        if message.reply is not None and message.reply.parent_user_name == "quantum075bot":
+            stripped = "@quantum075bot " + stripped
+        return text, stripped
+
+    async def is_candidate(self, message: ChatMessageWebhookEventSchema) -> bool:
+        # Триггеры анкорные (re.match — от начала строки), а текст реплая начинается
+        # с «@имя » — проверяем оба варианта (те же, что разберёт handle).
+        text, stripped = self._texts(message)
         if self._RE_BOT_QUESTION.match(text) or self._RE_BOTS_PLUS.match(text):
             return True
         if self._RE_BOT_QUESTION.match(stripped) or self._RE_BOTS_PLUS.match(stripped):
             return True
-        # HelloHandler (раньше в цепочке) дописывает «@quantum075bot » к реплаям
-        # на бота — после этого может сматчиться _RE_BOT_QUESTION.
         return message.reply is not None and message.reply.parent_user_name == "quantum075bot" and "бот?" in text
 
     async def handle(self, streamer: User, message: ChatMessageWebhookEventSchema) -> HandlerResult:
-        if self._RE_BOT_QUESTION.match(message.message.text.lower()):
+        text, stripped = self._texts(message)
+        if self._RE_BOT_QUESTION.match(text) or self._RE_BOT_QUESTION.match(stripped):
             if random.random() < 0.1:
                 spawn_logged_task(
                     call_with_delay(
@@ -451,7 +462,7 @@ class IAmBotHandler(CommonMessagesHandler):
                 await self.send_response(chat=streamer, message=random.choice(replies))
             return HandlerResult.HANDLED
 
-        if self._RE_BOTS_PLUS.match(message.message.text.lower()):
+        if self._RE_BOTS_PLUS.match(text) or self._RE_BOTS_PLUS.match(stripped):
             await self.send_response(chat=streamer, message="+")
             return HandlerResult.HANDLED
 

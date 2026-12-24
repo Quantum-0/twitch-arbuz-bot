@@ -16,12 +16,18 @@ TTL ключа — по фактическому сроку жизни знач�
 
 | Что | TTL | Где задаётся |
 |---|---|---|
-| Кулдауны команд, TTS, «что за игра», КД целей `!трусы`, `LAST_APPLY` | длительность КД + 60 с | `cooldown_ttl()` в `twitch/state_manager.py` |
+| Кулдауны базовых классов команд и TTS (занимаются через `take_cooldown`) | ровно длительность КД | `twitch/chat/base/cooldown.py` |
+| Кулдауны «что за игра», `!бан`, `!сменитьтрусы`, КД целей `!трусы`; `CALL_COUNT`, `LAST_APPLY` | длительность КД + 60 с | `cooldown_ttl()` в `twitch/state_manager.py` |
 | Стейт розыгрыша трусов (`user`, `participants`, `raffle_info`) | 5 мин | `RAFFLE_STATE_TTL_SEC` в `twitch/chat/commands/pants.py` |
 | Лурк | 4 ч | `LURK_MAX_AGE_SEC` в `twitch/chat/commands/lurk.py` |
 | Остальное: «упавший кубик», запоминаемые результаты | 24 ч (дефолт менеджера) | `container.py:state_manager` |
 
 Кулдаун проверяется сравнением timestamp, поэтому ключу достаточно пережить сам кулдаун.
+Кулдауны `take_cooldown` занимает одна команда `SET NX EX` (`RedisStateManager.set_state_nx`):
+пока ключ есть, кулдаун действует, и два одновременных вызова не проходят оба
+(`docs/chatbot.md`, «Кулдаун»). При сбое Redis вызов считается занявшим ключ (fail-open,
+как `set_state`: команда не остаётся без ответа) — в отличие от `Cache.set_str_nx`,
+который при сбое бросает (см. «Недоступный Redis»).
 Время старта розыгрыша хранится в `raffle_info` (`started_at`): розыгрыш старше
 `RAFFLE_MAX_DURATION_SEC` считается потерянным (рестарт или сбой убил фоновую задачу
 финишёра) и чистится при первом же обращении — `get_live_raffle_target`.

@@ -6,6 +6,7 @@
 import ast
 import asyncio
 import json
+import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
 from time import time
@@ -16,6 +17,7 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
+import sqlalchemy as sa
 
 import twitch.chat.bot as bot_module
 from config import settings
@@ -31,7 +33,7 @@ from twitch.chat.command_manager import CommandsManager
 from twitch.chat.commands.category import CategoryCommand
 from twitch.chat.commands.lurk import LURK_MAX_AGE_SEC, UNLURK_AFTER_SEC, LurkCommand
 from twitch.chat.commands.riot import RiotRankCommand
-from twitch.chat.handlers.handlers import UnlurkHandler
+from twitch.chat.handlers.handlers import CommonMessagesHandler, HandlerResult, UnlurkHandler
 from twitch.state_manager import InMemoryStateManager
 from twitch.user_list_manager import ActiveChatter, UserListManager
 from utils.chat_roles import THIS_BOT_NAME
@@ -713,6 +715,7 @@ class TestUnlurkPipeline:
         for module in (
             "twitch.user_list_manager",
             "twitch.chat.commands.lurk",
+            "twitch.chat.base.cooldown",
             "twitch.chat.base.cooldown_command",
             "twitch.chat.handlers.handlers",
         ):
@@ -1067,12 +1070,14 @@ class TestCommandsManager:
         await manager.handle(settings_stub, SimpleNamespace(), msg)
         assert manager.commands[0].handled == []
 
-    async def test_reply_mention_stripped(self, manager):
+    async def test_reply_prefix_ignored_on_dispatch_and_message_kept(self, manager):
+        """Команда находится по тексту без reply-префикса «@имя », но само сообщение не меняется:
+        хендлеры и SSE-оверлей чата после команд видят исходный текст."""
         settings_stub = SimpleNamespace(echo_enabled=True, allow_shared_chat=True)
         msg = make_event(text="@Alice !echo hi", reply_parent_name="Alice")
         await manager.handle(settings_stub, SimpleNamespace(), msg)
-        # @Alice вырезан из текста до матчинга алиасов
-        assert manager.commands[0].handled == ["!echo hi"]
+        assert len(manager.commands[0].handled) == 1
+        assert msg.message.text == "@Alice !echo hi"
 
     async def test_statistics_inc_per_command(self):
         statistics = FakeStatistics()
@@ -1117,6 +1122,178 @@ class TestCommandsManager:
         msg = make_event(text="@Alice !echo hi", reply_parent_name="Alice")
         assert await manager.is_candidate(msg) is True
         assert msg.message.text == "@Alice !echo hi"
+
+
+class _PipelineSession:
+    """Фейковая сессия конвейера: знает, открыта ли её транзакция — то есть удержано ли соединение из пула."""
+
+    def __init__(self, user: Any) -> None:
+        self._user = user
+        self._saved_login = user.login_name
+        self.in_transaction = False
+        self.commits = 0
+        self.queries = 0
+        self.new: list[Any] = []
+        self.deleted: list[Any] = []
+        self.fail_save = False
+
+    @property
+    def dirty(self) -> bool:
+        return self._user.login_name != self._saved_login
+
+    async def __aenter__(self) -> "_PipelineSession":
+        return self
+
+    async def __aexit__(self, *args: Any) -> bool:
+        return False
+
+    async def execute(self, _query: Any) -> "_OneRowResult":
+        self.queries += 1
+        self.in_transaction = True  # соединение взято из пула и держится до commit/rollback
+        return _OneRowResult(self._user)
+
+    async def commit(self) -> None:
+        self.commits += 1
+        if self.fail_save and self.dirty:
+            raise RuntimeError("db down")
+        self._saved_login = self._user.login_name
+        self.in_transaction = False
+
+
+class _OneRowResult:
+    def __init__(self, row: Any) -> None:
+        self._row = row
+
+    def scalar_one_or_none(self) -> Any:
+        return self._row
+
+
+def _pipeline_user(login_name: str = "test_user") -> SimpleNamespace:
+    return SimpleNamespace(login_name=login_name, twitch_id="123456", settings=SimpleNamespace(allow_shared_chat=True))
+
+
+class _SessionProbeCommand(Command):
+    """``!эхо``: записывает состояние сессии конвейера на момент выполнения команды."""
+
+    command_name = "echo"
+    command_aliases = ["echo", "эхо"]
+    command_description = "повторяет"
+
+    def __init__(self, sm, send, db, *, chatters=None, session: _PipelineSession) -> None:
+        super().__init__(sm, send, db, chatters=chatters)
+        self.session = session
+        self.seen: list[tuple[bool, int]] = []
+
+    def is_enabled(self, streamer_settings: Any) -> bool:
+        return True
+
+    async def handle(self, streamer: Any, message: ChatMessageWebhookEventSchema) -> None:
+        self.seen.append((self.session.in_transaction, self.session.queries))
+
+
+class _TextProbeHandler(CommonMessagesHandler):
+    """Хендлер после команд: запоминает, какой текст сообщения он видит."""
+
+    def __init__(self, sm, send_message, db_session_factory=None, *, chatters=None, seen: list[str]) -> None:
+        super().__init__(sm, send_message, db_session_factory, chatters=chatters)
+        self.seen = seen
+
+    def is_enabled(self, streamer_settings: Any) -> bool:
+        return True
+
+    async def handle(self, streamer: Any, message: ChatMessageWebhookEventSchema) -> HandlerResult:
+        self.seen.append(message.message.text)
+        return HandlerResult.SKIPED
+
+
+def _pipeline_bot(session: _PipelineSession, sse: FakeSSEManager | None = None) -> ChatBot:
+    return ChatBot(
+        db_session_factory=lambda: session,
+        state_manager=InMemoryStateManager(),
+        mqtt=SimpleNamespace(),
+        statistics=None,
+        sse_manager=sse,
+        bans=None,
+        services=chat_services(),
+    )
+
+
+class TestDbSessionReleasedBeforeCommands:
+    """Соединение из пула (5 + 10) не удерживается, пока команда ждёт внешние API (Riot — до ~10 с):
+    транзакция загрузки стримера закрывается до команд, изменения сохраняются после — отдельной
+    короткой транзакцией."""
+
+    @staticmethod
+    def _bot(session: _PipelineSession) -> tuple[ChatBot, _SessionProbeCommand]:
+        bot = _pipeline_bot(session)
+        bot._command_manager.register(_SessionProbeCommand, session=session)  # noqa: SLF001
+        return bot, bot._command_manager.commands[0]  # noqa: SLF001
+
+    async def test_command_runs_while_connection_is_released(self):
+        session = _PipelineSession(_pipeline_user())
+        bot, cmd = self._bot(session)
+
+        await bot.on_message(make_event("!эхо hi"))
+
+        assert cmd.seen == [(False, 1)]  # транзакция закрыта, новых запросов во время команды нет
+        assert session.commits == 1  # только закрытие транзакции загрузки — сохранять нечего
+
+    async def test_renamed_login_is_saved_by_second_short_transaction(self):
+        session = _PipelineSession(_pipeline_user(login_name="old_login"))
+        bot, cmd = self._bot(session)
+
+        await bot.on_message(make_event("!эхо hi", broadcaster_login="new_login"))
+
+        assert cmd.seen == [(False, 1)]  # и во время команды соединение не удерживалось
+        assert session.commits == 2
+        assert session.dirty is False
+
+    async def test_failed_save_does_not_break_message(self, caplog):
+        """Команды уже отработали: сбой записи не должен ронять обработку сообщения."""
+        session = _PipelineSession(_pipeline_user(login_name="old_login"))
+        session.fail_save = True
+        bot, cmd = self._bot(session)
+        sse = FakeSSEManager(has_clients=True)
+        bot._sse_manager = sse  # noqa: SLF001
+
+        with caplog.at_level(logging.ERROR, logger="twitch.chat.bot"):
+            await bot.on_message(make_event("!эхо hi", broadcaster_login="new_login"))
+
+        assert len(cmd.seen) == 1
+        assert sse.broadcasts  # broadcast ушёл — обработка не оборвалась
+        assert "Не удалось сохранить изменения стримера" in caplog.text
+
+    async def test_renamed_login_reaches_database(self, db_session, test_user):
+        bot = make_bot(db_session)
+        bot._command_manager.register(EchoCommand)  # noqa: SLF001
+        new_login = f"renamed_{uuid4().hex[:8]}"
+
+        await bot.on_message(make_event("!эхо hi", broadcaster_login=new_login))
+
+        saved = await db_session.scalar(sa.select(User.login_name).where(User.id == test_user.id))
+        assert saved == new_login
+
+
+class TestMessageIsNotMutated:
+    """Текст сообщения по ходу конвейера не меняется. Раньше CommandsManager срезал reply-префикс
+    «@имя » прямо в сообщении: хендлеры и SSE-оверлей чата на полном пути видели уже изменённый
+    текст, на быстром — исходный."""
+
+    async def test_reply_command_leaves_text_for_handlers_and_overlay(self):
+        session = _PipelineSession(_pipeline_user())
+        sse = FakeSSEManager(has_clients=True)
+        bot = _pipeline_bot(session, sse)
+        bot._command_manager.register(EchoCommand)  # noqa: SLF001
+        seen: list[str] = []
+        bot._handler_manager.register(_TextProbeHandler, seen=seen)  # noqa: SLF001
+        msg = make_event(text="@Alice !эхо hi", reply_parent_name="Alice")
+
+        await bot.on_message(msg)
+
+        assert len(bot._command_manager.commands[0].handled) == 1  # noqa: SLF001 — команда нашлась без префикса
+        assert seen == ["@Alice !эхо hi"]  # хендлер — исходный текст
+        assert json.loads(sse.broadcasts[0][2])["text"] == "@Alice !эхо hi"  # и оверлей тоже
+        assert msg.message.text == "@Alice !эхо hi"
 
 
 async def _bot_with_rank_command(db_session, test_user, monkeypatch) -> tuple[ChatBot, AsyncMock]:

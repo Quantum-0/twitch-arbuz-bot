@@ -24,9 +24,9 @@ class PantsRaffleHandler(CommonMessagesHandler):
 
     async def is_candidate(self, message: ChatMessageWebhookEventSchema) -> bool:
         # Участие в раффле — «+»/«-» отдельным сообщением; активность раффла
-        # проверяется в handle по стейту. CommandsManager срезает reply-префикс
-        # «@имя » до хендлера — проверяем оба варианта текста.
-        return message.message.text.strip() in ("+", "-") or text_without_reply_prefix(message).strip() in ("+", "-")
+        # проверяется в handle по стейту. «+» может быть и реплаем — тогда текст
+        # начинается с «@имя ».
+        return text_without_reply_prefix(message).strip() in ("+", "-")
 
     async def check_denied(self, *names: str) -> Sequence[PantsDeny]:
         async with self.db_session() as session:
@@ -34,10 +34,12 @@ class PantsRaffleHandler(CommonMessagesHandler):
             return result.scalars().all()
 
     async def handle(self, streamer: User, message: ChatMessageWebhookEventSchema) -> HandlerResult:
-        if message.message.text.strip() not in ("+", "-"):
+        # Тот же взгляд на текст, что в is_candidate
+        vote = text_without_reply_prefix(message).strip()
+        if vote not in ("+", "-"):
             return HandlerResult.SKIPED
 
-        logger.debug("Handled `%s`", message.message.text.strip())
+        logger.debug("Handled `%s`", vote)
         # Потерянный розыгрыш (рестарт/сбой убили финишёр) чистится здесь же
         target = await get_live_raffle_target(self._state_manager, streamer.login_name)
         if target is None:
@@ -57,7 +59,7 @@ class PantsRaffleHandler(CommonMessagesHandler):
             logger.warning("Legacy pants participants state found, ignoring raffle")
             return HandlerResult.SKIPED
 
-        if message.message.text.strip() == "-":
+        if vote == "-":
             return await self._handle_minus(streamer, message, target)
 
         if any(entry[1] == message.chatter_user_login for entry in participants):

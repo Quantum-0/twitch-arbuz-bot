@@ -139,6 +139,42 @@ class TestSetGetState:
         assert COMMON_USER == -1
 
 
+CD_KEY = "sm:chan:cmd:5:cooldown"
+
+
+async def take_cooldown_key(sm: RedisStateManager, value: float = 1000.0) -> bool:
+    return await sm.set_state_nx(value, channel="chan", user=5, command="cmd", param=SMParam.COOLDOWN, ttl=300)
+
+
+class TestSetStateNx:
+    """``set_state_nx`` — занятие кулдауна одной командой ``SET NX EX``: проверка «ключа ещё нет»
+    и запись неотделимы, поэтому два одновременных вызова не проходят оба (docs/redis.md)."""
+
+    async def test_free_key_is_taken_with_ttl_and_indexes(self, fake, sm):
+        assert await take_cooldown_key(sm, 1000.5) is True
+
+        assert await sm.get_state(channel="chan", user=5, command="cmd", param=SMParam.COOLDOWN) == 1000.5
+        assert fake.ttls[CD_KEY] == 300  # срок кулдауна, а не дефолтный TTL менеджера
+        for index in ("idx:channel:chan", "idx:command:cmd", "idx:user:5", "idx:param:cooldown"):
+            assert await fake.smembers(index) == {CD_KEY}
+
+    async def test_taken_key_stays_with_its_owner(self, fake, sm):
+        assert await take_cooldown_key(sm, 1000.0) is True
+
+        assert await take_cooldown_key(sm, 2000.0) is False
+
+        # Ни значение, ни срок первого владельца не тронуты
+        assert await sm.get_state(channel="chan", user=5, command="cmd", param=SMParam.COOLDOWN) == 1000.0
+        assert fake.ttls[CD_KEY] == 300
+
+    async def test_expired_key_is_free_again(self, fake, sm):
+        await take_cooldown_key(sm)
+        del fake.values[CD_KEY]  # TTL истёк
+
+        assert await take_cooldown_key(sm, 2000.0) is True
+        assert await sm.get_state(channel="chan", user=5, command="cmd", param=SMParam.COOLDOWN) == 2000.0
+
+
 class TestGetFromRedis:
     async def test_exact_key_hit(self, sm):
         await sm.set_state("v1", channel="chan", user=5, command="cmd")
@@ -238,6 +274,16 @@ class TestRedisOutage:
         monkeypatch.setattr(broken, "set", boom)
         sm2 = RedisStateManager(broken)
         await sm2.set_state("v", channel="c", user=1, command="x")  # не падает
+
+    async def test_set_nx_treats_key_as_taken_on_redis_error(self, monkeypatch):
+        """Redis недоступен: как и ``set_state``, сбой не оставляет команду без ответа — ключ «занят»."""
+        broken = FakeRedis()
+
+        async def boom(*args: Any, **kwargs: Any) -> Any:
+            raise RedisError("connection lost")
+
+        monkeypatch.setattr(broken, "set", boom)
+        assert await take_cooldown_key(RedisStateManager(broken)) is True
 
     async def test_del_returns_zero_on_redis_error(self, monkeypatch):
         broken = FakeRedis()

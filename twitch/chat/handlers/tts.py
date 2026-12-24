@@ -24,8 +24,10 @@ from services.bans import BanService
 from services.moderation import ModerationService
 from services.sse_manager import SSEManager
 from services.statistics import StatisticsService
+from twitch.chat.base.cooldown import CooldownKey, release_cooldowns, take_cooldown
+from twitch.chat.command_manager import text_without_reply_prefix
 from twitch.chat.handlers.handlers import CommonMessagesHandler, HandlerResult
-from twitch.state_manager import SMParam, StateManager, cooldown_ttl
+from twitch.state_manager import COMMON_USER, StateManager
 from twitch.user_list_manager import UserListManager
 from utils.chat_roles import classify_chatter
 from utils.enums import SSEChannel
@@ -100,7 +102,8 @@ class TTSHandler(CommonMessagesHandler):
         if not await ssem.has_clients(int(streamer.twitch_id), SSEChannel.TTS):
             return HandlerResult.SKIPED
 
-        text_raw = message.message.text
+        # Триггер «!!!» — по тексту без reply-префикса «@имя » (само сообщение не меняется)
+        text_raw = text_without_reply_prefix(message)
         if not text_raw:
             return HandlerResult.SKIPED
 
@@ -181,7 +184,7 @@ class TTSHandler(CommonMessagesHandler):
         return banned
 
     async def _check_and_set_cooldown(self, streamer: User, message: ChatMessageWebhookEventSchema, tts) -> str | None:
-        """Проверить и проставить КД.
+        """Занять КД — атомарно (SET NX EX): два одновременных TTS от одного зрителя озвучится один.
 
         :return: ``None`` — можно озвучивать. ``""`` — per-channel КД (молча skip).
             ``"текст"`` — per-user КД (текст — сообщение для чата).
@@ -191,47 +194,25 @@ class TTSHandler(CommonMessagesHandler):
         if not per_user and not per_channel:
             return None
 
-        now = time()
+        # Сначала КД зрителя (его ответ уходит в чат), затем канала. Не занялся второй —
+        # снят будет и занятый этим вызовом: озвучки не будет.
+        armed: list[CooldownKey] = []
+        for key_user, timer in ((message.chatter_user_id, per_user), (COMMON_USER, per_channel)):
+            if not timer:
+                continue
+            key = CooldownKey(streamer.login_name, key_user, _TTS_CD_COMMAND)
+            acquired, started_at = await take_cooldown(self._state_manager, key, timer)
+            if acquired:
+                armed.append(key)
+                continue
 
-        if per_user:
-            last_user = await self._state_manager.get_state(
-                channel=streamer.login_name,
-                user=message.chatter_user_id,
-                command=_TTS_CD_COMMAND,
-                param=SMParam.COOLDOWN,
-            )
-            if last_user and now - last_user < per_user:
-                remaining = int(per_user - (now - last_user))
+            await release_cooldowns(self._state_manager, armed)
+            if key_user == message.chatter_user_id:
+                remaining = int(timer - (time() - started_at))
                 logger.debug("TTS skip: per-user cooldown (%ds left)", remaining)
                 return f"@{message.chatter_user_login}, подожди {remaining} сек, прежде чем отправлять ещё TTS"
-
-        if per_channel:
-            last_chan = await self._state_manager.get_state(
-                channel=streamer.login_name,
-                command=_TTS_CD_COMMAND,
-                param=SMParam.COOLDOWN,
-            )
-            if last_chan and now - last_chan < per_channel:
-                logger.debug("TTS skip: per-channel cooldown")
-                return ""
-
-        if per_user:
-            await self._state_manager.set_state(
-                channel=streamer.login_name,
-                user=message.chatter_user_id,
-                command=_TTS_CD_COMMAND,
-                param=SMParam.COOLDOWN,
-                value=now,
-                ttl=cooldown_ttl(per_user),
-            )
-        if per_channel:
-            await self._state_manager.set_state(
-                channel=streamer.login_name,
-                command=_TTS_CD_COMMAND,
-                param=SMParam.COOLDOWN,
-                value=now,
-                ttl=cooldown_ttl(per_channel),
-            )
+            logger.debug("TTS skip: per-channel cooldown")
+            return ""
         return None
 
     async def _clean_moderate_truncate(

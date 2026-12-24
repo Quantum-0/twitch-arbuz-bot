@@ -9,7 +9,9 @@ from opentelemetry import trace
 from database.models import User
 from schemas.twitch import ChatMessageWebhookEventSchema
 from twitch.chat.base.base_command import Command
-from twitch.state_manager import SMParam, cooldown_ttl
+from twitch.chat.base.cooldown import CooldownKey, take_cooldown
+from twitch.chat.command_manager import text_without_reply_prefix
+from twitch.state_manager import SMParam
 from twitch.utils import extract_targets
 
 logger = logging.getLogger(__name__)
@@ -43,12 +45,6 @@ class SavingResultCommand(Command):
         user: str = message.chatter_user_name
         user_id: int = message.chatter_user_id
 
-        last_command_call = await self._state_manager.get_state(
-            channel=streamer.login_name,
-            user=user_id,
-            command=self.command_name,
-            param=SMParam.COOLDOWN,
-        )
         last_result_value = await self._state_manager.get_state(
             user=user_id,
             command=self.command_name,
@@ -60,8 +56,9 @@ class SavingResultCommand(Command):
             param=SMParam.PREVIOUS_VALUE_TIME,
         )
 
+        text = text_without_reply_prefix(message)
         targets = await extract_targets(
-            message.message.text,
+            text,
             message.broadcaster_user_name,
             message.chatter_user_name,
             partial(self.chatters.get_random_active_user, streamer),
@@ -72,26 +69,21 @@ class SavingResultCommand(Command):
             await self.send_response(chat=streamer, message=response)
             return
 
-        if last_command_call and self.cooldown_timer and time() - last_command_call < self.cooldown_timer:  # nofmt
-            delay = self.cooldown_timer - int(time() - last_command_call)
-            response = await self._cooldown_reply(user, delay)
-            await self.send_response(chat=streamer, message=response)
-            return
+        # КД занимает тот вызов, который будет отвечать, — атомарно (SET NX EX)
         if self.cooldown_timer:
-            await self._state_manager.set_state(
-                channel=streamer.login_name,
-                user=user_id,
-                command=self.command_name,
-                param=SMParam.COOLDOWN,
-                value=time(),
-                ttl=cooldown_ttl(self.cooldown_timer),
+            acquired, started_at = await take_cooldown(
+                self._state_manager, CooldownKey(streamer.login_name, user_id, self.command_name), self.cooldown_timer
             )
+            if not acquired:
+                response = await self._cooldown_reply(user, self.cooldown_timer - int(time() - started_at))
+                await self.send_response(chat=streamer, message=response)
+                return
 
         if self.refresh_result_timer and last_result_time and time() - last_result_time < self.refresh_result_timer:
             response = await self._handle_old(
                 streamer,
                 user,
-                message.message.text,
+                text,
                 last_result_value,
                 time() - last_result_time,
             )
@@ -109,7 +101,7 @@ class SavingResultCommand(Command):
                 param=SMParam.PREVIOUS_VALUE_TIME,
                 value=time(),
             )
-            response = await self._handle_new(streamer, user, message.message.text, new_value)
+            response = await self._handle_new(streamer, user, text, new_value)
         await self.send_response(chat=streamer, message=response)
         return
 

@@ -6,19 +6,31 @@
 команда не ответила — пустой ответ или исключение из ``_handle`` — снимаются.
 Регресс на реальной команде: ``!анлурк`` вне лурка молчал и вешал 30 с КД, из-за чего
 ``!лурк`` следом не срабатывал.
+
+Кулдаун занимает тот вызов, который будет отвечать, — атомарно (``SET NX EX``):
+сообщения обрабатываются параллельными задачами без порядка.
+
+Тестам с переводом часов: время с началом КД сравнивает ``twitch.chat.base.cooldown`` —
+патчить нужно и его ``time`` (образец — ``test_riot_commands``).
 """
 
+import asyncio
+from time import time
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
 from database.models import TwitchUserSettings
+from schemas.enums import ChatterRole, TTSTrigger
+from schemas.twitch import ChatMessageWebhookEventSchema, MessageFragmentSchema
 from tests.unit.test_pants import make_event
 from twitch.chat.base.cooldown_command import SimpleCDCommand
 from twitch.chat.base.saving_result_command import SavingResultCommand
 from twitch.chat.base.target_command import LAST_APPLY_WINDOW_SEC, SimpleTargetCommand
 from twitch.chat.commands.lurk import LURK_MAX_AGE_SEC, LurkCommand
+from twitch.chat.handlers.tts import _TTS_CD_COMMAND, TTSHandler
 from twitch.state_manager import (
     COMMON_CHANNEL,
     COMMON_COMMAND,
@@ -322,9 +334,10 @@ class FakeSavingCommand(SavingResultCommand):
 
 
 class TestCooldownTtl:
-    """Ключ кулдауна живёт ровно столько, сколько действует кулдаун (плюс запас), а не
-    дефолтные сутки стейт-менеджера: значение ключа — timestamp, дольше кулдауна оно
-    не нужно, а мёртвые ключи копились в Redis (docs/chatbot.md, «Стейт»)."""
+    """Ключ кулдауна живёт ровно срок кулдауна, без запаса: пока ключ есть, кулдаун действует
+    (``take_cooldown``), а не дефолтные сутки стейт-менеджера — мёртвые ключи копились в Redis.
+    Прочие ключи (счётчик, LAST_APPLY) живут дольше кулдауна с запасом ``cooldown_ttl``
+    (docs/chatbot.md, «Стейт»)."""
 
     def test_helper(self):
         assert cooldown_ttl(3) == 3 + MARGIN
@@ -336,12 +349,12 @@ class TestCooldownTtl:
         await FakeCDCommand(recorder, send_message_mock).handle(streamer, event())
 
         assert send_message_mock.messages == ["ответ"]
-        assert recorder.writes == [(SMParam.COOLDOWN, 60 + MARGIN), (SMParam.COOLDOWN, 300 + MARGIN)]
+        assert recorder.writes == [(SMParam.COOLDOWN, 300), (SMParam.COOLDOWN, 60)]
 
     async def test_disabled_cooldown_writes_no_key(self, recorder, send_message_mock, streamer):
         await OnlyUserCooldownCommand(recorder, send_message_mock).handle(streamer, event())
 
-        assert recorder.writes == [(SMParam.COOLDOWN, 300 + MARGIN)]
+        assert recorder.writes == [(SMParam.COOLDOWN, 300)]
 
     async def test_lurk_state_lives_as_long_as_the_lurk(self, recorder, send_message_mock, streamer):
         """Стейт лурка — не кулдаун, но живёт ровно срок лурка (4 ч), а не дефолтные сутки:
@@ -351,7 +364,7 @@ class TestCooldownTtl:
         )
 
         assert (SMParam.DEFAULT, LURK_MAX_AGE_SEC) in recorder.writes
-        assert (SMParam.COOLDOWN, 30 + MARGIN) in recorder.writes
+        assert (SMParam.COOLDOWN, 30) in recorder.writes
 
     async def test_target_command_cooldown_count_and_last_apply(self, recorder, send_message_mock, streamer):
         """Кулдаун, счётчик вызовов в его окне и LAST_APPLY (его читает !обнять в окне 20 с)."""
@@ -361,7 +374,7 @@ class TestCooldownTtl:
 
         assert send_message_mock.messages == ["@A → @bob"]
         assert recorder.writes == [
-            (SMParam.COOLDOWN, 30 + MARGIN),
+            (SMParam.COOLDOWN, 30),
             (SMParam.CALL_COUNT, 30 + MARGIN),
             (SMParam.LAST_APPLY, LAST_APPLY_WINDOW_SEC + MARGIN),
         ]
@@ -382,7 +395,222 @@ class TestCooldownTtl:
 
         assert send_message_mock.messages == ["42"]
         assert recorder.writes == [
-            (SMParam.COOLDOWN, 10 + MARGIN),
+            (SMParam.COOLDOWN, 10),
             (SMParam.PREVIOUS_VALUE, None),
             (SMParam.PREVIOUS_VALUE_TIME, None),
         ]
+
+
+class SlowStateManager(InMemoryStateManager):
+    """Чтение и запись «доходят до хранилища» не сразу — уступают event loop, как awaited Redis.
+
+    На такой заглушке виден неатомарный check-then-set: между «ключа нет» и записью
+    конкурент успевает сделать свою проверку. ``set_state_nx`` тоже уступает (сеть),
+    но проверку и запись делает целиком — как ``SET NX EX`` в Redis.
+    """
+
+    async def get_state(
+        self,
+        *,
+        channel=COMMON_CHANNEL,
+        user=COMMON_USER,
+        command=COMMON_COMMAND,
+        param=PARAM_TYPE.DEFAULT,
+    ):
+        await asyncio.sleep(0)
+        return await super().get_state(channel=channel, user=user, command=command, param=param)
+
+    async def set_state(
+        self,
+        value,
+        *,
+        channel=COMMON_CHANNEL,
+        user=COMMON_USER,
+        command=COMMON_COMMAND,
+        param=PARAM_TYPE.DEFAULT,
+        ttl: int | None = None,
+    ):
+        await asyncio.sleep(0)
+        await super().set_state(value, channel=channel, user=user, command=command, param=param, ttl=ttl)
+
+    async def set_state_nx(
+        self,
+        value,
+        *,
+        channel=COMMON_CHANNEL,
+        user=COMMON_USER,
+        command=COMMON_COMMAND,
+        param=PARAM_TYPE.DEFAULT,
+        ttl: int,
+    ) -> bool:
+        await asyncio.sleep(0)  # сеть
+        taken = await InMemoryStateManager.get_state(self, channel=channel, user=user, command=command, param=param)
+        if taken is not None:
+            return False
+        await InMemoryStateManager.set_state(
+            self, value, channel=channel, user=user, command=command, param=param, ttl=ttl
+        )
+        return True
+
+
+class SingleShotTargetCommand(FakeTargetCommand):
+    """Окно КД пропускает один вызов — второй одновременный должен получить отказ."""
+
+    cooldown_count = 1
+
+
+class TestCooldownIsAtomic:
+    """Сообщения канала обрабатываются параллельными задачами без порядка
+    (``routers/api/twitch_eventsub.py``): два одновременных вызова дают один ответ.
+    КД занимает тот вызов, который отвечает, а не тот, кто первым успел прочитать «ключа нет»."""
+
+    @pytest.fixture
+    def slow_sm(self) -> SlowStateManager:
+        return SlowStateManager()
+
+    async def test_same_user_same_command(self, slow_sm, send_message_mock, streamer):
+        cmd = FakeCDCommand(slow_sm, send_message_mock)
+
+        await asyncio.gather(cmd.handle(streamer, event("A", 1)), cmd.handle(streamer, event("A", 1)))
+
+        assert cmd.calls == 1
+        assert send_message_mock.messages == ["ответ", "@A, не так часто"]
+
+    async def test_two_users_share_channel_cooldown(self, slow_sm, send_message_mock, streamer):
+        cmd = FakeCDCommand(slow_sm, send_message_mock)
+
+        await asyncio.gather(cmd.handle(streamer, event("A", 1)), cmd.handle(streamer, event("B", 2)))
+
+        assert cmd.calls == 1
+        assert sorted(send_message_mock.messages) == sorted(["ответ", "@B, не так часто"])
+
+    async def test_saving_result_command(self, slow_sm, send_message_mock, streamer):
+        cmd = FakeSavingCommand(slow_sm, send_message_mock)
+        msg = make_event("!fake_saving", chatter_id=1, chatter_login="a", chatter_name="A")
+
+        await asyncio.gather(cmd.handle(streamer, msg), cmd.handle(streamer, msg))
+
+        # Один ответ; второй вызов получил молчаливый отказ КД (None). Кто именно ответит —
+        # не важно, отказ мог уйти и раньше ответа.
+        assert send_message_mock.messages.count("42") == 1
+        assert send_message_mock.messages.count(None) == 1
+
+    async def test_target_command(self, slow_sm, send_message_mock, streamer):
+        cmd = SingleShotTargetCommand(slow_sm, send_message_mock)
+        msg = make_event("!fake_target @bob", chatter_id=1, chatter_login="a", chatter_name="A")
+
+        await asyncio.gather(cmd.handle(streamer, msg), cmd.handle(streamer, msg))
+
+        assert send_message_mock.messages.count("@A → @bob") == 1
+        assert send_message_mock.messages.count(None) == 1  # второму вызову — молчаливый отказ КД
+
+    async def test_busy_channel_cooldown_releases_taken_user_key(self, sm, send_message_mock, streamer):
+        """Канальный КД занят, а пользовательский только что занят этим вызовом: ответа не будет —
+        значит и зрителя муровать нельзя, занятый ключ снимается."""
+        cmd = FakeCDCommand(sm, send_message_mock)
+        await sm.set_state(time(), channel=CHANNEL, command="fake_cd", param=SMParam.COOLDOWN)
+
+        await cmd.handle(streamer, event("A", 1))
+
+        assert cmd.calls == 0
+        assert send_message_mock.messages == ["@A, не так часто"]
+        assert (await cooldowns(sm, "fake_cd", 1))[1] is None
+
+    async def test_key_outlived_cooldown_is_taken_over(self, sm, send_message_mock, streamer):
+        """Ключ ещё жив, хотя КД закончился: запас TTL у ключей прошлой версии, хранилище без TTL."""
+        cmd = FakeCDCommand(sm, send_message_mock)
+        await sm.set_state(time() - 1000, channel=CHANNEL, command="fake_cd", user=1, param=SMParam.COOLDOWN)
+
+        await cmd.handle(streamer, event("A", 1))
+
+        assert cmd.calls == 1
+        assert (await cooldowns(sm, "fake_cd", 1))[1] > time() - 60
+
+
+def tts_handler(sm, *, per_user: int, per_channel: int = 0) -> tuple[TTSHandler, SimpleNamespace]:
+    """TTSHandler с подключённым оверлеем; зритель может озвучивать только по команде «!!!»."""
+    sse = SimpleNamespace(has_clients=AsyncMock(return_value=True), broadcast=AsyncMock())
+    handler = TTSHandler(
+        sm=sm,
+        send_message=AsyncMock(),
+        sse_manager=sse,
+        bans=SimpleNamespace(is_banned=AsyncMock(return_value=False)),
+        moderation=SimpleNamespace(validate=lambda text: SimpleNamespace(is_banned=False)),
+    )
+    streamer = SimpleNamespace(
+        login_name="Streamer",
+        twitch_id="1001",
+        tts=SimpleNamespace(
+            enabled=True,
+            permissions={"roles": {ChatterRole.CHATTER.value: {TTSTrigger.COMMAND.value: True}}},
+            cooldown_per_user=per_user,
+            cooldown_per_channel=per_channel,
+            read_username=False,
+            model="x",
+            max_length=200,
+        ),
+    )
+    return handler, streamer
+
+
+def tts_message() -> ChatMessageWebhookEventSchema:
+    msg = make_event("!!!привет", chatter_id=1, chatter_login="a", chatter_name="A")
+    msg.message.fragments = [
+        MessageFragmentSchema(type="text", text="!!!привет", cheermote=None, emote=None, mention=None)
+    ]
+    return msg
+
+
+def as_reply_to(message: ChatMessageWebhookEventSchema, parent_name: str) -> ChatMessageWebhookEventSchema:
+    """То же сообщение реплаем на ``parent_name``: Twitch вставляет «@имя » в начало text."""
+    return ChatMessageWebhookEventSchema.model_validate(
+        message.model_dump()
+        | {
+            "reply": {
+                "parent_message_id": "pm-1",
+                "parent_message_body": "parent",
+                "parent_user_id": "3",
+                "parent_user_name": parent_name,
+                "parent_user_login": "parent",
+                "thread_message_id": "tm-1",
+                "thread_user_id": "3",
+                "thread_user_name": parent_name,
+                "thread_user_login": "parent",
+            }
+        }
+    )
+
+
+class TestTTSCooldown:
+    """Тот же ``take_cooldown``, что у команд (``TTSHandler._check_and_set_cooldown``)."""
+
+    async def test_simultaneous_requests_are_voiced_once(self):
+        handler, streamer = tts_handler(SlowStateManager(), per_user=60)
+
+        await asyncio.gather(handler.handle(streamer, tts_message()), handler.handle(streamer, tts_message()))
+
+        assert handler._sse_manager.broadcast.await_count == 1
+        handler.send_response.assert_awaited_once()
+        assert "подожди" in handler.send_response.await_args.kwargs["message"]
+
+    async def test_reply_command_is_still_a_command(self):
+        """«!!!» реплаем: триггер смотрит на текст без «@имя », как и раньше на полном пути."""
+        handler, streamer = tts_handler(InMemoryStateManager(), per_user=0)
+        msg = as_reply_to(tts_message(), "Alice")
+        msg.message.text = "@Alice !!!привет"
+
+        result = await handler.handle(streamer, msg)
+
+        assert result.name == "HANDLED_AND_CONTINUE"
+        handler._sse_manager.broadcast.assert_awaited_once()
+
+    async def test_busy_channel_cooldown_releases_taken_user_key(self):
+        sm = InMemoryStateManager()
+        handler, streamer = tts_handler(sm, per_user=60, per_channel=30)
+        await sm.set_state(time(), channel="streamer", command=_TTS_CD_COMMAND, param=SMParam.COOLDOWN)
+
+        result = await handler.handle(streamer, tts_message())
+
+        assert result.name == "SKIPED"  # per-channel КД — молча
+        handler._sse_manager.broadcast.assert_not_awaited()
+        assert await sm.get_state(channel="streamer", command=_TTS_CD_COMMAND, user=1, param=SMParam.COOLDOWN) is None

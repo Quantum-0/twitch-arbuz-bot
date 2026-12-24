@@ -8,6 +8,7 @@ from schemas.twitch import ChatMessageWebhookEventSchema
 from services.achievements import AchievementsService
 from services.pants import PantsService
 from twitch.chat.base.base_command import Command
+from twitch.chat.command_manager import text_without_reply_prefix
 from twitch.chat.commands.pants import PantsRaffleMixin, get_live_raffle_target
 from twitch.state_manager import SMParam, StateManager, cooldown_ttl
 from twitch.user_list_manager import UserListManager
@@ -80,7 +81,7 @@ class PantsChangeCommand(PantsRaffleMixin, Command):
             await self.send_response(chat=streamer, message=f"@{user} зачем? они ведь ещё чистые!")
             return
 
-        response = await self._handle(streamer, user, message.message.text)
+        response = await self._handle(streamer, user, text_without_reply_prefix(message))
         await self.send_response(chat=streamer, message=response)
 
     async def _handle(self, streamer: User, user: str, message: str) -> str | None:

@@ -307,27 +307,55 @@ async def test_hello_is_candidate(state_manager, send_message_mock, text, reply_
     assert await handler.is_candidate(_msg("vasya", "Vasya", text, reply_parent_name=reply_parent)) is expected
 
 
-@pytest.mark.parametrize(
-    ("text", "reply_parent", "expected"),
-    [
-        ("@quantum075bot бот?", None, True),
-        ("@quantum075bot ты бот?", None, True),
-        ("ты бот?", "quantum075bot", True),  # HelloHandler допишет тег к реплаю
-        ("боты плюс в чат", None, True),
-        # Reply-префикс: CommandsManager срезает «@Vasya » ДО хендлера —
-        # триггер обязан находиться и в постриптованном тексте.
-        ("@Vasya @quantum075bot бот?", "Vasya", True),
-        ("@Vasya боты плюс в чат", "Vasya", True),
-        ("@Vasya бот?", "Vasya", False),  # после стрипа тега бота нет
-        ("ты бот?", None, False),
-        ("ты бот?", "SomebodyElse", False),
-        ("@quantum075bot, ты не бот", None, False),
-        ("боты плюс", None, False),  # « в чат» — обязательная часть триггера
-    ],
-)
+_I_AM_BOT_CASES = [
+    ("@quantum075bot бот?", None, True),
+    ("@quantum075bot ты бот?", None, True),
+    ("ты бот?", "quantum075bot", True),  # реплай на бота = обращение по нику
+    ("боты плюс в чат", None, True),
+    # Reply-префикс «@Vasya »: текст реплая начинается с адресата — триггер ищется
+    # и в тексте без него (сообщение по конвейеру никто не срезает).
+    ("@Vasya @quantum075bot бот?", "Vasya", True),
+    ("@Vasya боты плюс в чат", "Vasya", True),
+    ("@Vasya бот?", "Vasya", False),  # без префикса адресата обращения к боту нет
+    ("ты бот?", None, False),
+    ("ты бот?", "SomebodyElse", False),
+    ("@quantum075bot, ты не бот", None, False),
+    ("боты плюс", None, False),  # « в чат» — обязательная часть триггера
+]
+
+
+@pytest.mark.parametrize(("text", "reply_parent", "expected"), _I_AM_BOT_CASES)
 async def test_iam_bot_is_candidate(state_manager, send_message_mock, text, reply_parent, expected):
     handler = IAmBotHandler(sm=state_manager, send_message=send_message_mock)
     assert await handler.is_candidate(_msg("vasya", "Vasya", text, reply_parent_name=reply_parent)) is expected
+
+
+@pytest.mark.parametrize(("text", "reply_parent", "expected"), _I_AM_BOT_CASES)
+async def test_iam_bot_handle_matches_its_candidate(
+    state_manager, send_message_mock, text, reply_parent, expected, monkeypatch
+):
+    """``handle`` видит тот же текст, что и ``is_candidate``: находит триггер в обоих вариантах
+    текста сам, без «@quantum075bot », который раньше дописывал HelloHandler в чужое сообщение."""
+    monkeypatch.setattr(random, "random", lambda: 0.99)  # без отложенных «Конеяно я бот!»
+    handler = IAmBotHandler(sm=state_manager, send_message=send_message_mock)
+
+    result = await handler.handle(_streamer("streamer"), _msg("vasya", "Vasya", text, reply_parent_name=reply_parent))
+
+    assert result.name == ("HANDLED" if expected else "SKIPED")
+    if expected:
+        assert send_message_mock._calls  # ответил — сразу, не отложенной задачей
+    else:
+        send_message_mock.assert_not_sent()
+
+
+async def test_handlers_do_not_rewrite_message(state_manager, send_message_mock):
+    """Хендлеры не меняют текст сообщения: SSE-оверлей чата и следующие хендлеры видят исходный.
+    Раньше HelloHandler дописывал «@quantum075bot » к реплаям на бота прямо в сообщении."""
+    hello = HelloHandler(sm=state_manager, send_message=send_message_mock)
+    msg = _msg("vasya", "Vasya", "привет", reply_parent_name="quantum075bot")
+
+    assert (await hello.handle(_streamer("streamer"), msg)).name == "HANDLED"
+    assert msg.message.text == "привет"
 
 
 @pytest.mark.parametrize(
@@ -339,7 +367,7 @@ async def test_pants_raffle_is_candidate(state_manager, send_message_mock, text,
 
 
 async def test_pants_raffle_is_candidate_reply_prefix(state_manager, send_message_mock):
-    """«+»/«-» реплаем: CommandsManager срезает «@Vasya » до хендлера — участие тоже кандидат."""
+    """«+»/«-» реплаем: текст начинается с «@Vasya » — участие тоже кандидат."""
     handler = PantsRaffleHandler(sm=state_manager, send_message=send_message_mock)
 
     assert await handler.is_candidate(_msg("vasya", "Vasya", "@Vasya +", reply_parent_name="Vasya")) is True

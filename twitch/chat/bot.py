@@ -52,6 +52,7 @@ from twitch.user_list_manager import UserListManager
 from twitch.utils import delay_to_seconds
 from utils.chat_roles import classify_chatter
 from utils.enums import SSEChannel
+from utils.observability import error_throttled
 
 logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
@@ -302,8 +303,21 @@ class ChatBot:
             # if not user.in_beta_test:
             #     logger.error(f"User {channel_name} not in beta test")
             #     raise NotInBetaTest
-            yield user
+            # Транзакция загрузки закрывается до команд: соединение возвращается в пул, пока
+            # команда ждёт внешние API (Riot, Twitch). Объекты остаются загруженными целиком —
+            # у фабрики сессий expire_on_commit=False.
             await session.commit()
+            yield user
+            # Изменения объекта стримера (сейчас — только актуальный логин из сообщения) —
+            # отдельной короткой транзакцией. Команды уже отработали: сбой записи не должен
+            # ронять обработку сообщения, логин синхронизируется и при следующем входе на сайт.
+            if session.dirty or session.new or session.deleted:
+                try:
+                    await session.commit()
+                except Exception:
+                    error_throttled(
+                        logger, "chat:streamer_save", "Не удалось сохранить изменения стримера после команд"
+                    )
 
     @tracer.start_as_current_span("ChatBot: Processing Message")
     async def on_message(self, raw_message: ChatMessageWebhookEventSchema | dict[str, Any]):
