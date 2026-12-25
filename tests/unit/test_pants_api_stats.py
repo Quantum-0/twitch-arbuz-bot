@@ -167,11 +167,13 @@ async def test_channel_totals_reports_channel_and_service_sums(client, test_user
 
     assert resp.status_code == 200
     assert resp.json() == {"channel_total": 70, "channel_month": 30, "global_total": 100}
-    assert [call.kwargs for call in pants.total.await_args_list] == [
-        {"channel_id": CHANNEL_ID},
-        {"channel_id": CHANNEL_ID, "since": pants.total.await_args_list[1].kwargs["since"]},
-        {},
-    ]
+    all_time, month, service = pants.total.await_args_list
+    assert all_time.kwargs == {"channel_id": CHANNEL_ID}
+    # «За месяц» — скользящее окно в 30 дней от сейчас (naive UTC), а не календарный месяц
+    now = datetime.now(UTC).replace(tzinfo=None)
+    assert month.kwargs["channel_id"] == CHANNEL_ID
+    assert now - timedelta(days=31) < month.kwargs["since"] < now - timedelta(days=29)
+    assert service.kwargs == {}
 
 
 async def test_global_top_and_totals_need_no_channel(client):

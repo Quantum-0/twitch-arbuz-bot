@@ -190,8 +190,10 @@ async def test_challenge_is_answered_with_plain_text(client):
     world = World()
     body = _body("channel.follow", CHANNEL_EVENTS["channel.follow"]["condition"])
     body["challenge"] = "p7q9384u5y9834u5"
+    raw, headers = _signed(body, "channel.follow", message_type="webhook_callback_verification")
 
-    resp = await _deliver(client, body, "channel.follow", message_type="webhook_callback_verification")
+    with world.installed():
+        resp = await client.post(PATH, content=raw, headers=headers)
 
     assert resp.status_code == 200
     assert resp.headers["content-type"].startswith("text/plain")
