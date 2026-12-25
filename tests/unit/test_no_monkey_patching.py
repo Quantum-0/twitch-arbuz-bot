@@ -12,11 +12,16 @@
 
 - присваивание, расширенное присваивание и ``del`` по атрибуту имени, импортированного
   из стороннего модуля (``httpx.AsyncClient.send = ...``, ``TwitchClient.foo = ...``),
-  и ``setattr`` по нему;
+  в том числе внутри кортежа-цели (``a.b, *c.d = ...``), и ``setattr`` по нему;
 - присваивание приватного атрибута чужого объекта (``twitch._api_request = ...``) —
   всё, что не ``self``/``cls``: присваивать приват чужого экземпляра статически
   неотличимо от патча его класса. Публичные атрибуты своих объектов (``user.login_name``)
   и подкласс с переопределением метода (``class CountingTwitch(Twitch)``) — нормально.
+
+Это эвристика-сторож, а не граница безопасности. Слепые зоны: присваивание в обход
+атрибута (``obj.__dict__["x"] = ...``, ``object.__setattr__``, ``wrapt``),
+``type(obj).x = ...`` и сторонний пакет, чей корень назван как пакет репозитория, —
+считается своим.
 """
 
 import ast
@@ -118,17 +123,28 @@ class _Guard:
         return root in self._foreign or (root not in _OWN_ROOTS and any(attr.startswith("_") for attr in attrs))
 
 
+def _assigned_attributes(node: ast.expr) -> Iterator[ast.Attribute]:
+    """Атрибуты цели присваивания: сам ``a.b`` или любой элемент ``a.b, *c.d = ...``."""
+    if isinstance(node, ast.Attribute):
+        yield node
+    elif isinstance(node, ast.Tuple | ast.List):
+        for element in node.elts:
+            yield from _assigned_attributes(element)
+    elif isinstance(node, ast.Starred):
+        yield from _assigned_attributes(node.value)
+
+
 def _violations(path: str, source: str, foreign: set[str]) -> list[str]:
     guard = _Guard(path, foreign)
     for node in ast.walk(ast.parse(source)):
-        if isinstance(node, ast.Assign):
+        if isinstance(node, ast.Assign | ast.Delete):
+            what = "delete" if isinstance(node, ast.Delete) else "assign"
             for target in node.targets:
-                guard.attribute(target, "assign")
+                for attribute in _assigned_attributes(target):
+                    guard.attribute(attribute, what)
         elif isinstance(node, ast.AnnAssign | ast.AugAssign):
-            guard.attribute(node.target, "assign")
-        elif isinstance(node, ast.Delete):
-            for target in node.targets:
-                guard.attribute(target, "delete")
+            for attribute in _assigned_attributes(node.target):
+                guard.attribute(attribute, "assign")
         elif isinstance(node, ast.Call):
             guard.setattr(node)
     return guard.found
@@ -160,17 +176,27 @@ client._api_request = counting_request
 del httpx.AsyncClient.send
 setattr(TwitchClient, "_api_request", None)
 setattr(client, "_api_request", None)
+client._first, client._second = 1, 2
+[client._third, *client._fourth] = [3, 4]
+client.count += 1
 """
-    violations = _violations("patched.py", patched, _foreign_names(ast.parse(patched)))
+    found = _violations("patched.py", patched, _foreign_names(ast.parse(patched)))
+    violations = sorted(line.split(" ", 1)[1] for line in found)
 
-    assert [line.split(" ", 1)[1] for line in violations] == [
-        "assign httpx.AsyncClient.send",
-        "assign TwitchClient._api_request",
-        "assign client._api_request",
-        "delete httpx.AsyncClient.send",
-        "setattr TwitchClient._api_request",
-        "setattr client._api_request",
-    ]
+    assert violations == sorted(
+        [
+            "assign httpx.AsyncClient.send",
+            "assign TwitchClient._api_request",
+            "assign client._api_request",
+            "delete httpx.AsyncClient.send",
+            "setattr TwitchClient._api_request",
+            "setattr client._api_request",
+            "assign client._first",
+            "assign client._second",
+            "assign client._third",
+            "assign client._fourth",
+        ]
+    )
 
     clean = """\
 import httpx

@@ -47,10 +47,12 @@ API `/api/user/stats`, фронт `/stats` (`templates/stats.html` + `static/js/
 
 ### Точки инкремента
 
-- `twitch/chat/bot.py:on_message` → `inc("message_incoming")` + `mark_channel("incoming")`.
+- `twitch/chat/bot.py:_process_candidate` — полный путь `on_message` (сообщение совпало
+  с командой или хендлером) → `inc("message_incoming")` + `mark_channel("incoming")`
+  + `inc_timing("message_processing_time")` (обёртка `_measure_processing_time`, по
+  замеру на сообщение). Быстрый путь считает входящие в `_try_fast_path`
+  (subtype `prefiltered`), бан-гейт — в `_drop_for_bans`.
 - `twitch/chat/bot.py:send_message` → `inc("message_outgoing")` + `mark_channel("outgoing")`.
-- `twitch/chat/bot.py:_process_candidate` → `inc_timing("message_processing_time")`
-  (обёртка `_measure_processing_time`, по замеру на сообщение полного пути).
 - `twitch/chat/command_manager.py:handle` → `inc("command_handled", subtype=cmd.command_name)`.
 - `services/eventsub/rewards/` → `inc("reward_memecoins"/"reward_ai_stickers"/"tts_messages"/"tts_blocked", subtype=...)`.
 - `services/heat_upstream.py:_run` → `inc("heat_proxy_messages")` + `inc_timing("heat_proxy_bytes")`.
@@ -187,8 +189,9 @@ twibot-tg, Telegram, Heat, пользователи) летят по кривы�
       клиента (`twitch/client/twitch.py`, `services/clips_poller.py`,
       `services/clips_enrich.py`, `services/twitch_token_service.py`,
       `services/healthcheck.py`), subtype по хосту: `api.twitch.tv` → `helix`,
-      `id.twitch.tv` → `oauth`. Hook срабатывает внутри `send()` самого httpx, поэтому
-      счётчику не важно, как OTel инструментировал библиотеку.
+      `id.twitch.tv` → `oauth`. Hook срабатывает внутри `send()` самого httpx на каждый
+      отправленный запрос (хопы редиректа — отдельно; прежний патч `send` считал один
+      вызов `send()`), поэтому счётчику не важно, как OTel инструментировал библиотеку.
 - **Никаких присваиваний чужим атрибутам** (monkey-patch): до TWI-21 счётчики были
   глобальным патчем `httpx.AsyncClient.send` и обёрткой на экземпляре twitchAPI.
   Страж по всему коду приложения — `tests/unit/test_no_monkey_patching.py`;
