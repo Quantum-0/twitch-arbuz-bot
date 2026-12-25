@@ -36,8 +36,7 @@ payload (уже расходятся: edit поддерживает fallback, к
 
 Новая логика без тестов: дебаунс offline, отмена джобы при рестарте, notify-CD,
 Get Streams-проверка в джобе, ретраи. Conftest `tests/unit` уже работает
-(2026-10 починен), образцы моков — `tests/unit/test_eventsub_revocation.py`,
-`fixtures/twitch_mock.py`.
+(2026-10 починен), образцы моков — `tests/unit/test_eventsub_revocation.py`.
 
 Что покрыть (mock scheduler/cache/mqtt/db):
 - рестарт < W при silent/edit → тишина, джоба снята; при notify → сообщение,

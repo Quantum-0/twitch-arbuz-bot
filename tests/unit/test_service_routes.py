@@ -15,6 +15,7 @@ from httpx import ASGITransport, AsyncClient
 import routers.web.service_routes as sr
 from database.models import User
 from main import app
+from routers.web.service_routes import _run_login_callback_task
 from tests.unit.fixtures.fake_redis import SessionCtx
 
 
@@ -172,6 +173,12 @@ class TestLoginCallbackTask:
 
     async def run_task(self, db_session, twitch, user):
         await sr.login_callback_task(user, twitch, lambda: SessionCtx(db_session))
+
+    async def test_background_wrapper_logs_instead_of_dying(self, monkeypatch, test_user):
+        """Сбой фоновой reconcile-задачи логируется, а не роняет loop."""
+        monkeypatch.setattr(sr, "login_callback_task", AsyncMock(side_effect=RuntimeError("twitch down")))
+
+        await _run_login_callback_task(test_user)
 
     async def test_followers_updated_and_bot_mod(self, db_session, test_user):
         user = await self.make_user_with(db_session, test_user)

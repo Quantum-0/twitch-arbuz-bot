@@ -120,6 +120,18 @@ async def test_like_rejects_self_like_before_database_access():
 
 
 @pytest.mark.asyncio
+async def test_unlike_rejects_self_unlike_before_database_access():
+    actor = _user(1, "actor")
+    db = AsyncMock()
+
+    with pytest.raises(HTTPException) as exc_info:
+        await unlike_user(actor.id, db, actor)
+
+    assert exc_info.value.status_code == 400
+    db.get.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_like_returns_404_for_unknown_target():
     actor = _user(1, "actor")
     db = AsyncMock()

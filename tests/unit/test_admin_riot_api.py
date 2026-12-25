@@ -173,6 +173,15 @@ async def test_delete_riot_key_returns_to_env(client, test_user_cookie):
 
 
 @pytest.mark.asyncio
+async def test_delete_riot_key_redis_failure(client, test_user_cookie):
+    """Ключ не удалён из Redis — 503, карточка не показывает «env», пока ручной ключ действительно не убран."""
+    fake = make_riot(clear_runtime_key=AsyncMock(side_effect=RuntimeError("redis down")))
+    with provide_riot(fake):
+        resp = await client.delete("/api/admin/riot/key", headers=basic_headers(), cookies=test_user_cookie)
+    assert resp.status_code == 503
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("user_auth_mock")
 async def test_admin_page_has_riot_card(client, test_user):
     test_user.login_name = "quantum075"

@@ -10,12 +10,15 @@ import inspect
 import uuid
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
+import sqlalchemy as sa
 from redis.exceptions import RedisError
+from twitchAPI.type import TwitchAPIException, TwitchResourceNotFound
 
+from database.models import CharacterInfo
 from main import app
 from routers.api.user_api import (
     get_not_shown_sticker_id,
@@ -471,6 +474,75 @@ async def test_reference_png_upload(client, user_auth_mock, test_user, db_sessio
     s3.delete_object.assert_not_awaited()
 
 
+async def test_reference_reupload_replaces_the_file(client, user_auth_mock, test_user, db_session):
+    """Повторная загрузка обновляет ту же запись: новый файл уходит в S3, старый удаляется."""
+    s3 = Mock(put_object=AsyncMock(), delete_object=AsyncMock())
+    factory = lambda: SessionCtx(db_session)  # noqa: E731
+
+    with provide_overrides(upload_reference, {"s3": s3, "db_session_factory": factory}):
+        upload = {"file": ("ref.png", PNG_BYTES, "image/png")}
+        assert (await client.post("/api/user/reference", files=upload)).status_code == 200
+        resp = await client.post("/api/user/reference", files=upload, data={"description": "портрет"})
+
+    assert resp.status_code == 200
+    first_key, second_key = [call.args[0] for call in s3.put_object.await_args_list]
+    assert first_key != second_key
+    s3.delete_object.assert_awaited_once_with(first_key)
+    reference = (
+        await db_session.execute(sa.select(CharacterInfo).where(CharacterInfo.name == test_user.login_name))
+    ).scalar_one()
+    assert reference.file_id is not None
+    assert str(reference.file_id) in second_key
+    assert reference.description == "портрет"
+
+
+async def test_reference_db_failure_is_500(client, user_auth_mock, test_user, db_session):
+    """Запись в БД не сохранилась — честная 500, файл в хранилище не уходит."""
+    s3 = Mock(put_object=AsyncMock(), delete_object=AsyncMock())
+    factory = lambda: SessionCtx(db_session)  # noqa: E731
+
+    with patch.object(db_session, "commit", AsyncMock(side_effect=RuntimeError("db down"))):
+        with provide_overrides(upload_reference, {"s3": s3, "db_session_factory": factory}):
+            resp = await client.post(
+                "/api/user/reference",
+                files={"file": ("ref.png", PNG_BYTES, "image/png")},
+            )
+
+    assert resp.status_code == 500
+    assert resp.json()["detail"] == "Database error occurred."
+    s3.put_object.assert_not_awaited()
+
+
+async def test_reference_storage_failure_is_500(client, user_auth_mock, test_user, db_session):
+    """Файл не ушёл в хранилище — 500 с точной причиной: запись в БД уже сохранена, картинки в S3 нет."""
+    s3 = Mock(put_object=AsyncMock(side_effect=RuntimeError("s3 down")), delete_object=AsyncMock())
+    factory = lambda: SessionCtx(db_session)  # noqa: E731
+
+    with provide_overrides(upload_reference, {"s3": s3, "db_session_factory": factory}):
+        resp = await client.post(
+            "/api/user/reference",
+            files={"file": ("ref.png", PNG_BYTES, "image/png")},
+        )
+
+    assert resp.status_code == 500
+    assert resp.json()["detail"] == "File saved to DB, but failed to upload to storage."
+
+
+async def test_reference_old_file_cleanup_failure_is_not_fatal(client, user_auth_mock, test_user, db_session):
+    """Старый файл не удалился из S3 — новая загрузка всё равно успешна: мусор в хранилище не ломает загрузку."""
+    s3 = Mock(put_object=AsyncMock(), delete_object=AsyncMock(side_effect=RuntimeError("s3 down")))
+    factory = lambda: SessionCtx(db_session)  # noqa: E731
+
+    with provide_overrides(upload_reference, {"s3": s3, "db_session_factory": factory}):
+        upload = {"file": ("ref.png", PNG_BYTES, "image/png")}
+        await client.post("/api/user/reference", files=upload)
+        resp = await client.post("/api/user/reference", files=upload)
+
+    assert resp.status_code == 200
+    assert resp.json() == {"result": True}
+    assert s3.delete_object.await_count == 1
+
+
 async def test_reference_bad_png_magic(client, user_auth_mock, test_user, db_session):
     s3 = Mock(put_object=AsyncMock())
     factory = lambda: SessionCtx(db_session)  # noqa: E731
@@ -560,6 +632,150 @@ async def test_setup_tts_disable(client, user_auth_mock, test_user, db_session):
     await reload_tts(db_session, test_user)
     assert test_user.tts.tts_reward_id is None
     twitch.delete_reward.assert_awaited_once()
+
+
+async def test_setup_tts_already_off(client, user_auth_mock, test_user):
+    """Повторное выключение — «Без изменений», Twitch не трогается."""
+    twitch = fake_twitch()
+
+    with provide_overrides(setup_tts, {"twitch": twitch}):
+        resp = await client.post("/api/user/setup-tts", params={"enable": "false"})
+
+    assert resp.status_code == 208
+    twitch.delete_reward.assert_not_awaited()
+
+
+async def _tts_reward_id(db_session, test_user):
+    await reload_tts(db_session, test_user)
+    return test_user.tts.tts_reward_id
+
+
+async def _sticker_reward_id(db_session, test_user):
+    await db_session.refresh(test_user.settings)
+    return test_user.settings.ai_sticker_reward_id
+
+
+REWARD_SETUP_PATHS = [(setup_tts, "/api/user/setup-tts"), (setup_ai_stickers, "/api/user/setup-ai-stickers")]
+REWARD_SETUP_ROUTES = [
+    (setup_tts, "/api/user/setup-tts", _tts_reward_id),
+    (setup_ai_stickers, "/api/user/setup-ai-stickers", _sticker_reward_id),
+]
+CREATE_REWARD_ERRORS = [
+    (TwitchAPIException("CREATE_CUSTOM_REWARD_DUPLICATE_REWARD"), "Награда уже существует."),
+    (TwitchAPIException("CREATE_CUSTOM_REWARD_TOO_MANY_REWARDS"), "Слишком много наград на канале."),
+    (TwitchAPIException("helix down"), "helix down"),
+]
+
+
+@pytest.mark.parametrize(("route", "path", "stored_reward_id"), REWARD_SETUP_ROUTES)
+async def test_setup_reward_create_failure_keeps_it_off(
+    client, user_auth_mock, test_user, db_session, route, path, stored_reward_id
+):
+    """Twitch не создал награду — ошибка, а не «успех» без награды."""
+    twitch = fake_twitch(create_reward=AsyncMock(side_effect=TwitchTokenExpiredError(error="expired")))
+
+    with provide_overrides(route, {"twitch": twitch}):
+        resp = await client.post(path, params={"enable": "true"})
+
+    assert resp.status_code == 400
+    assert await stored_reward_id(db_session, test_user) is None
+
+
+@pytest.mark.parametrize(("route", "path", "stored_reward_id"), REWARD_SETUP_ROUTES)
+async def test_setup_reward_delete_failure_keeps_it(
+    client, user_auth_mock, test_user, db_session, route, path, stored_reward_id
+):
+    """Twitch не удалил награду — ошибка, id остаётся: награда на канале жива, потерять её нельзя."""
+    twitch = fake_twitch()
+
+    with provide_overrides(route, {"twitch": twitch}):
+        assert (await client.post(path, params={"enable": "true"})).status_code == 201
+        created_id = uuid.UUID(twitch.create_reward.return_value.id)
+        twitch.delete_reward = AsyncMock(side_effect=TwitchTokenExpiredError(error="expired"))
+
+        resp = await client.post(path, params={"enable": "false"})
+
+    assert resp.status_code == 400
+    assert await stored_reward_id(db_session, test_user) == created_id
+
+
+@pytest.mark.parametrize(
+    ("route", "path", "error", "message"),
+    [(route, path, error, message) for route, path in REWARD_SETUP_PATHS for error, message in CREATE_REWARD_ERRORS],
+)
+async def test_setup_reward_create_errors_are_shown(client, user_auth_mock, test_user, route, path, error, message):
+    """Причина отказа Twitch показывается пользователю как есть."""
+    twitch = fake_twitch(create_reward=AsyncMock(side_effect=error))
+
+    with provide_overrides(route, {"twitch": twitch}):
+        resp = await client.post(path, params={"enable": "true"})
+
+    assert resp.status_code == 400
+    assert resp.json()["message"] == message
+
+
+@pytest.mark.parametrize(("route", "path"), REWARD_SETUP_PATHS)
+async def test_setup_reward_expired_token_on_check(client, user_auth_mock, test_user, route, path):
+    """Токен истёк при проверке существующей награды — 400 с просьбой перелогиниться."""
+    twitch = fake_twitch()
+
+    with provide_overrides(route, {"twitch": twitch}):
+        await client.post(path, params={"enable": "true"})
+        twitch.validate_reward_subscription = AsyncMock(side_effect=TwitchTokenExpiredError(error="expired"))
+
+        resp = await client.post(path, params={"enable": "true"})
+
+    assert resp.status_code == 400
+    assert twitch.create_reward.await_count == 1
+
+
+@pytest.mark.parametrize(("route", "path"), REWARD_SETUP_PATHS)
+@pytest.mark.parametrize("error", [TwitchTokenExpiredError(error="expired"), TwitchAPIException("helix down")])
+async def test_setup_reward_restore_failure_is_reported(client, user_auth_mock, test_user, route, path, error):
+    """Подписка на награду пропала, а восстановить её не вышло — ошибка, а не «уже включено»."""
+    twitch = fake_twitch()
+
+    with provide_overrides(route, {"twitch": twitch}):
+        await client.post(path, params={"enable": "true"})
+        twitch.validate_reward_subscription = AsyncMock(return_value=[RewardProblem.SUBSCRIPTION_MISSING])
+        twitch.subscribe_reward = AsyncMock(side_effect=error)
+        twitch.update_reward = AsyncMock(side_effect=error)
+
+        resp = await client.post(path, params={"enable": "true"})
+
+    assert resp.status_code == 400
+    assert twitch.create_reward.await_count == 1
+
+
+async def test_setup_tts_lost_reward_is_recreated(client, user_auth_mock, test_user, db_session):
+    """Награду удалили на канале вручную — следующее включение создаёт её заново."""
+    twitch = fake_twitch()
+
+    with provide_overrides(setup_tts, {"twitch": twitch}):
+        await client.post("/api/user/setup-tts", params={"enable": "true"})
+        twitch.validate_reward_subscription = AsyncMock(return_value=[RewardProblem.REWARD_MISSING])
+
+        resp = await client.post("/api/user/setup-tts", params={"enable": "true"})
+
+    assert resp.status_code == 201
+    assert twitch.create_reward.await_count == 2
+    await reload_tts(db_session, test_user)
+    assert test_user.tts.tts_reward_id == uuid.UUID(twitch.create_reward.return_value.id)
+
+
+async def test_setup_tts_reward_vanished_on_update_is_recreated(client, user_auth_mock, test_user):
+    """Награда исчезла между проверкой и включением — id сбрасывается, награда создаётся заново."""
+    twitch = fake_twitch()
+
+    with provide_overrides(setup_tts, {"twitch": twitch}):
+        await client.post("/api/user/setup-tts", params={"enable": "true"})
+        twitch.validate_reward_subscription = AsyncMock(return_value=[RewardProblem.SUBSCRIPTION_MISSING])
+        twitch.update_reward = AsyncMock(side_effect=TwitchResourceNotFound("gone"))
+
+        resp = await client.post("/api/user/setup-tts", params={"enable": "true"})
+
+    assert resp.status_code == 201
+    assert twitch.create_reward.await_count == 2
 
 
 async def test_update_tts_settings(client, user_auth_mock, test_user, db_session):

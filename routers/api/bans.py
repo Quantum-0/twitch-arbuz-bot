@@ -104,7 +104,9 @@ async def create_ban(
         raise HTTPException(status_code=429, detail="Слишком много банов подряд — попробуйте через минуту")
     if payload.scope == BanScope.GLOBAL and not staff:
         raise HTTPException(status_code=403, detail="Global bans are staff-only")
-    if payload.login.strip("@").lower() in KNOWN_BOTS:
+    # Нормализация — как в TwitchClient.get_bot_user_by_login (пробелы, «@», регистр):
+    # иначе « nightbot» проходит мимо списка, а Helix резолвит его в бота.
+    if payload.login.strip().lstrip("@").lower() in KNOWN_BOTS:
         raise HTTPException(status_code=400, detail="Нельзя забанить бота")
 
     target = await twitch.get_bot_user_by_login(payload.login)

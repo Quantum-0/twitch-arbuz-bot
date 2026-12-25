@@ -310,6 +310,30 @@ class TestRewardChecks:
             resp = await client.get("/api/user/check/tts-reward")
         assert resp.json()["state"] == "ok"
 
+    async def test_ai_stickers_reward_reauth(self, client, user_auth_mock, twitch_fake, db_session, test_user):
+        """Токен истёк — карточка предлагает перелогиниться, а не «награда не найдена»."""
+        test_user.settings.ai_sticker_reward_id = uuid4()
+        await db_session.commit()
+        twitch_fake.validate_reward_subscription = AsyncMock(side_effect=TwitchTokenExpiredError("expired"))
+        with provide_overrides(checks_mod.check_ai_stickers_reward, {"twitch": twitch_fake}):
+            resp = await client.get("/api/user/check/ai-stickers-reward")
+        assert resp.json()["problems"] == [checks_mod.REAUTH_PROBLEM]
+
+    async def test_tts_reward_reauth(self, client, user_auth_mock, twitch_fake, db_session, test_user):
+        from database.models import TTSSettings
+
+        db_session.add(TTSSettings(user_id=test_user.id, tts_reward_id=uuid4()))
+        await db_session.commit()
+        await db_session.refresh(test_user, attribute_names=["tts"])
+        twitch_fake.validate_reward_subscription = AsyncMock(side_effect=TwitchTokenExpiredError("expired"))
+        with provide_overrides(checks_mod.check_tts_reward, {"twitch": twitch_fake}):
+            resp = await client.get("/api/user/check/tts-reward")
+        assert resp.json()["problems"] == [checks_mod.REAUTH_PROBLEM]
+
+    async def test_user_without_memealerts_channel_gets_no_warnings(self):
+        """Канала в Memealerts нет — предупреждать не о чем (это отдельная проблема, не warning)."""
+        assert checks_mod._ma_channel_warnings(None) == []
+
 
 class TestTtsOverlay:
     async def test_connected(self, client, user_auth_mock, sse_manager):

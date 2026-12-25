@@ -13,6 +13,10 @@ omit =
     */tests/*
     */alembic/*
     */site-packages/*
+# SQLAlchemy async (asyncpg) исполняет синхронный ORM в greenlet'ах: без этой настройки
+# coverage теряет все строки после первого `await db.execute(...)` в кадре корутины —
+# обработчики роутеров числятся непокрытыми, хотя тесты их выполняют.
+concurrency = greenlet, thread
 
 [report]
 exclude_lines =
