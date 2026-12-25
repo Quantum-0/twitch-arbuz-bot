@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import settings
 from schemas.api import HealthcheckResponseSchema, HealthcheckServiceSchema
+from services.live_instrumentation import twitch_http_client
 from services.mqtt import MQTTClient
 from twitch.client.twitch import Twitch
 
@@ -100,7 +101,7 @@ async def check_twitch(twitch: Twitch) -> str:
     не стартовал.
     """
     token = twitch.get_bot_auth_token() or settings.twitch.bot_access_token.get_secret_value()
-    async with httpx.AsyncClient(timeout=CHECK_TIMEOUT_S) as client:
+    async with twitch_http_client(timeout=CHECK_TIMEOUT_S) as client:
         resp = await client.get(
             "https://id.twitch.tv/oauth2/validate",
             headers={"Authorization": f"Bearer {token}"},

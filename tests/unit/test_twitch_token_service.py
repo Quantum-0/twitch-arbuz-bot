@@ -8,6 +8,7 @@
 
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import httpx
@@ -34,6 +35,9 @@ class FakeAsyncClient:
 
     response: httpx.Response | Exception | None = None
     last_request: dict | None = None
+
+    def __init__(self, **_kwargs: Any) -> None:  # аргументы конструктора httpx (event_hooks, timeout)
+        pass
 
     async def __aenter__(self):
         return self

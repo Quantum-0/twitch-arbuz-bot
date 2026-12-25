@@ -4,13 +4,15 @@
 
 LiveRegistry — кумулятивные счётчики и скорости; CountingRedis/Pipeline —
 подсчёт команд Redis; интеграция с StatisticsService (bump_persisted,
-flush_live_delta, count_active_channels); перенос дельт flush_live_metrics.
+flush_live_delta, count_active_channels); перенос дельт flush_live_metrics
+(приёмник дельт приходит параметром — реестр листовый). Инструментация
+сторонних клиентов — tests/unit/test_live_instrumentation.py.
 """
 
-from types import SimpleNamespace
+import ast
+from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
 
 from schemas.api import StatsType
@@ -151,49 +153,75 @@ class TestStatisticsIntegration:
         assert await service.count_active_channels("outgoing") == 0
 
 
-class TestFlushLiveMetrics:
-    async def test_deltas_transferred_and_cleared(self, monkeypatch):
-        live_metrics().bump(StatsType.REDIS_OPS, "get", 5)
-        live_metrics().bump(StatsType.DB_QUERIES, "SELECT", 2)
-        calls: list[tuple[str, str, int]] = []
+class _RecordingSink:
+    """Приёмник live-дельт (роль StatisticsService): пишет вызовы, может падать по типу."""
 
-        async def fake_flush(type_: str, subtype: str, amount: int) -> None:
-            calls.append((type_, subtype, amount))
+    def __init__(self, fail_for: tuple[str, str] | None = None) -> None:
+        self.calls: list[tuple[str, str, int]] = []
+        self._fail_for = fail_for
 
-        fake_stats = SimpleNamespace(flush_live_delta=fake_flush)
-        monkeypatch.setattr("container_runtime.get_container", lambda: SimpleNamespace(statistics=lambda: fake_stats))
-        await lm.flush_live_metrics()
-        assert sorted(calls) == [("db_queries", "SELECT", 2), ("redis_ops", "get", 5)]
-        assert live_metrics().take_pending() == {}
-
-    async def test_single_failure_does_not_break_loop(self, monkeypatch):
-        live_metrics().bump(StatsType.REDIS_OPS, "get", 5)
-
-        async def failing(type_: str, subtype: str, amount: int) -> None:
+    async def flush_live_delta(self, type_: str, subtype: str, amount: int) -> None:
+        self.calls.append((type_, subtype, amount))
+        if (type_, subtype) == self._fail_for:
             raise RuntimeError("redis down")
 
-        fake_stats = SimpleNamespace(flush_live_delta=failing)
-        monkeypatch.setattr("container_runtime.get_container", lambda: SimpleNamespace(statistics=lambda: fake_stats))
-        # дельта не потеряна из live-итогов, исключение поймано
-        await lm.flush_live_metrics()
+
+class TestFlushLiveMetrics:
+    async def test_deltas_transferred_and_cleared(self):
+        live_metrics().bump(StatsType.REDIS_OPS, "get", 5)
+        live_metrics().bump(StatsType.DB_QUERIES, "SELECT", 2)
+        sink = _RecordingSink()
+
+        await lm.flush_live_metrics(sink)
+
+        assert sorted(sink.calls) == [("db_queries", "SELECT", 2), ("redis_ops", "get", 5)]
+        assert live_metrics().take_pending() == {}
+
+    async def test_single_failure_does_not_break_loop(self):
+        live_metrics().bump(StatsType.REDIS_OPS, "get", 5)
+        live_metrics().bump(StatsType.REDIS_OPS, "set", 1)
+        sink = _RecordingSink(fail_for=("redis_ops", "get"))
+
+        await lm.flush_live_metrics(sink)  # исключение поймано, дельта забрана
+
+        assert sorted(sink.calls) == [("redis_ops", "get", 5), ("redis_ops", "set", 1)]  # за упавшей — дошла
+        assert live_metrics().take_pending() == {}
+
+    async def test_statistics_service_writes_deltas_to_redis(self, db_session):
+        """Настоящий StatisticsService — тот самый приёмник: дельта уходит в его Redis-бакет."""
+        fake = FakeRedis()
+        service = StatisticsService(lambda: SessionCtx(db_session), fake)
+        live_metrics().bump("db_queries", "SELECT", 3)
+
+        await lm.flush_live_metrics(service)
+
+        assert next(iter(fake.hashes.values())) == {f"{StatsType.DB_QUERIES}:SELECT:": "3"}
         assert live_metrics().take_pending() == {}
 
 
-class TestHttpxTwitchCounter:
-    def test_bump_by_host(self):
-        lm._bump_twitch_httpx("api.twitch.tv")
-        lm._bump_twitch_httpx("id.twitch.tv")
-        lm._bump_twitch_httpx("example.com")  # не Twitch — не считается
-        lm._bump_twitch_httpx(None)
-        assert live_metrics().take_pending() == {
-            ("twitch_api_calls", "helix"): 1,
-            ("twitch_api_calls", "oauth"): 1,
+_ROOT = Path(__file__).resolve().parents[2]
+
+
+class TestLeafModule:
+    def test_live_metrics_imports_nothing_from_the_project(self):
+        """``services.live_metrics`` — листовый модуль: ни одного импорта проекта, ни на верхнем
+        уровне, ни внутри функций.
+
+        На реестр опирается любой слой, включая инфраструктуру (``database/`` раньше импортировал
+        сервисный слой). Имена метрик, сторонние клиенты и статистика — в точках инкремента,
+        ``services/live_instrumentation.py`` и параметрах ``flush_live_metrics``.
+        """
+        tree = ast.parse(Path(lm.__file__).read_text(encoding="utf-8"))
+        imported: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                imported.add("<project>" if node.level else (node.module or "").split(".")[0])
+
+        project_names = {p.stem for p in _ROOT.glob("*.py")} | {
+            p.name for p in _ROOT.iterdir() if (p / "__init__.py").is_file()
         }
 
-    def test_install_is_idempotent(self, monkeypatch):
-        # monkeypatch зафиксирует оригинал и восстановит его после теста
-        monkeypatch.setattr(httpx.AsyncClient, "send", httpx.AsyncClient.send)
-        lm.install_httpx_twitch_counter()
-        first = httpx.AsyncClient.send
-        lm.install_httpx_twitch_counter()
-        assert httpx.AsyncClient.send is first
+        assert imported, "у модуля пропали импорты — тест ни о чём"
+        assert not imported & project_names

@@ -31,11 +31,13 @@ from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp
 
 from config import settings
+from database.database import async_engine
 from dependencies import lifespan as lifespan_dep
 from exceptions import UserBannedError
 from routers.routers import api_router, router_for_robots, user_router
 from schemas.api import StatsType
-from services.live_metrics import install_httpx_twitch_counter, live_metrics
+from services.live_instrumentation import install_db_query_counter
+from services.live_metrics import live_metrics
 from utils.logging_conf import LOGGING_CONFIG
 from utils.misc import scrub_sentry_event
 
@@ -85,8 +87,11 @@ FastAPIInstrumentor.instrument_app(
 )
 if not HTTPXClientInstrumentor().is_instrumented_by_opentelemetry:
     HTTPXClientInstrumentor().instrument()
-# После OTel-инструментации httpx: оборачивает уже инструментированный send.
-install_httpx_twitch_counter()
+
+# Live-счётчик SQL-запросов для карты потоков /flowviz (метрика db_queries) —
+# engine-level event на единственном engine приложения. Ставится здесь, а не в
+# database/database.py: инфраструктурный слой не зависит от сервисного.
+install_db_query_counter(async_engine.sync_engine)
 
 
 @app.exception_handler(RequestValidationError)

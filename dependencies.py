@@ -201,7 +201,7 @@ def _register_scheduler_jobs(
 
     async def flush_live_metrics_job() -> None:
         try:
-            await flush_live_metrics()
+            await flush_live_metrics(statistics)
         except Exception:
             logging.getLogger(__name__).error("flush_live_metrics failed", exc_info=True)
 

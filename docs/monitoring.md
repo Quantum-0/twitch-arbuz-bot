@@ -48,8 +48,9 @@ API `/api/user/stats`, фронт `/stats` (`templates/stats.html` + `static/js/
 ### Точки инкремента
 
 - `twitch/chat/bot.py:on_message` → `inc("message_incoming")` + `mark_channel("incoming")`.
-- `twitch/chat/bot.py:send_message` → `inc("message_outgoing")` + `mark_channel("outgoing")`
-  + `inc_timing("message_processing_time")` (при первом ответе в задаче).
+- `twitch/chat/bot.py:send_message` → `inc("message_outgoing")` + `mark_channel("outgoing")`.
+- `twitch/chat/bot.py:_process_candidate` → `inc_timing("message_processing_time")`
+  (обёртка `_measure_processing_time`, по замеру на сообщение полного пути).
 - `twitch/chat/command_manager.py:handle` → `inc("command_handled", subtype=cmd.command_name)`.
 - `services/eventsub/rewards/` → `inc("reward_memecoins"/"reward_ai_stickers"/"tts_messages"/"tts_blocked", subtype=...)`.
 - `services/heat_upstream.py:_run` → `inc("heat_proxy_messages")` + `inc_timing("heat_proxy_bytes")`.
@@ -60,12 +61,19 @@ API `/api/user/stats`, фронт `/stats` (`templates/stats.html` + `static/js/
 
 ### Метрика `message_processing_time`
 
-Замеряет время от `on_message` до **первого** `send_message` в **той же задаче**.
-Использует два ContextVar: `_message_processing_start` (monotonic) и
-`_message_processing_task` (id текущей задачи). Проверка
-`task_id == id(asyncio.current_task())` гарантирует, что detached-таски
-(`IAmBotHandler` 0.5/2.5с задержки, `finish_raffle` 60с) **не записывают**
-завышенное время — у них другой `current_task()`.
+Время полного пути сообщения чата — от входа в обработку до её завершения, мс.
+Замер — обёртка `_measure_processing_time` вокруг `ChatBot._process_candidate`
+(`twitch/chat/bot.py`): одно значение на сообщение, сколько бы ответов ни ушло и из
+каких задач. Ответ из detached-задачи (паузы `IAmBotHandler`, `finish_raffle`)
+отдельного замера не даёт. Обработка закончилась исключением — замер всё равно записан.
+
+Замеряются только сообщения-кандидаты (совпали с командой или хендлером). Забаненные
+на чат-бота зрители и сообщения, отсеянные префильтром, не замеряются: иначе среднее
+схлопывалось бы в нуль — почти весь чат отсекается префильтром за доли миллисекунды.
+
+`send_message` в замере не участвует: между ним и `on_message` не передаётся никакого
+состояния (до TWI-21 метрика шла от `on_message` до первого `send_message` в той же
+задаче — через два ContextVar).
 
 ### Метрика `pg_io` (серверная статистика PostgreSQL)
 
@@ -131,14 +139,18 @@ twibot-tg, Telegram, Heat, пользователи) летят по кривы�
   `staff_auth`): `{ts, rates: {type: {subtype: rate/с}}, sse: {...}, active_channels}`;
   фронт поллит раз в 1 с, при обрыве — индикатор «нет связи» и затухание потоков.
 - **LiveRegistry** (`services/live_metrics.py`) — модульный синглтон кумулятивных
-  счётчиков процесса. `bump()` синхронный (dict-инкремент, без `create_task`) —
-  можно звать из sync-колбэков (SQLAlchemy-ивенты, `httpx.send`); `rates()` — дифф
+  счётчиков процесса и **листовый модуль**: не импортирует ничего из проекта, на него
+  может опираться любой слой (сторож — `tests/unit/test_live_metrics.py`). Имена
+  метрик и сторонние клиенты — в точках инкремента и
+  `services/live_instrumentation.py`. `bump()` синхронный (dict-инкремент, без
+  `create_task`) — можно звать из sync-колбэков (SQLAlchemy-ивенты); `rates()` — дифф
   сэмплов за окно ~2 с (лениво сэмплит при каждом вызове). **Валидно только пока
   приложение однопроцессное** (uvicorn без `--workers`) — иначе числа per-worker.
 - **Интеграция со статистикой:** `StatisticsService.inc()` дублирует инкремент
   в реестр (`bump_persisted` — не попадает в pending); высокочастотные метрики
   (SQL/Redis/SSE/Twitch API) пишут только `bump()`; джоба `flush_live_metrics`
-  (каждые 10 с, dependencies.py) переносит дельты в Redis-бакеты через
+  (каждые 10 с, dependencies.py) передаёт `StatisticsService` в
+  `flush_live_metrics(statistics)` листового модуля, тот переносит дельты через
   `StatisticsService.flush_live_delta` → таблица `statistics` → графики `/stats`.
   `count_active_channels()` — live-SCARD SET'а активных каналов текущего бакета.
 - **Новые StatsType** (`schemas/api.py`): `http_requests`, `db_queries`, `redis_ops`,
@@ -148,7 +160,8 @@ twibot-tg, Telegram, Heat, пользователи) летят по кривы�
   - HTTP — pure-ASGI `HttpRequestCounterMiddleware` (`main.py`), subtype = первый
     сегмент пути; `/static` и `/metrics` исключены;
   - SQL — engine event `before_cursor_execute` на `async_engine.sync_engine`
-    (`database/database.py`, `install_db_query_counter`), subtype = глагол
+    (`install_db_query_counter`, `services/live_instrumentation.py`; ставит `main.py` —
+    не `database/`, инфраструктура не зависит от сервисного слоя), subtype = глагол
     (SELECT/…); SQL jobstore'а APScheduler идёт через собственный engine и не
     считается (осознанно);
   - Redis — `CountingRedis` + `CountingPipeline` (`services/redis_state_manager.py`):
@@ -162,11 +175,25 @@ twibot-tg, Telegram, Heat, пользователи) летят по кривы�
     `Twitch-Eventsub-Subscription-Type` (считаются все доставки, включая невалидные);
   - SSE — `SSEManager.broadcast` после проверки «0 клиентов» (только доставленные),
     subtype = канал;
-  - Twitch API — обёртка приватного `_api_request` twitchAPI в `Twitch.startup()`
-    (хрупкое место: при апгрейде библиотеки метода может не быть — тогда warning
-    и метрика отключается) + `install_httpx_twitch_counter()` в `main.py`
-    (патчит `httpx.AsyncClient.send` для хостов api/id.twitch.tv; вызывается
-    ПОСЛЕ OTel-инструментации httpx).
+  - Twitch API — две непересекающиеся воронки (twitchAPI ходит через aiohttp, прямые
+    запросы — через httpx), обе в `services/live_instrumentation.py`:
+    - библиотека twitchAPI — подкласс `CountingTwitch` с переопределённым
+      `_api_request` (subtype `helix`). Все клиенты библиотеки — бот, пересозданный
+      бот-клиент, user-токеные — создаются только через `_new_twitch_client`
+      (`twitch/client/twitch.py`). Контракт держится на приватном имени библиотеки:
+      если метод пропадёт при апгрейде, предупреждение при импорте, а тест на
+      настоящем пути вызова (`tests/unit/test_live_instrumentation.py`) роняет suite;
+    - прямые httpx-запросы — фабрика `twitch_http_client`: event-hook `request`
+      клиента (`twitch/client/twitch.py`, `services/clips_poller.py`,
+      `services/clips_enrich.py`, `services/twitch_token_service.py`,
+      `services/healthcheck.py`), subtype по хосту: `api.twitch.tv` → `helix`,
+      `id.twitch.tv` → `oauth`. Hook срабатывает внутри `send()` самого httpx, поэтому
+      счётчику не важно, как OTel инструментировал библиотеку.
+- **Никаких присваиваний чужим атрибутам** (monkey-patch): до TWI-21 счётчики были
+  глобальным патчем `httpx.AsyncClient.send` и обёрткой на экземпляре twitchAPI.
+  Страж по всему коду приложения — `tests/unit/test_no_monkey_patching.py`;
+  инструментация сторонних клиентов — только через точки расширения библиотеки
+  (`event_hooks`, engine events) или подкласс, в `services/live_instrumentation.py`.
 - **Честные ограничения (v1):** ребро users→Twitch показывает наблюдаемый ботом
   чат (`message_incoming`), users→Heat — наблюдаемый Heat-трафик, а не весь Twitch;
   twitch→бот — все доставки `eventsub_events` (чат идёт через EventSub
@@ -175,7 +202,9 @@ twibot-tg, Telegram, Heat, пользователи) летят по кривы�
   `mqtt_publish(telegram/*)` (Bot API зовёт соседний сервис, собственной
   экспорт-статистики у него нет). Эффект наблюдателя не исключён: открытая
   страница /flowviz сама создаёт ~1 HTTP-запрос/с и SCARD/SELECT на поллинг.
-- **Тесты:** `tests/unit/test_live_metrics.py`; фронт — страница в каталоге
+- **Тесты:** `tests/unit/test_live_metrics.py` (реестр, перенос дельт, листовость),
+  `tests/unit/test_live_instrumentation.py` (httpx, SQL, twitchAPI),
+  `tests/unit/test_no_monkey_patching.py` (сторож); фронт — страница в каталоге
   `tests/front/pages.py`, мок `/api/admin/flowviz` в `tests/front/api_mocks.py`.
 
 ## Метрики хоста (`/server`)

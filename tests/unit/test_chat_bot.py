@@ -19,7 +19,6 @@ import pytest
 import pytest_asyncio
 import sqlalchemy as sa
 
-import twitch.chat.bot as bot_module
 from config import settings
 from database.models import RiotAccount, User
 from exceptions import ToManyChatUnsubscribesStartupException, UserNotFoundInDatabase
@@ -239,15 +238,6 @@ def bot(db_session) -> ChatBot:
     return make_bot(db_session)
 
 
-@pytest.fixture(autouse=True)
-def clean_processing_context():
-    bot_module._message_processing_start.set(None)
-    bot_module._message_processing_task.set(None)
-    yield
-    bot_module._message_processing_start.set(None)
-    bot_module._message_processing_task.set(None)
-
-
 class TestSendMessage:
     async def test_empty_message_noop(self, bot):
         bot._twitch = SimpleNamespace(send_chat_message=AsyncMock())
@@ -271,32 +261,17 @@ class TestSendMessage:
         assert (str(StatsType.MESSAGE_OUTGOING), "") in statistics.counters
         assert ("outgoing", 123456) in statistics.channels
 
-    async def test_timing_recorded_once_per_message(self, db_session):
+    async def test_send_message_never_records_processing_time(self, db_session):
+        """Замер времени — обёртка полного пути, а не логика отправки: сколько бы сообщений ни ушло
+        и из какой бы задачи, ``send_message`` пишет только счётчик исходящих."""
         statistics = FakeStatistics()
         bot = make_bot(db_session, statistics=statistics)
         bot._twitch = SimpleNamespace(send_chat_message=AsyncMock())
-
-        # Симулируем контекст обработки сообщения этой же задачей
-        bot_module._message_processing_start.set(1.0)
-        bot_module._message_processing_task.set(id(asyncio.current_task()))
 
         await bot.send_message(SimpleNamespace(twitch_id="1", login_name="x"), "first")
-        await bot.send_message(SimpleNamespace(twitch_id="1", login_name="x"), "second")
+        await asyncio.create_task(bot.send_message(SimpleNamespace(twitch_id="1", login_name="x"), "delayed"))
 
-        # timing записан ровно один раз — только для первого ответа
-        assert len(statistics.timings) == 1
-        assert statistics.timings[0][0] == str(StatsType.MESSAGE_PROCESSING_TIME)
-
-    async def test_detached_task_does_not_record_timing(self, db_session):
-        statistics = FakeStatistics()
-        bot = make_bot(db_session, statistics=statistics)
-        bot._twitch = SimpleNamespace(send_chat_message=AsyncMock())
-
-        # start выставлен «другой задачей» — как в detached-тасках (finish_raffle)
-        bot_module._message_processing_start.set(1.0)
-        bot_module._message_processing_task.set(999999)
-
-        await bot.send_message(SimpleNamespace(twitch_id="1", login_name="x"), "msg")
+        assert statistics.counters == [(str(StatsType.MESSAGE_OUTGOING), "")] * 2
         assert statistics.timings == []
 
     async def test_send_message_from_broker(self, bot):
@@ -502,6 +477,97 @@ class TestOnMessageIntegration:
         monkeypatch.setattr(bot, "_broadcast_message_to_sse", AsyncMock())
         with pytest.raises(UserNotFoundInDatabase):
             await bot.on_message(make_event(broadcaster_id=404, broadcaster_login="ghost"))
+
+
+async def _delayed_reply(bot: ChatBot, streamer: Any) -> None:
+    await asyncio.sleep(0.01)
+    await bot.send_message(streamer, "delayed reply")
+
+
+class TestProcessingTime:
+    """``message_processing_time`` — время полного пути сообщения (обёртка
+    ``_measure_processing_time`` вокруг ``_process_candidate``): один замер на
+    сообщение-кандидат. Бан-гейт и префильтр не замеряются; число ответов и задача, из
+    которой они отправлены, на замер не влияют."""
+
+    @staticmethod
+    def _bot(db_session, statistics, *, candidate: bool = True) -> ChatBot:
+        bot = make_bot(db_session, statistics=statistics, sse=FakeSSEManager(has_clients=False))
+        bot._twitch = SimpleNamespace(send_chat_message=AsyncMock())
+        bot._command_manager = ManagerStub(is_candidate=AsyncMock(return_value=candidate), handle=AsyncMock())
+        bot._handler_manager = ManagerStub(is_any_candidate=AsyncMock(return_value=candidate), handle=AsyncMock())
+        return bot
+
+    async def test_candidate_is_measured_once_whatever_the_replies(self, db_session, test_user):
+        statistics = FakeStatistics()
+        bot = self._bot(db_session, statistics)
+        delayed: list[asyncio.Task] = []
+
+        async def _handle(user_settings, streamer, message, previous_active=None):
+            await bot.send_message(streamer, "inline reply")
+            # Ответ из detached-задачи — как драматические паузы IAmBotHandler и finish_raffle.
+            delayed.append(asyncio.create_task(_delayed_reply(bot, streamer)))
+
+        bot._handler_manager.handle = _handle
+
+        await bot.on_message(make_event(text="!dice"))
+        await asyncio.gather(*delayed)
+
+        assert len(statistics.timings) == 1
+        assert statistics.timings[0][0] == str(StatsType.MESSAGE_PROCESSING_TIME)
+        assert statistics.timings[0][1] >= 0
+        assert statistics.counters.count((str(StatsType.MESSAGE_OUTGOING), "")) == 2
+
+    async def test_message_without_reply_is_measured(self, db_session, test_user):
+        statistics = FakeStatistics()
+        bot = self._bot(db_session, statistics)
+
+        await bot.on_message(make_event(text="!dice"))
+
+        assert len(statistics.timings) == 1
+        assert statistics.counters == [(str(StatsType.MESSAGE_INCOMING), "")]
+
+    async def test_prefiltered_message_is_not_measured(self, db_session):
+        """Без этого среднее схлопывалось бы в нуль: почти весь чат отсекается префильтром за доли мс."""
+        statistics = FakeStatistics()
+        bot = self._bot(db_session, statistics, candidate=False)
+
+        await bot.on_message(make_event(text="just chatting"))
+
+        assert statistics.timings == []
+        assert (str(StatsType.MESSAGE_INCOMING), "prefiltered") in statistics.counters
+
+    async def test_banned_chatter_is_not_measured(self, db_session, test_user):
+        from schemas.enums import BanFeature
+        from services.bans import EffectiveBans
+
+        statistics = FakeStatistics()
+        bot = self._bot(db_session, statistics)
+        bot._bans = SimpleNamespace(
+            get_effective=AsyncMock(return_value=EffectiveBans(global_features=frozenset({BanFeature.CHAT_BOT.value})))
+        )
+
+        await bot.on_message(make_event(text="!dice"))
+
+        assert statistics.timings == []
+        assert (str(StatsType.BAN_BLOCKED), "chat_bot") in statistics.counters
+
+    async def test_failed_processing_is_still_measured(self, db_session, test_user):
+        """Обработка упала — замер записан (в ``finally``), исключение прошло дальше."""
+        bot = self._bot(db_session, FakeStatistics())
+        bot._command_manager.handle = AsyncMock(side_effect=RuntimeError("boom"))
+
+        with pytest.raises(RuntimeError, match="boom"):
+            await bot.on_message(make_event(text="!dice"))
+
+        assert len(bot._statistics.timings) == 1
+
+    async def test_no_statistics_service(self, db_session, test_user):
+        bot = self._bot(db_session, None)
+
+        await bot.on_message(make_event(text="!dice"))  # замер писать некуда — не падает
+
+        assert bot._command_manager.handle.await_count == 1
 
 
 class TestPrefilter:

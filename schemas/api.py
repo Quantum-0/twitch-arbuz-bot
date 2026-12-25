@@ -159,7 +159,8 @@ class StatsType(StrEnum):
     REWARD_MEMECOINS = "reward_memecoins"
     REWARD_AI_STICKERS = "reward_ai_stickers"
     COMMAND_HANDLED = "command_handled"
-    # Timing-метрика: avg время (мс) от on_message до первого send_message.
+    # Timing-метрика: avg время (мс) полного пути сообщения чата — от входа в
+    # обработку до её завершения, по замеру на сообщение-кандидат (команда или хендлер).
     # В таблице: count — число замеров, sum_ms — суммарное время.
     MESSAGE_PROCESSING_TIME = "message_processing_time"
     # Count-метрика: число уникальных каналов, на которых были входящие/исходящие
@@ -217,8 +218,8 @@ class StatsType(StrEnum):
     EVENTSUB_EVENTS = "eventsub_events"
     # Counter: события, доставленные в SSE-подключения (broadcast). Subtype — канал.
     SSE_EVENTS = "sse_events"
-    # Counter: вызовы Twitch API: обёртка twitchAPI (helix) + прямые httpx-вызовы
-    # (helix/oauth). Subtype: "helix" | "oauth".
+    # Counter: вызовы Twitch API: клиент библиотеки twitchAPI (подкласс CountingTwitch,
+    # helix) + прямые httpx-вызовы (helix/oauth). Subtype: "helix" | "oauth".
     TWITCH_API_CALLS = "twitch_api_calls"
     # Counter: серверные операции PostgreSQL по текущей базе приложения
     # (опросщик services/pg_stats.py, pg_stat_database, раз в 10 минут).

@@ -2,10 +2,10 @@ import asyncio
 import json
 import logging
 from collections import deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import wraps
 from time import monotonic, time
 from typing import Any
 from uuid import UUID
@@ -58,17 +58,27 @@ logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
 
 
-# Moment (monotonic) когда началась обработка текущего сообщения в этом ContextVar-контексте.
-# None — нет активного сообщения (или уже сброшено после первого send_message).
-# Используется только для inc_timing("message_processing_time").
-#
-# ВАЖНО: ContextVar копируется в detached-таски (asyncio.create_task), поэтому
-# одного только _message_processing_start недостаточно — delayed-вызовы send_message
-# (IAmBotHandler 0.5/2.5с, finish_raffle 60с) увидели бы старый start и записали
-# завышенное время. Дополнительно храним id задачи, выставившей start, и в
-# send_message проверяем совпадение с текущей задачей.
-_message_processing_start: ContextVar[float | None] = ContextVar("_message_processing_start", default=None)
-_message_processing_task: ContextVar[int | None] = ContextVar("_message_processing_task", default=None)
+def _measure_processing_time(
+    handle: Callable[["ChatBot", ChatMessageWebhookEventSchema], Awaitable[None]],
+) -> Callable[["ChatBot", ChatMessageWebhookEventSchema], Awaitable[None]]:
+    """Время обработки сообщения — в метрику ``message_processing_time`` (мс на вызов).
+
+    Обёртка вокруг обработки полного пути, а не логика внутри ``send_message``: один
+    замер на сообщение, сколько бы ответов ни ушло и из каких бы задач. Замер попадает
+    в статистику и когда обработка закончилась исключением.
+    """
+
+    @wraps(handle)
+    async def timed(self: "ChatBot", message: ChatMessageWebhookEventSchema) -> None:
+        started = monotonic()
+        try:
+            return await handle(self, message)
+        finally:
+            if self._statistics is not None:
+                elapsed_ms = int((monotonic() - started) * 1000)
+                self._statistics.inc_timing(StatsType.MESSAGE_PROCESSING_TIME, value_ms=elapsed_ms)
+
+    return timed
 
 
 @dataclass(frozen=True)
@@ -220,20 +230,6 @@ class ChatBot:
                 except (TypeError, ValueError):
                     pass
 
-        # Замер времени обработки сообщения: от on_message до первого send_message
-        # в той же задаче. Сбрасываем ContextVar, чтобы detached-таски (create_task
-        # для драматических пауз IAmBotHandler, finish_raffle) не записали
-        # завышенное время. Дополнительно проверяем id задачи — ContextVar
-        # копируется в дочерние таски, но id текущей задачи у них другой.
-        start = _message_processing_start.get()
-        task_id = _message_processing_task.get()
-        if start is not None and task_id is not None and task_id == id(asyncio.current_task()):
-            elapsed_ms = int((monotonic() - start) * 1000)
-            if self._statistics is not None:
-                self._statistics.inc_timing(StatsType.MESSAGE_PROCESSING_TIME, value_ms=elapsed_ms)
-        _message_processing_start.set(None)
-        _message_processing_task.set(None)
-
     async def send_message_via_broker(self, chat: User, message: str) -> None:
         "/twitch/outgoing/chat/+"
         # await self._mqtt.publish()
@@ -326,14 +322,6 @@ class ChatBot:
         else:
             message = raw_message
 
-        # Старт обработки сообщения для метрики message_processing_time.
-        # Используется в send_message (см. выше). Сбрасывается в None в момент
-        # первого отправленного ответа. Дополнительно сохраняем id текущей задачи,
-        # чтобы detached-таски (create_task) не записали завышенное время —
-        # ContextVar копируется, но id задачи у дочерней таски другой.
-        _message_processing_start.set(monotonic())
-        _message_processing_task.set(id(asyncio.current_task()))
-
         channel = message.broadcaster_user_login
 
         logger.debug("Got message from channel=%s chatter=%s", channel, message.chatter_user_login)
@@ -345,18 +333,20 @@ class ChatBot:
 
         # ── Баны (до загрузки стримера из БД: twitch-ID есть в самом сообщении) ──
         if await self._drop_for_bans(message, channel):
-            _message_processing_start.set(None)
-            _message_processing_task.set(None)
             return
 
         # ── Префильтр: сообщение не совпадает ни с одной командой/хендлером ──
         # Обходимся БЕЗ похода в БД (см. _try_fast_path).
         if await self._try_fast_path(message, channel):
-            _message_processing_start.set(None)
-            _message_processing_task.set(None)
             return
 
-        # Полный путь. MESSAGE_INCOMING инкрементится ровно один раз на сообщение:
+        # Полный путь — единственная ветка, попадающая в message_processing_time.
+        await self._process_candidate(message)
+
+    @_measure_processing_time
+    async def _process_candidate(self, message: ChatMessageWebhookEventSchema) -> None:
+        """Полный путь: сообщение — кандидат команды или хендлера (бан-гейт и префильтр пройдены)."""
+        # MESSAGE_INCOMING инкрементится ровно один раз на сообщение:
         # здесь — полный путь, в _try_fast_path (subtype="prefiltered") — быстрый,
         # в _drop_for_bans — забаненные.
         if self._statistics is not None:
@@ -374,17 +364,11 @@ class ChatBot:
                     pass
             # Список активных ведётся до команд и хендлеров. Прежняя активность автора
             # (до этого сообщения) известна только в момент записи — handle и возвращает её.
-            previous_active = await self._user_list_manager.handle(channel, message)
+            previous_active = await self._user_list_manager.handle(message.broadcaster_user_login, message)
             await self._command_manager.handle(user_settings, user, message)
             await self._handler_manager.handle(user_settings, user, message, previous_active=previous_active)
 
         await self._broadcast_message_to_sse(message)
-
-        # Если ни один handler не ответил — всё равно сбрасываем ContextVar,
-        # чтобы потенциально активная контекстная переменная не «протекла» в
-        # следующий вызов этой же задачи (если она переиспользуется event loop'ом).
-        _message_processing_start.set(None)
-        _message_processing_task.set(None)
 
     async def _try_fast_path(self, message: ChatMessageWebhookEventSchema, channel: str) -> bool:
         """Префильтр до загрузки стримера из БД (после бан-гейта).
@@ -421,8 +405,7 @@ class ChatBot:
         доступ к сайту, см. ``security_helpers._ensure_not_banned``).
 
         :return: True — сообщение обслужено (banned-chatter: списки/SSE), но
-            команды/хендлеры выполнять нельзя; вызывающий код выходит после
-            сброса ContextVar.
+            команды/хендлеры выполнять нельзя; вызывающий код выходит.
         """
         if self._bans is None:
             return False

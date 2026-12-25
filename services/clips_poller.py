@@ -37,7 +37,6 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-import httpx
 import sqlalchemy as sa
 from sqlalchemy.orm import joinedload
 
@@ -48,6 +47,7 @@ from schemas.telegram import InlineButton, SendMessageRequest, SendVideoRequest
 from services.clips_enrich import ClipsMetaResolver
 from services.clips_ledger import ClipsLedgerService, request_id_for, utcnow
 from services.clips_messages import ClipPost, post_for_row
+from services.live_instrumentation import twitch_http_client
 from services.telegram_gateway import TelegramGateway
 from services.twitch_token_service import TwitchTokenExpiredError, TwitchTokenService
 
@@ -432,7 +432,7 @@ class ClipsPollerService:
         cursor: str | None = None
         pages = 0
 
-        async with httpx.AsyncClient() as client:
+        async with twitch_http_client() as client:
             while pages < 10:
                 params: dict[str, str] = {
                     "broadcaster_id": broadcaster_id,
@@ -490,7 +490,7 @@ class ClipsPollerService:
         cursor: str | None = None
         pages = 0
 
-        async with httpx.AsyncClient() as client:
+        async with twitch_http_client() as client:
             while pages < 10:
                 params: dict[str, str] = {
                     "user_id": user_id,
@@ -543,7 +543,7 @@ class ClipsPollerService:
         Возвращает ``{"landscape": url | None, "portrait": url | None}``,
         пустой словарь — при ошибке.
         """
-        async with httpx.AsyncClient() as client:
+        async with twitch_http_client() as client:
             response = await client.get(
                 _CLIPS_DOWNLOAD_URL,
                 params={

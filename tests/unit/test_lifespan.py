@@ -15,6 +15,7 @@ import pytest
 import dependencies
 from config import settings
 from services import reward_eventsub
+from services.live_metrics import live_metrics
 from tests.unit.fixtures.fake_redis import FakeRedis
 from utils.enums import MQTTTopic
 
@@ -104,7 +105,10 @@ class FakeContainer:
             get_str=AsyncMock(return_value=None),
         )
         self.statistics_svc = SimpleNamespace(
-            flush_to_db=AsyncMock(), cleanup_old_data=AsyncMock(), set_gauge=AsyncMock()
+            flush_to_db=AsyncMock(),
+            flush_live_delta=AsyncMock(),
+            cleanup_old_data=AsyncMock(),
+            set_gauge=AsyncMock(),
         )
         self.server_metrics_svc = SimpleNamespace(
             tick=AsyncMock(), flush_to_db=AsyncMock(), cleanup_old_data=AsyncMock()
@@ -278,6 +282,17 @@ class TestLifespanJobs:
         args = fake_container.statistics_svc.set_gauge.call_args.args
         assert str(args[0]) == "sse_connections"
         assert args[1] == {"total": 3, "heat": 1}
+
+    async def test_flush_live_metrics_job_hands_over_the_statistics_service(self, fake_container):
+        """Реестр листовый: приёмник дельт (StatisticsService) в него передаёт джоба."""
+        await run_lifespan()
+        live_metrics().reset()  # старт lifespan'а оставил свои дельты
+        live_metrics().bump("db_queries", "SELECT", 3)
+
+        await fake_container.scheduler_svc.jobs["flush_live_metrics"]["func"]()
+
+        fake_container.statistics_svc.flush_live_delta.assert_awaited_once_with("db_queries", "SELECT", 3)
+        assert live_metrics().take_pending() == {}
 
     async def test_snapshot_sse_job_failure_no_raise(self, fake_container):
         await run_lifespan()

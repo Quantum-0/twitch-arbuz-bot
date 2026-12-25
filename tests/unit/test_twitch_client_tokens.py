@@ -28,13 +28,13 @@ def patch_token_service(
 
 def patch_twitch_client(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     client_mock = SimpleNamespace(set_user_authentication=AsyncMock())
-    monkeypatch.setattr(twitch_module, "TwitchClient", AsyncMock(return_value=client_mock))
+    monkeypatch.setattr(twitch_module, "_new_twitch_client", AsyncMock(return_value=client_mock))
     return client_mock
 
 
 async def test_no_tokens_raises_expired_before_service_call(monkeypatch: pytest.MonkeyPatch) -> None:
     constructor = AsyncMock()
-    monkeypatch.setattr(twitch_module, "TwitchClient", constructor)
+    monkeypatch.setattr(twitch_module, "_new_twitch_client", constructor)
     get_valid = AsyncMock(return_value="fresh-token")
     patch_token_service(monkeypatch, get_valid)
 

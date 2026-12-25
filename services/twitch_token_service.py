@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import settings
 from database.models import User
+from services.live_instrumentation import twitch_http_client
 from utils.cryptography import encrypt_value
 
 logger = logging.getLogger(__name__)
@@ -200,7 +201,7 @@ class TwitchTokenService:
 
     async def _request_refresh(self, refresh_token: str) -> dict[str, Any]:
         """Обменять refresh_token на новый access_token через Twitch OAuth."""
-        async with self._refresh_semaphore, httpx.AsyncClient() as client:
+        async with self._refresh_semaphore, twitch_http_client() as client:
             response = await client.post(
                 "https://id.twitch.tv/oauth2/token",
                 data={

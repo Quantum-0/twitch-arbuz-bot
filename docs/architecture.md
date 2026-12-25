@@ -87,7 +87,8 @@ follow/sub/resub/raid/выкуп награды — `spawn_logged_task` (отв�
    есть» (`services.reward_eventsub.reset_markers`) — за простоем Twitch мог её
    отозвать, переподключения оверлеев сверятся с Twitch заново (docs/overlays.md).
 5. Старт сервисов: `twitch.startup()` (Helix-клиент бота, twitchAPI сам рефрешит
-   по BOT_REFRESH_TOKEN; обёртка `_api_request` для live-метрики), `chat_bot.startup()`
+   по BOT_REFRESH_TOKEN; клиент — подкласс `CountingTwitch` с live-метрикой вызовов),
+   `chat_bot.startup()`
    (регистрация команд и хендлеров с явными зависимостями) + `chat_bot.update_bot_channels()` (сверка
    подписок `channel.chat.message` с юзерами `enable_chat_bot`), `ai.startup()`,
    `tts_service.startup()`, фоновый поток `stickers_processor` (rembg).

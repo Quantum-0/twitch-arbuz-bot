@@ -356,7 +356,7 @@ async def test_fetch_highlights_stops_on_older_item(monkeypatch: pytest.MonkeyPa
             "pagination": {"cursor": "next"},
         },
     ]
-    monkeypatch.setattr("services.clips_poller.httpx.AsyncClient", make_client)
+    monkeypatch.setattr("services.clips_poller.twitch_http_client", make_client)
     service = build_service()
 
     result = await service._fetch_highlights(access_token="token", user_id="12345", threshold=threshold)

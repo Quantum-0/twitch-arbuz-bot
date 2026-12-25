@@ -40,8 +40,7 @@ from twitchAPI.type import (
 from config import bot_scope, settings, user_scope
 from container_runtime import get_container
 from database.models import User
-from schemas.api import StatsType
-from services.live_metrics import live_metrics
+from services.live_instrumentation import CountingTwitch, twitch_http_client
 from services.twitch_token_service import TwitchTokenExpiredError
 from utils.enums import REWARD_REDEMPTION_SUB_TYPE
 
@@ -96,7 +95,7 @@ async def _user_twitch_client(user: User, scope: list[AuthScope] | None = None) 
         raise TwitchTokenExpiredError("no_token", "У пользователя нет токенов Twitch")
     token_service = get_container().twitch_token_service()
     access_token = await token_service.get_valid_access_token(user)
-    twitch_user = await TwitchClient(settings.twitch.client_id, settings.twitch.client_secret.get_secret_value())
+    twitch_user = await _new_twitch_client()
     await twitch_user.set_user_authentication(
         access_token,
         user_scope if scope is None else scope,
@@ -106,11 +105,22 @@ async def _user_twitch_client(user: User, scope: list[AuthScope] | None = None) 
     return twitch_user
 
 
+async def _new_twitch_client() -> TwitchClient:
+    """Новый клиент twitchAPI — всегда ``CountingTwitch``, с live-счётчиком вызовов Helix.
+
+    Единственная точка создания клиентов библиотеки (бот, user-токены, авторизация).
+    Аутентификацию задаёт вызывающий код; при создании twitchAPI сам получает
+    app access token (client_credentials).
+    """
+    return await CountingTwitch(settings.twitch.client_id, settings.twitch.client_secret.get_secret_value())
+
+
 # Кэш app access token в Redis (client_credentials grant).
 # Twitch выдаёт токен на ~8 часов, но мы храним 5 минут для безопасности и
 # автоматической инвалидации при перезапуске/смене client_secret.
 _APP_TOKEN_REDIS_KEY = "twitch:app_access_token"  # noqa: S105
 _APP_TOKEN_TTL = 300
+
 
 # ── Адреса Helix и OAuth для прямых запросов (мимо twitchAPI) ──
 _OAUTH_TOKEN_URL = "https://id.twitch.tv/oauth2/token"  # noqa: S105
@@ -284,9 +294,10 @@ class Twitch:
 
     def _http(self) -> httpx.AsyncClient:
         """Общий httpx-клиент с таймаутом по умолчанию — один на все прямые запросы к Helix,
-        соединения переиспользуются. Создаётся при первом запросе, закрывается в ``close``."""
+        соединения переиспользуются. Создаётся при первом запросе, закрывается в ``close``.
+        Через ``twitch_http_client`` — со счётчиком live-метрики ``twitch_api_calls``."""
         if self._http_client is None:
-            self._http_client = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
+            self._http_client = twitch_http_client(timeout=_HTTP_TIMEOUT)
         return self._http_client
 
     async def close(self) -> None:
@@ -331,27 +342,12 @@ class Twitch:
         ``BOT_REFRESH_TOKEN`` — старый refresh-токен остаётся действительным,
         поэтому цепочка переживает рестарты без персистенции.
         """
-        twitch = await TwitchClient(settings.twitch.client_id, settings.twitch.client_secret.get_secret_value())
+        twitch = await _new_twitch_client()
         await twitch.set_user_authentication(
             settings.twitch.bot_access_token.get_secret_value(),
             bot_scope,
             settings.twitch.bot_refresh_token.get_secret_value(),
         )
-        # Live-метрика twitch_api_calls: обёртка над приватным _api_request
-        # twitchAPI ловит все вызовы Helix через клиента (они идут через aiohttp
-        # мимо httpx-счётчика). Приватный метод — хрупкое место при апгрейде
-        # twitchAPI (пин 4.5.x): если метод пропадёт — warning и без счётчика,
-        # а не падение старта.
-        orig_api_request = getattr(twitch, "_api_request", None)
-        if orig_api_request is not None:
-
-            async def _counting_api_request(*args: Any, **kwargs: Any) -> Any:
-                live_metrics().bump(StatsType.TWITCH_API_CALLS, "helix")
-                return await orig_api_request(*args, **kwargs)
-
-            twitch._api_request = _counting_api_request  # type: ignore[method-assign]
-        else:
-            logger.warning("twitchAPI _api_request not found; twitch_api_calls live-metric disabled")
         return twitch
 
     async def startup(self):
@@ -1055,7 +1051,7 @@ class Twitch:
 
     @staticmethod
     async def get_self(access_token, refresh_token) -> TwitchUser:
-        twitch_user = await TwitchClient(settings.twitch.client_id, settings.twitch.client_secret.get_secret_value())
+        twitch_user = await _new_twitch_client()
         await twitch_user.set_user_authentication(access_token, [], refresh_token)
         return await anext(twitch_user.get_users())
 

@@ -28,7 +28,7 @@ class FakeAsyncClient:
     requested: list[str] = []
     last_headers: dict[str, str] | None = None
 
-    def __init__(self, timeout: float | None = None) -> None:  # noqa: ARG002
+    def __init__(self, **_kwargs: Any) -> None:  # аргументы конструктора httpx (event_hooks, timeout)
         pass
 
     async def __aenter__(self) -> "FakeAsyncClient":

@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 
 from config import settings
+from services.live_instrumentation import twitch_http_client
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +79,7 @@ class ClipsMetaResolver:
             batch = missing[start : start + _BATCH]
             found: dict[str, str] = {}
             try:
-                async with httpx.AsyncClient(timeout=15) as client:
+                async with twitch_http_client(timeout=15) as client:
                     response = await client.get(
                         url,
                         params=[("id", item_id) for item_id in batch],

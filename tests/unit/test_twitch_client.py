@@ -14,6 +14,7 @@ import pytest
 from twitchAPI.type import TwitchResourceNotFound, UnauthorizedException
 
 import twitch.client.twitch as tw
+from services import live_instrumentation as li
 from services.twitch_token_service import TwitchTokenExpiredError
 from tests.unit.fixtures.fake_redis import FakeRedis
 from twitch.client.twitch import RewardProblem, SetChannelGameStatus, ShoutoutStatus, Twitch, TwitchApiError
@@ -204,7 +205,8 @@ class TestSendMessages:
 class TestStartup:
     async def test_startup_sets_client(self, client, monkeypatch):
         fake_tc = SimpleNamespace(set_user_authentication=AsyncMock())
-        monkeypatch.setattr(tw, "TwitchClient", AsyncMock(return_value=fake_tc))
+        # Клиенты twitchAPI создаёт единственная фабрика; настоящий клиент пошёл бы в сеть.
+        monkeypatch.setattr(tw, "_new_twitch_client", AsyncMock(return_value=fake_tc))
 
         await client.startup()
 
@@ -232,10 +234,10 @@ class TestGetSubscriptions:
             set_user_authentication=AsyncMock(),
         )
 
-        async def factory(*args: Any, **kwargs: Any) -> SimpleNamespace:  # noqa: ARG002
+        async def factory() -> SimpleNamespace:
             return fake_tc
 
-        monkeypatch.setattr(tw, "TwitchClient", factory)
+        monkeypatch.setattr(tw, "_new_twitch_client", factory)
         client._twitch = fake_tc
 
         result = await client.get_subscriptions()
@@ -1239,7 +1241,9 @@ class TestSharedHttpClient:
         await client._get_app_access_token()
 
         assert len(spy.created) == 1
-        assert spy.created[0] == {"timeout": tw._HTTP_TIMEOUT}
+        assert spy.created[0]["timeout"] == tw._HTTP_TIMEOUT
+        # счётчик twitch_api_calls — event-hook клиента, а не патч httpx
+        assert spy.created[0]["event_hooks"] == {"request": [li._count_twitch_request]}
 
     async def test_close_releases_client_and_next_request_gets_a_new_one(self, monkeypatch):
         spy = self._spy(monkeypatch)

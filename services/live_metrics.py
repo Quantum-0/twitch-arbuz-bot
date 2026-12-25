@@ -3,39 +3,36 @@
 Процесс приложения строго однопроцессный (uvicorn без ``--workers``: SSEManager,
 чат-бот и MQTT-клиент живут в памяти процесса), поэтому кумулятивные счётчики
 в памяти корректно отражают 100 % трафика без блокировок — все инкременты
-выполняются в одном event loop.
+выполняются в одном event loop. Ограничение описано в ``docs/monitoring.md``.
 
 Как это устроено:
 
 * ``LiveRegistry`` — накопитель кумулятивных счётчиков ``{(type, subtype): total}``.
   ``bump`` синхронный и дешёвый (инкремент dict) — его можно звать из горячих
-  путей и sync-колбэков (ивенты SQLAlchemy, ``httpx.send``) без
-  ``asyncio.create_task`` на каждую операцию.
+  путей и sync-колбэков (ивенты SQLAlchemy) без ``asyncio.create_task`` на каждую
+  операцию.
 * ``StatisticsService.inc`` дополнительно дублирует свой инкремент в реестр
   (``bump_persisted``) — все «обычные» метрики (сообщения чата, награды,
   Heat-прокси) сразу видны live без правок точек инкремента.
-* Высокочастотные новые метрики (SQL-запросы, команды Redis, SSE-broadcast,
-  вызовы Twitch API) пишутся ТОЛЬКО в реестр (``bump``); джоба
-  ``flush_live_metrics`` (раз в 10 с, dependencies.py) переносит накопленные
-  дельты в обычную статистику — Redis-бакеты → таблица ``statistics`` →
-  графики ``/stats``.
+* Высокочастотные метрики (SQL-запросы, команды Redis, SSE-broadcast, вызовы
+  Twitch API) пишутся ТОЛЬКО в реестр (``bump``); ``flush_live_metrics`` (джоба
+  раз в 10 с, dependencies.py) переносит накопленные дельты в обычную статистику —
+  Redis-бакеты → таблица ``statistics`` → графики ``/stats``.
 * ``rates()`` считает скорости диффом кумулятивных сэмплов (лениво сэмплит при
   каждом вызове, окно ~2 с) — этого достаточно поллингу ``/flowviz`` раз в
   секунду.
 
-Реестр — модульный синглтон (по аналогии с ``tracer``): к нему нужен доступ из
-мест без DI-контейнера и без гарантированного running loop. Если приложение
-когда-нибудь станет многопроцессным (``--workers``), live-числа станут
-per-worker — ограничение зафиксировано в AGENTS.md.
+Реестр — листовой модуль: не импортирует другие модули проекта, на него может
+опираться любой слой. Всё, что связывает его с остальным проектом и сторонними
+библиотеками (имена метриков, httpx-клиенты Twitch, SQL-счётчик engine'а,
+подкласс twitchAPI), живёт в ``services/live_instrumentation.py`` и в точках
+инкремента; зависимость ``flush_live_metrics`` от статистики приходит параметром.
 """
 
 import logging
 import time
 from collections import deque
-from collections.abc import Callable
-from typing import Any
-
-from schemas.api import StatsType
+from typing import Protocol
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +42,8 @@ _Key = tuple[str, str]
 class LiveRegistry:
     """Кумулятивные live-счётчики процесса + сэмплы для расчёта скоростей.
 
+    ``type_`` — строковое имя метрики (значение ``StatsType``): реестр не знает
+    о ``schemas`` и хранит только ``str``.
     Потокобезопасность не нужна: однопроцессное приложение с одним event loop,
     все методы синхронные и не ожидают ничего.
     """
@@ -65,13 +64,13 @@ class LiveRegistry:
     # Инкремент
     # ------------------------------------------------------------------
 
-    def bump(self, type_: str | StatsType, subtype: str = "", n: int = 1) -> None:
+    def bump(self, type_: str, subtype: str = "", n: int = 1) -> None:
         """Live-only инкремент: в Redis попадёт через ``flush_live_metrics``."""
         key = (str(type_), subtype)
         self._totals[key] = self._totals.get(key, 0) + n
         self._pending[key] = self._pending.get(key, 0) + n
 
-    def bump_persisted(self, type_: str | StatsType, subtype: str = "", n: int = 1) -> None:
+    def bump_persisted(self, type_: str, subtype: str = "", n: int = 1) -> None:
         """Инкремент для счётчиков, уже пишущихся в Redis самим ``inc()``.
 
         В ``_pending`` не попадает — иначе flusher посчитал бы их дважды.
@@ -138,21 +137,23 @@ def live_metrics() -> LiveRegistry:
     return _registry
 
 
-# ----------------------------------------------------------------------
-# Перенос live-счётчиков в обычную статистику (джоба раз в 10 с)
-# ----------------------------------------------------------------------
+class LiveDeltaSink(Protocol):
+    """Приёмник live-дельт — роль ``StatisticsService`` в переносе.
 
-
-async def flush_live_metrics() -> None:
-    """Перенести накопленные live-дельты в Redis-бакеты StatisticsService.
-
-    Вызывается APScheduler-джобой ``flush_live_metrics`` (dependencies.py).
-    Ошибка переноса одной метрики не прерывает остальные; потерянная дельта
-    влияет только на историю в /stats (live-числа в ``_totals`` остаются).
+    Описан интерфейсом, а не импортом сервиса: реестр — листовой модуль.
     """
-    from container_runtime import get_container
 
-    statistics = get_container().statistics()
+    async def flush_live_delta(self, type_: str, subtype: str, amount: int) -> None: ...
+
+
+async def flush_live_metrics(statistics: LiveDeltaSink) -> None:
+    """Перенести накопленные live-дельты в Redis-бакеты статистики.
+
+    Вызывается APScheduler-джобой ``flush_live_metrics`` (dependencies.py), которая
+    передаёт сюда ``StatisticsService``. Ошибка переноса одной метрики не прерывает
+    остальные; потерянная дельта влияет только на историю в /stats (live-числа в
+    ``_totals`` остаются).
+    """
     for (type_, subtype), amount in live_metrics().take_pending().items():
         if amount <= 0:
             continue
@@ -160,75 +161,3 @@ async def flush_live_metrics() -> None:
             await statistics.flush_live_delta(type_, subtype, amount)
         except Exception:
             logger.error("flush_live_metrics failed for %s/%s", type_, subtype, exc_info=True)
-
-
-# ----------------------------------------------------------------------
-# Инструментация: PostgreSQL (engine-level events)
-# ----------------------------------------------------------------------
-
-
-def install_db_query_counter(sync_engine: Any) -> None:
-    """Повесить счётчик SQL-запросов на единственный engine приложения.
-
-    ``before_cursor_execute`` ловит 100 % SQL приложения (все сессии идут через
-    один ``async_engine``). Колбэк синхронный — работает в greenlet-контексте
-    SQLAlchemy async, поэтому инкрементит только live-реестр (никаких
-    ``create_task``). SQL jobstore'а APScheduler ходит через собственный
-    sync-engine и сюда не попадает (осознанно — служебный шум).
-    """
-    from sqlalchemy import event
-
-    @event.listens_for(sync_engine, "before_cursor_execute")
-    def _count_db_query(
-        conn: Any,  # noqa: ARG001
-        cursor: Any,  # noqa: ARG001
-        statement: str,
-        parameters: Any,  # noqa: ARG001
-        context: Any,  # noqa: ARG001
-        executemany: bool,  # noqa: ARG001
-    ) -> None:
-        verb = statement.strip().split(None, 1)[0].upper()[:24] if statement else "OTHER"
-        _registry.bump(StatsType.DB_QUERIES, verb)
-
-
-# ----------------------------------------------------------------------
-# Инструментация: Twitch API через raw-httpx (twitch.py, clips_poller, token_service)
-# ----------------------------------------------------------------------
-
-# Вызовы twitchAPI-клиента идут через aiohttp и считаются обёрткой в
-# ``Twitch.startup()``; здесь — перехват наших прямых httpx-вызовов к хостам
-# Twitch. Двойного счёта нет: каналы непересекающиеся.
-_TWITCH_HOST_SUBTYPE: dict[str, str] = {
-    "api.twitch.tv": "helix",
-    "id.twitch.tv": "oauth",
-}
-
-
-def _bump_twitch_httpx(host: str | None) -> None:
-    subtype = _TWITCH_HOST_SUBTYPE.get(host or "")
-    if subtype is not None:
-        _registry.bump(StatsType.TWITCH_API_CALLS, subtype)
-
-
-def install_httpx_twitch_counter() -> None:
-    """Обернуть ``httpx.AsyncClient.send`` счётчиком вызовов к хостам Twitch.
-
-    Патчит класс глобально (одна точка на все ~15 прямых ``httpx``-вызовов в
-    ``twitch/client/twitch.py``, ``services/clips_poller.py``,
-    ``services/twitch_token_service.py``). Должен вызываться ПОСЛЕ
-    ``HTTPXClientInstrumentor().instrument()`` — тогда оборачивает уже
-    инструментированный send. Идемпотентен.
-    """
-    import httpx
-
-    if getattr(httpx.AsyncClient.send, "_twibot_live_counter", False):
-        return
-
-    orig_send: Callable[..., Any] = httpx.AsyncClient.send
-
-    async def _counting_send(self: httpx.AsyncClient, request: httpx.Request, *args: Any, **kwargs: Any) -> Any:
-        _bump_twitch_httpx(request.url.host)
-        return await orig_send(self, request, *args, **kwargs)
-
-    _counting_send._twibot_live_counter = True  # type: ignore[attr-defined]
-    httpx.AsyncClient.send = _counting_send  # type: ignore[method-assign]
