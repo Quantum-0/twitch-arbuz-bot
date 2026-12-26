@@ -28,6 +28,16 @@ const TG_BUTTON_RAW_LIMIT = 4096;
 const TG_BUTTON_SCHEMES = ["http://", "https://", "tg://"];
 const TG_BUTTON_PLACEHOLDERS = ["streamer", "login", "title", "category", "link"];
 const TG_PLACEHOLDER_RE = /\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
+const TG_LINE_BREAK_RE = /\r\n|\r|\n/;
+// Края строки срезаются как trim(), плюс \x1c-\x1f и \x85 — Python считает их пробелами.
+const TG_EDGE_RE = /^[\s\x1c-\x1f\x85]+|[\s\x1c-\x1f\x85]+$/g;
+const TG_URL_WHITESPACE_RE = /[\s\x1c-\x1f\x85]/;
+// Управляющие символы в тексте; в ссылке — ещё и форматные (BOM, невидимые пробелы).
+const TG_TEXT_FORBIDDEN_RE = /[\p{Cc}\p{Cs}]/u;
+const TG_URL_FORBIDDEN_RE = /[\p{Cc}\p{Cf}\p{Cs}]/u;
+// http(s) — с непустым хостом, tg:// — с непустой целью: иначе Telegram не примет кнопку.
+const TG_HTTP_URL_RE = /^https?:\/\/[^\s/?#]+/i;
+const TG_TG_URL_RE = /^tg:\/\/[^\s/?#]/i;
 
 // Значение поля кнопок на момент загрузки: пока поле не меняли, в запрос его не кладём.
 let streamButtonsShown = null;
@@ -72,10 +82,10 @@ function parseStreamButtons(raw) {
         return { buttons: [], error: `Список кнопок длиннее ${TG_BUTTON_RAW_LIMIT} символов` };
     }
     const buttons = [];
-    const lines = raw.split(/\r\n|\r|\n/);
+    const lines = raw.split(TG_LINE_BREAK_RE);
     for (let i = 0; i < lines.length; i++) {
         const number = i + 1;
-        const line = lines[i].trim();
+        const line = lines[i].replace(TG_EDGE_RE, "");
         if (!line) continue;
         if (buttons.length >= TG_BUTTONS_MAX) {
             return { buttons: [], error: `Строка ${number}: кнопок не больше ${TG_BUTTONS_MAX}` };
@@ -84,21 +94,33 @@ function parseStreamButtons(raw) {
         if (bar === -1 || line.indexOf("|", bar + 1) !== -1) {
             return { buttons: [], error: `Строка ${number}: ожидается «Текст | ссылка»` };
         }
-        const text = line.slice(0, bar).trim();
-        const url = line.slice(bar + 1).trim();
+        const text = line.slice(0, bar).replace(TG_EDGE_RE, "");
+        const url = line.slice(bar + 1).replace(TG_EDGE_RE, "");
         if (!text) return { buttons: [], error: `Строка ${number}: не заполнен текст кнопки` };
         if (!url) return { buttons: [], error: `Строка ${number}: не заполнена ссылка` };
         if (text.length > TG_BUTTON_TEXT_LIMIT) {
             return { buttons: [], error: `Строка ${number}: текст кнопки длиннее ${TG_BUTTON_TEXT_LIMIT} символов` };
         }
+        if (TG_TEXT_FORBIDDEN_RE.test(text)) {
+            return { buttons: [], error: `Строка ${number}: в тексте кнопки есть управляющий символ` };
+        }
         if (url.length > TG_BUTTON_URL_LIMIT) {
             return { buttons: [], error: `Строка ${number}: ссылка длиннее ${TG_BUTTON_URL_LIMIT} символов` };
         }
-        if (/\s/.test(url)) return { buttons: [], error: `Строка ${number}: в ссылке не должно быть пробелов` };
-        // Ссылка из одного {link} разворачивается в адрес стрима — для проверки схемы подставим его начало.
-        const schemeProbe = url.startsWith("{link}") ? `https://${url.slice("{link}".length)}` : url;
+        if (TG_URL_FORBIDDEN_RE.test(url)) {
+            return { buttons: [], error: `Строка ${number}: в ссылке есть невидимый или управляющий символ` };
+        }
+        // Порядок как в API: BOM и управляющие — раньше пробелов, иначе текст ошибки расходится.
+        if (TG_URL_WHITESPACE_RE.test(url)) {
+            return { buttons: [], error: `Строка ${number}: в ссылке не должно быть пробелов` };
+        }
+        // Ссылка из {link} разворачивается в адрес стрима — для проверки схемы подставим его.
+        const schemeProbe = url.startsWith("{link}") ? url.replace("{link}", "https://twitch.tv") : url;
         if (!TG_BUTTON_SCHEMES.some((scheme) => schemeProbe.toLowerCase().startsWith(scheme))) {
             return { buttons: [], error: `Строка ${number}: ссылка должна начинаться с ${TG_BUTTON_SCHEMES.join(" или ")}` };
+        }
+        if (!TG_HTTP_URL_RE.test(schemeProbe) && !TG_TG_URL_RE.test(schemeProbe)) {
+            return { buttons: [], error: `Строка ${number}: в ссылке не заполнен адрес после ${schemeProbe.split("://", 1)[0]}://` };
         }
         const names = [...`${text} ${url}`.matchAll(TG_PLACEHOLDER_RE)].map((match) => match[1]);
         const unknown = names.find((name) => !TG_BUTTON_PLACEHOLDERS.includes(name));
@@ -123,11 +145,30 @@ function streamButtonPreviewValues() {
     };
 }
 
+/** Те же значения для проверки ссылки: ник, название и категория — с пробелом,
+    как в реальных значениях бывает почти всегда. */
+function streamButtonProbeValues() {
+    return { ...streamButtonPreviewValues(), streamer: "Ник стримера" };
+}
+
 function substitutePlaceholders(value, values) {
     return value.replace(TG_PLACEHOLDER_RE, (match, name) => (name in values ? values[name] : match));
 }
 
-/** Предпросмотр кнопок «как в Telegram» и строка состояния: сколько кнопок или первая ошибка. */
+/** Почему ссылка после подстановки не годится для Telegram (null — годится).
+    Правила — как в services/stream_buttons.py. */
+function streamButtonUrlProblem(url) {
+    if (!url) return "пустая ссылка";
+    if (TG_URL_WHITESPACE_RE.test(url)) return "в ссылке после подстановки пробелы";
+    if (TG_URL_FORBIDDEN_RE.test(url)) return "в ссылке невидимый символ";
+    if (url.length > TG_BUTTON_URL_LIMIT) return `ссылка после подстановки длиннее ${TG_BUTTON_URL_LIMIT}`;
+    if (!TG_BUTTON_SCHEMES.some((scheme) => url.toLowerCase().startsWith(scheme))) return "ссылка не на http(s) или tg://";
+    if (!TG_HTTP_URL_RE.test(url) && !TG_TG_URL_RE.test(url)) return "в ссылке не заполнен адрес";
+    return null;
+}
+
+/** Предпросмотр кнопок «как в Telegram» и строка состояния: сколько кнопок, какая будет
+    пропущена после подстановки, либо первая ошибка. */
 function renderStreamButtonsPreview() {
     const field = byId("tg-stream-buttons");
     const preview = byId("tg-stream-buttons-preview");
@@ -136,19 +177,31 @@ function renderStreamButtonsPreview() {
 
     const { buttons, error } = parseStreamButtons(field.value);
     const values = streamButtonPreviewValues();
+    const probe = streamButtonProbeValues();
+    let broken = 0;
     preview.replaceChildren(
         ...buttons.map(({ text, url }) => {
             const pill = document.createElement("span");
             pill.className = "tg-button-pill";
             pill.textContent = substitutePlaceholders(text, values);
-            pill.title = substitutePlaceholders(url, values);
+            const pillUrl = substitutePlaceholders(url, values);
+            pill.title = pillUrl;
+            // Ссылка с {title}, {category} или {streamer} почти всегда ломается на реальном значении:
+            // бот пропустит такую кнопку — показываем это сразу, а не после стрима.
+            const problem = streamButtonUrlProblem(substitutePlaceholders(url, probe));
+            if (problem) {
+                broken += 1;
+                pill.classList.add("tg-button-pill-broken");
+                pill.title = `Будет пропущена: ${problem}. ${pillUrl}`;
+            }
             return pill;
         }),
     );
     preview.hidden = buttons.length === 0;
     status.classList.toggle("error", Boolean(error));
-    status.textContent =
-        error || (buttons.length === 0 ? "Пост выйдет без кнопок" : `Кнопок: ${buttons.length} из ${TG_BUTTONS_MAX}`);
+    const count = `Кнопок: ${buttons.length} из ${TG_BUTTONS_MAX}`;
+    const skipped = broken === 1 ? "1 будет пропущена после подстановки" : `${broken} будут пропущены после подстановки`;
+    status.textContent = error || (buttons.length === 0 ? "Пост выйдет без кнопок" : broken ? `${count}, ${skipped}` : count);
 }
 
 async function loadSettings() {

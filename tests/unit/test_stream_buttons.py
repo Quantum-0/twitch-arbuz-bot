@@ -1,21 +1,30 @@
 """Юнит-тесты списка кнопок под постом о начале стрима (services/stream_buttons.py)."""
 
+import json
 import logging
+import re
+from pathlib import Path
 
 import pytest
+from annotated_types import MaxLen
 
+from schemas.telegram import InlineButton, SendMessageRequest
 from services.stream_buttons import (
     BUTTON_TEXT_LIMIT,
     BUTTON_URL_LIMIT,
     DEFAULT_STREAM_BUTTONS,
     MAX_RAW_LENGTH,
     MAX_STREAM_BUTTONS,
+    STREAM_BUTTON_PLACEHOLDERS,
     URL_SCHEMES,
     StreamButtonsError,
     build_stream_buttons,
     parse_stream_buttons,
     substitute_placeholders,
 )
+
+PANEL_JS = Path(__file__).resolve().parents[2] / "static" / "js" / "panel-telegram.js"
+FORBIDDEN_IN_URL = "Строка 1: в ссылке есть невидимый или управляющий символ"
 
 VALUES = {
     "streamer": "Quantum075",
@@ -73,12 +82,29 @@ def test_link_only_url_and_all_schemes_accepted() -> None:
         ("Сайт | https://a.b/путь с пробелом", "Строка 1: в ссылке не должно быть пробелов"),
         ("Смотреть {nope} | https://a.b", "Строка 1: неизвестный плейсхолдер {nope} — доступны {streamer}, {login}"),
         ("Канал | https://a.b/{Title}", "Строка 1: неизвестный плейсхолдер {Title}"),
+        # Без хоста / цели Telegram кнопку не примет — а с ней весь пост.
+        ("Сайт | https://", "Строка 1: в ссылке не заполнен адрес после https://"),
+        ("Путь | https:///only/path", "Строка 1: в ссылке не заполнен адрес после https://"),
+        ("Телега | tg://", "Строка 1: в ссылке не заполнен адрес после tg://"),
+        ("Упр | https://a.b/\x00", FORBIDDEN_IN_URL),
+        ("Упр | https://a.b/\x1b[31m", FORBIDDEN_IN_URL),
+        ("Сайт | https://a.b/\ufeffx", FORBIDDEN_IN_URL),  # BOM внутри ссылки
+        ("Кноп\x00ка | https://a.b", "Строка 1: в тексте кнопки есть управляющий символ"),
     ],
 )
 def test_invalid_line_reports_its_number(raw: str, message: str) -> None:
     with pytest.raises(StreamButtonsError) as caught:
         parse_stream_buttons(raw)
     assert message in str(caught.value)
+
+
+def test_lone_surrogate_is_an_error_not_a_crash() -> None:
+    """Одиночный суррогат не кодируется в UTF-16 (и не хранится в PostgreSQL): раньше на нём
+    был 500 в подсчёте длины, теперь — та же понятная ошибка 400."""
+    with pytest.raises(StreamButtonsError, match="в ссылке есть невидимый или управляющий символ"):
+        parse_stream_buttons("Кнопка | https://a.b/\ud800")
+    with pytest.raises(StreamButtonsError, match="в тексте кнопки есть управляющий символ"):
+        parse_stream_buttons("Кноп\ud800ка | https://a.b")
 
 
 def test_text_length_limit_counts_utf16_units() -> None:
@@ -111,6 +137,75 @@ def test_ninth_button_is_rejected_at_its_own_line() -> None:
 def test_huge_field_is_rejected_without_parsing() -> None:
     with pytest.raises(StreamButtonsError, match=f"Список кнопок длиннее {MAX_RAW_LENGTH}"):
         parse_stream_buttons("x" * (MAX_RAW_LENGTH + 1))
+
+
+def test_raw_length_limit_counts_utf16_units_like_the_panel() -> None:
+    """Панель меряет поле ``.length`` (UTF-16): 2049 эмодзи там уже больше лимита."""
+    with pytest.raises(StreamButtonsError, match=f"Список кнопок длиннее {MAX_RAW_LENGTH}"):
+        parse_stream_buttons("🎥" * (MAX_RAW_LENGTH // 2 + 1))
+    # 4094 единицы укладываются в потолок поля — доходит до обычной проверки строки.
+    within_limit = "🎥" * 2040 + " | https://a.b"
+    assert len(within_limit.encode("utf-16-le")) // 2 == MAX_RAW_LENGTH - 2
+    with pytest.raises(StreamButtonsError, match="текст кнопки длиннее"):
+        parse_stream_buttons(within_limit)
+
+
+def test_cyrillic_braces_are_literal_text_not_a_placeholder() -> None:
+    assert parsed("{ссылка} | https://a.b") == [("{ссылка}", "https://a.b")]
+
+
+def test_emoji_zwj_sequence_is_allowed_in_text() -> None:
+    """ZWJ (категория Cf) держит составные эмодзи — в тексте кнопки он не запрещён."""
+    assert parsed("🧑‍💻 Код | https://a.b") == [("🧑‍💻 Код", "https://a.b")]
+
+
+def test_line_edges_are_trimmed_like_the_panel_does() -> None:
+    """BOM в начале и NEL в конце срезаются — как ``trim()`` в панели."""
+    assert parsed("\ufeffСмотреть | https://a.b\x85") == [("Смотреть", "https://a.b")]
+    assert parsed("\u2028Смотреть | https://a.b") == [("Смотреть", "https://a.b")]
+
+
+def test_only_crlf_split_lines_like_in_the_panel() -> None:
+    """``str.splitlines`` делил бы строки ещё и по \\v, \\u2028 — номер строки в ошибке
+    расходился бы с тем, что видит пользователь в поле."""
+    with pytest.raises(StreamButtonsError, match="Строка 1: в тексте кнопки есть управляющий символ"):
+        parse_stream_buttons("Кноп\x0bка | https://a.b")
+    with pytest.raises(StreamButtonsError, match="Строка 1: в ссылке не должно быть пробелов"):
+        parse_stream_buttons("Смотреть | https://a.b/\u2028x")
+
+
+def _max_length(model, field: str) -> int:
+    (constraint,) = [item for item in model.model_fields[field].metadata if isinstance(item, MaxLen)]
+    assert constraint.max_length is not None
+    return constraint.max_length
+
+
+def test_limits_match_the_mqtt_contract() -> None:
+    """Лимиты — это контракт с twibot-tg (``schemas/telegram.py`` = его ``schemas.py``):
+    девятая кнопка или длиннее 64 — ValidationError на той стороне и несостоявшийся пост."""
+    assert MAX_STREAM_BUTTONS == 8
+    assert _max_length(SendMessageRequest, "inline_buttons") == MAX_STREAM_BUTTONS
+    assert _max_length(InlineButton, "text") == BUTTON_TEXT_LIMIT
+    assert _max_length(InlineButton, "url") == BUTTON_URL_LIMIT
+
+
+def test_panel_constants_mirror_python() -> None:
+    """Панель повторяет константы модуля в ``static/js/panel-telegram.js``: при расхождении
+    она показала бы не то, что уйдёт в Telegram."""
+    source = PANEL_JS.read_text(encoding="utf-8")
+
+    def js_const(name: str):
+        match = re.search(rf"^const {name} = (.+?);$", source, re.MULTILINE | re.DOTALL)
+        assert match is not None, name
+        return json.loads(match.group(1))
+
+    assert js_const("TG_DEFAULT_STREAM_BUTTONS") == DEFAULT_STREAM_BUTTONS
+    assert js_const("TG_BUTTONS_MAX") == MAX_STREAM_BUTTONS
+    assert js_const("TG_BUTTON_TEXT_LIMIT") == BUTTON_TEXT_LIMIT
+    assert js_const("TG_BUTTON_URL_LIMIT") == BUTTON_URL_LIMIT
+    assert js_const("TG_BUTTON_RAW_LIMIT") == MAX_RAW_LENGTH
+    assert js_const("TG_BUTTON_SCHEMES") == list(URL_SCHEMES)
+    assert js_const("TG_BUTTON_PLACEHOLDERS") == list(STREAM_BUTTON_PLACEHOLDERS)
 
 
 # ── substitute_placeholders ────────────────────────────────────────────────
@@ -200,6 +295,13 @@ def test_button_with_too_long_url_after_substitution_is_skipped(caplog: pytest.L
     caplog.set_level(logging.WARNING, logger="services.stream_buttons")
     assert built("Название | https://a.b/?q={title}", {**VALUES, "title": "я" * 300}) == []
     assert "ссылка длиннее 255" in caplog.records[0].getMessage()
+
+
+def test_button_left_without_host_after_substitution_is_skipped(caplog: pytest.LogCaptureFixture) -> None:
+    """Пустое значение плейсхолдера оставило «https://» без хоста — Telegram не примет."""
+    caplog.set_level(logging.WARNING, logger="services.stream_buttons")
+    assert built("Канал | https://{category}", {**VALUES, "category": ""}) == []
+    assert "в ссылке не заполнен адрес" in caplog.records[0].getMessage()
 
 
 def test_button_without_a_value_for_placeholder_is_skipped(caplog: pytest.LogCaptureFixture) -> None:

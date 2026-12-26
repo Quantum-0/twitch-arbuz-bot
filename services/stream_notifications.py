@@ -88,12 +88,15 @@ def render_stream_restart_message(tg: TelegramSettings, streamer: str, link: str
         return _STREAM_RESTART_TEXT
 
 
-def render_stream_online_message(tg: TelegramSettings, streamer: str, title: str, category: str, link: str) -> str:
+def render_stream_online_message(
+    tg: TelegramSettings, streamer: str, title: str, category: str, link: str, login: str = ""
+) -> str:
     """Сформировать текст уведомления о начале стрима.
 
     Если задан ``stream_message_template`` — использует его с плейсхолдерами
-    ``{streamer}``, ``{title}``, ``{category}``, ``{link}``. При ошибке
-    форматирования (неизвестный плейсхолдер) — fallback на дефолтный текст.
+    ``{streamer}``, ``{title}``, ``{category}``, ``{link}`` и ``{login}`` (ник латиницей;
+    его же можно писать в кнопках — без него шаблон с ``{login}`` падал бы на дефолт).
+    При ошибке форматирования (неизвестный плейсхолдер) — fallback на дефолтный текст.
     """
     default = f"🔴 {streamer} начинает стрим!"
     template = tg.stream_message_template
@@ -107,7 +110,7 @@ def render_stream_online_message(tg: TelegramSettings, streamer: str, title: str
         lines.append(link)
         return "\n".join(lines)
     try:
-        return template.format(streamer=streamer, title=title, category=category, link=link)
+        return template.format(streamer=streamer, title=title, category=category, link=link, login=login)
     except (KeyError, IndexError, ValueError):
         logger.warning(
             "Ошибка форматирования шаблона stream_message_template, используем дефолт. template=%r",
@@ -211,7 +214,8 @@ class StreamNotificationsService:
             return
 
         channel_name = payload.event.broadcaster_user_name
-        stream_url = f"https://twitch.tv/{payload.event.broadcaster_user_login}"
+        channel_login = payload.event.broadcaster_user_login
+        stream_url = f"https://twitch.tv/{channel_login}"
 
         # Быстрый перезапуск (< W после stream.offline): отменяем подтверждение окончания.
         if await self._cancel_deferred_stream_offline(user.id):
@@ -222,13 +226,13 @@ class StreamNotificationsService:
         # stream.online v1 не содержит title/категорию — подтягиваем через Get Streams.
         title, category = await self._fetch_stream_meta(user)
 
-        message_text = render_stream_online_message(tg, channel_name, title, category, stream_url)
+        message_text = render_stream_online_message(tg, channel_name, title, category, stream_url, login=channel_login)
         # Кнопки-ссылки под постом: список стримера с подставленными значениями, по умолчанию «Смотреть».
         buttons = build_stream_buttons(
             tg.stream_buttons,
             {
                 "streamer": channel_name,
-                "login": payload.event.broadcaster_user_login,
+                "login": channel_login,
                 "title": title,
                 "category": category,
                 "link": stream_url,

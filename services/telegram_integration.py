@@ -16,6 +16,7 @@
 """
 
 import logging
+import re
 from datetime import UTC, datetime
 from typing import Any
 
@@ -26,6 +27,17 @@ from schemas.telegram import SendResult
 from services.clips_ledger import ClipsLedgerService, delivery_id_from_request_id
 
 logger = logging.getLogger(__name__)
+
+# Telegram цитирует отклонённый URL кнопки в тексте ошибки, а в ссылке стримера бывает
+# токен личного кабинета: в лог текст ошибки попадает без адресов.
+_URL_IN_TEXT_RE = re.compile(r"""(?:https?|tg)://[^\s"']+""")
+
+
+def _error_without_urls(error: str | None) -> str | None:
+    if error is None:
+        return None
+    return _URL_IN_TEXT_RE.sub("<url>", error)
+
 
 # Маппинг scope → (chat_id, chat_type, chat_title, connected_at) для очистки привязки.
 _SCOPE_COLUMNS = {
@@ -250,7 +262,7 @@ async def handle_telegram_result(payload: dict[str, Any], db_session_factory) ->
             logger.warning(
                 "telegram/result: отправка не удалась: request_id=%s error=%s",
                 result.request_id,
-                result.error,
+                _error_without_urls(result.error),
             )
         return
 
@@ -258,7 +270,7 @@ async def handle_telegram_result(payload: dict[str, Any], db_session_factory) ->
         logger.warning(
             "telegram/result: отправка не удалась: request_id=%s error=%s",
             result.request_id,
-            result.error,
+            _error_without_urls(result.error),
         )
         return
 

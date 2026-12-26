@@ -194,6 +194,24 @@ async def test_result_non_stream_failure_logged(db_session, test_user, caplog):
     assert any("sticker:1:2" in record.getMessage() for record in caplog.records)
 
 
+async def test_result_failure_log_hides_button_url(db_session, test_user, caplog):
+    """Telegram цитирует отклонённый URL кнопки в тексте ошибки, а в ссылке стримера бывает
+    токен личного кабинета — в лог она не попадает."""
+    await add_tg_settings(db_session, test_user.id)
+    payload = {
+        "request_id": f"stream_online:{test_user.id}",
+        "success": False,
+        "error": 'Bad Request: inline keyboard button URL "https://donate.example/u?token=secret1" is invalid',
+    }
+
+    with caplog.at_level("WARNING", logger="services.telegram_integration"):
+        await handle_telegram_result(payload, lambda: SessionCtx(db_session))
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("stream_online" in message and "<url>" in message for message in messages)
+    assert all("secret1" not in message for message in messages)
+
+
 async def test_result_clip_delivery_applied_to_ledger(db_session, test_user):
     """Результат клипа (request_id = clip:<id строки>) применяется к журналу доставок."""
     from datetime import UTC, datetime

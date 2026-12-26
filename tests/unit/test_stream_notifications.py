@@ -217,6 +217,14 @@ def test_render_online_invalid_placeholder_falls_back_to_default():
     assert "L" in text
 
 
+def test_render_online_template_accepts_login():
+    """``{login}`` можно писать и в шаблоне поста — раньше такой шаблон молча падал на дефолт."""
+    tg = make_tg(stream_message_template="{streamer} на twitch.tv/{login}")
+    assert render_stream_online_message(tg, "Quantum075", "T", "C", "L", login="quantum075") == (
+        "Quantum075 на twitch.tv/quantum075"
+    )
+
+
 def test_render_offline_default_text():
     assert render_stream_offline_message(make_tg(), "q", "https://twitch.tv/q") == _STREAM_OFFLINE_TEXT
 
@@ -292,6 +300,34 @@ async def test_online_custom_buttons_published(fake_container):
         {"text": "Поддержать", "url": "https://boosty.to/q"},
         {"text": "Категория", "url": "https://twitch.tv/quantum075"},
     ]
+
+
+async def test_online_buttons_get_every_placeholder(fake_container):
+    """Каждый плейсхолдер подставляется своим значением; отображаемое имя и ник нарочно
+    разные — перепутать их было бы заметно."""
+    user = make_user(make_tg(stream_buttons="{streamer} | https://twitch.tv/{login}\n{title} · {category} | {link}"))
+    stream = SimpleNamespace(title="Тестовый_стрим", game_name="Just_Chatting")
+    service, _ = make_service(user, twitch=FakeTwitch(streams={user: stream}))
+    mqtt = service._telegram._mqtt
+
+    async with fire_and_forget_scope():
+        await service.handle_stream_online(online_payload())
+
+    assert mqtt.published[0][1]["inline_buttons"] == [
+        {"text": "Quantum075", "url": "https://twitch.tv/quantum075"},
+        {"text": "Тестовый_стрим · Just_Chatting", "url": "https://twitch.tv/quantum075"},
+    ]
+
+
+async def test_online_template_with_login_is_rendered(fake_container):
+    user = make_user(make_tg(stream_message_template="Эфир: twitch.tv/{login}"))
+    service, _ = make_service(user)
+    mqtt = service._telegram._mqtt
+
+    async with fire_and_forget_scope():
+        await service.handle_stream_online(online_payload())
+
+    assert mqtt.published[0][1]["message_text"] == "Эфир: twitch.tv/quantum075"
 
 
 async def test_online_empty_buttons_send_post_without_keyboard(fake_container):

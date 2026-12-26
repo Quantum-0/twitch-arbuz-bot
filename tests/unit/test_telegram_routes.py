@@ -214,7 +214,17 @@ class TestUpdateSettings:
         body = (await client.get("/api/user/telegram/settings")).json()
         assert body["stream_buttons"] == ""
 
-    @pytest.mark.parametrize("raw", ["Смотреть", "Текст | ftp://a.b", "Чат | {nope}", "\nСмотреть"])
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "Смотреть",
+            "Текст | ftp://a.b",
+            "Чат | {nope}",
+            "\nСмотреть",
+            "Сайт | https://",  # без хоста: Telegram не принял бы кнопку
+            "Кнопка | https://a.b/\x00",  # NUL не хранит PostgreSQL — раньше было 500
+        ],
+    )
     async def test_stream_buttons_invalid_400_saves_nothing(
         self, client, user_auth_mock, db_session, test_user, twitch_fake, raw
     ):
@@ -228,8 +238,29 @@ class TestUpdateSettings:
             )
         assert resp.status_code == 400
         assert resp.json()["title"] == "Ошибка"
-        assert resp.json()["message"].startswith("Кнопки не сохранены. Строка")
+        # Шаблоны приходят в том же запросе — в тексте сказано, что не сохранилось ничего.
+        assert resp.json()["message"].startswith("Ничего не сохранено. Ошибка в списке кнопок: Строка")
         tg = await get_tg(db_session, test_user)
+        assert tg.stream_buttons is None
+        assert tg.stream_message_template == "Старый шаблон"
+
+    async def test_stream_buttons_lone_surrogate_is_400(
+        self, client, user_auth_mock, db_session, test_user, twitch_fake
+    ):
+        """JSON-escape «\\ud800» приходит одиноким суррогатом: он не кодируется в UTF-16 и не хранится
+        в PostgreSQL — раньше здесь было 500, теперь та же понятная ошибка 400."""
+        await make_tg_settings(db_session, test_user, stream_message_template="Старый шаблон")
+        route = tg_routes.update_telegram_settings
+        with provide_overrides(route, {"twitch": twitch_fake}):
+            resp = await client.post(
+                "/api/user/telegram/settings",
+                content='{"stream_buttons": "Кнопка | https://a.b/\\ud800", "stream_message_template": "Новый шаблон"}',
+                headers={"Content-Type": "application/json"},
+            )
+        assert resp.status_code == 400
+        assert resp.json()["message"].startswith("Ничего не сохранено. Ошибка в списке кнопок: Строка 1:")
+        tg = await get_tg(db_session, test_user)
+        assert tg is not None
         assert tg.stream_buttons is None
         assert tg.stream_message_template == "Старый шаблон"
 

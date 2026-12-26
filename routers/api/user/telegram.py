@@ -42,6 +42,8 @@ def _prepare_stream_buttons(data: TelegramSettingsUpdateSchema) -> str | None:
     """Проверить список кнопок из запроса; текст ошибки для 400 или None.
 
     Поле из одних пробелов заменяется на ``""`` — то же, что пустое поле: пост без кнопок.
+    Шаблоны текста приходят в том же запросе, что и кнопки, поэтому в ошибке говорится,
+    что не сохранилось ничего.
     """
     raw = data.stream_buttons
     if raw is None:
@@ -52,7 +54,7 @@ def _prepare_stream_buttons(data: TelegramSettingsUpdateSchema) -> str | None:
     try:
         parse_stream_buttons(raw)
     except StreamButtonsError as exc:
-        return f"Кнопки не сохранены. {exc}."
+        return f"Ничего не сохранено. Ошибка в списке кнопок: {exc}."
     return None
 
 

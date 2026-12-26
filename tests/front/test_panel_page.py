@@ -8,6 +8,7 @@
 import json
 from collections import Counter
 
+import pytest
 from playwright.async_api import Page
 
 from tests.front import api_mocks
@@ -442,11 +443,88 @@ async def test_telegram_stream_buttons_default_list_and_save(front_page: Page, f
         "Смотреть | {link}\n\nПоддержать | https://boosty.to/q"
     )
 
-    # После сохранения список снова «нетронутый»: автосохранение тумблера его не шлёт.
+    # После сохранения список снова «нетронутый»: автосохранение тумблера его не шлёт…
     await page.locator("#tg-stream-notif-toggle").click()
     await page.wait_for_timeout(300)
     assert len(tg_posts()) == 3
     assert "stream_buttons" not in (tg_posts()[2].body or "")
+    # …и повторное «Сохранить шаблон» без изменений — тоже.
+    await page.locator("#tg-save-templates-btn").click()
+    await page.wait_for_timeout(150)
+    assert len(tg_posts()) == 4
+    assert "stream_buttons" not in (tg_posts()[3].body or "")
+
+
+async def test_telegram_stream_buttons_preview_substitutes_and_flags_broken(
+    front_page: Page, front_server_url: str
+) -> None:
+    """Предпросмотр показывает кнопки с подставленными значениями; кнопка, ссылка которой
+    сломается на реальном значении ({category} с пробелом), помечена и посчитана пропущенной."""
+    page = front_page
+    await _open(page, front_server_url, "/panel/telegram")
+    field = page.locator("#tg-stream-buttons")
+    await _wait_stream_buttons(page)
+    status = page.locator("#tg-stream-buttons-status")
+    pills = page.locator("#tg-stream-buttons-preview .tg-button-pill")
+    broken = page.locator("#tg-stream-buttons-preview .tg-button-pill-broken")
+
+    # BOM в начале строки и NEL в конце срезаются — тем же набором, что и в API.
+    await field.fill("\ufeffСмотреть | https://a.b\x85")
+    assert "Кнопок: 1 из 8" in (await status.text_content() or "")
+    assert await pills.all_text_contents() == ["Смотреть"]
+
+    await field.fill(
+        "Смотреть | {link}\n"
+        "Стрим «{title}» | {link}\n"
+        "Категория | https://twitch.tv/directory/game/{category}\n"
+        "Чат | https://t.me/{login}"
+    )
+    assert await pills.all_text_contents() == ["Смотреть", "Стрим «Название стрима»", "Категория", "Чат"]
+    assert await broken.all_text_contents() == ["Категория"]
+    assert "Кнопок: 4 из 8, 1 будет пропущена после подстановки" in (await status.text_content() or "")
+    # Ник и ссылка — реальные, из конфига страницы; у помеченной кнопки — объяснение в подсказке.
+    assert await pills.nth(0).get_attribute("title") == "https://twitch.tv/mock_user"
+    assert await pills.nth(3).get_attribute("title") == "https://t.me/mock_user"
+    broken_title = await broken.nth(0).get_attribute("title")
+    assert broken_title is not None
+    assert broken_title.startswith("Будет пропущена: в ссылке после подстановки пробелы.")
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ("\n\nСмотреть", "Строка 3: ожидается «Текст | ссылка»"),
+        ("Текст | https://a.b | ещё", "Строка 1: ожидается «Текст | ссылка»"),
+        ("| https://a.b", "Строка 1: не заполнен текст кнопки"),
+        ("Текст |", "Строка 1: не заполнена ссылка"),
+        ("Текст | ftp://a.b", "Строка 1: ссылка должна начинаться с http:// или https:// или tg://"),
+        ("Сайт | https://", "Строка 1: в ссылке не заполнен адрес после https://"),
+        ("Телега | tg://", "Строка 1: в ссылке не заполнен адрес после tg://"),
+        ("Сайт | https://a.b/путь с пробелом", "Строка 1: в ссылке не должно быть пробелов"),
+        (
+            "Смотреть {nope} | https://a.b",
+            "Строка 1: неизвестный плейсхолдер {nope} — доступны {streamer}, {login}, {title}, {category}, {link}",
+        ),
+        ("а" * 65 + " | https://a.b", "Строка 1: текст кнопки длиннее 64 символов"),
+        ("Текст | https://a.b/" + "x" * 244, "Строка 1: ссылка длиннее 255 символов"),
+        ("Кноп\x0bка | https://a.b", "Строка 1: в тексте кнопки есть управляющий символ"),
+        ("Сайт | https://a.b/\ufeffx", "Строка 1: в ссылке есть невидимый или управляющий символ"),
+    ],
+)
+async def test_telegram_stream_buttons_errors_match_the_api(
+    front_page: Page, front_server_url: str, value: str, message: str
+) -> None:
+    """Панель повторяет правила API: те же случаи, что и в tests/unit/test_stream_buttons.py,
+    дают тот же текст с тем же номером строки."""
+    page = front_page
+    await _open(page, front_server_url, "/panel/telegram")
+    await _wait_stream_buttons(page)
+
+    await page.locator("#tg-stream-buttons").fill(value)
+
+    status = page.locator("#tg-stream-buttons-status")
+    assert message in (await status.text_content() or "")
+    assert "error" in ((await status.get_attribute("class")) or "")
 
 
 async def test_telegram_stream_buttons_invalid_line_shown_while_typing(front_page: Page, front_server_url: str) -> None:
@@ -473,7 +551,7 @@ async def test_telegram_stream_buttons_invalid_line_shown_while_typing(front_pag
 async def test_telegram_stream_buttons_server_error_is_shown(front_page: Page, front_server_url: str) -> None:
     """API отказал (400): текст ошибки — в тосте, список не считается сохранённым и уйдёт снова."""
     page = front_page
-    message = "Кнопки не сохранены. Строка 2: ожидается «Текст | ссылка»."
+    message = "Ничего не сохранено. Ошибка в списке кнопок: Строка 2: ожидается «Текст | ссылка»."
     expect_console_error(page, "400")
     overrides = {("POST", "/api/user/telegram/settings"): (400, {"title": "Ошибка", "message": message})}
     calls = await _open(page, front_server_url, "/panel/telegram", overrides)
