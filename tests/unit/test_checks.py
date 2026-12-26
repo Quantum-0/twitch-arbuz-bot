@@ -507,6 +507,9 @@ class TestTelegram:
             stream_chat_id="-1",
             stream_chat_title="T",
             stream_notification_enabled=True,
+            last_stream_message_id="m-1",
+            last_stream_offline_message_id="m-2",
+            last_stream_meta={"streamer": "Q", "title": "Тестовый стрим", "started_at": "2026-12-26T15:00:00+00:00"},
             clips_chat_id="-2",
             clips_enabled=True,
             stickers_chat_id="-3",
@@ -518,6 +521,9 @@ class TestTelegram:
         checks_mod._reset_scope_binding(tg, "stream")
         assert tg.stream_chat_id is None
         assert tg.stream_notification_enabled is False
+        assert tg.last_stream_message_id is None
+        assert tg.last_stream_offline_message_id is None
+        assert tg.last_stream_meta is None  # данные стрима сбрасываются вместе с message_id поста
         assert tg.clips_chat_id == "-2"  # другие scope не тронуты
 
         checks_mod._reset_scope_binding(tg, "clips")

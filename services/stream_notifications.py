@@ -66,6 +66,10 @@ _DEFERRED_OFFLINE_JOB_PREFIX = "stream_offline_deferred"
 # с интервалом _DEFERRED_OFFLINE_RETRY_MINUTES.
 _DEFERRED_OFFLINE_MAX_ATTEMPTS = 3
 _DEFERRED_OFFLINE_RETRY_MINUTES = 2
+# Чем отвечает str.format на шаблоне стримера, который не годится: неизвестное поле,
+# обращение по индексу или атрибуту ({title[a]}, {title.upper()}), неверная спецификация.
+# Это ошибка шаблона: текст уходит дефолтный, а не теряется вместе с постом.
+_TEMPLATE_FORMAT_ERRORS = (AttributeError, IndexError, KeyError, TypeError, ValueError)
 
 
 def _task_wrapper(func):
@@ -87,7 +91,7 @@ def render_stream_restart_message(tg: TelegramSettings, streamer: str, link: str
         return _STREAM_RESTART_TEXT
     try:
         return template.format(streamer=streamer, link=link)
-    except (KeyError, IndexError, ValueError):
+    except _TEMPLATE_FORMAT_ERRORS:
         logger.warning(
             "Ошибка форматирования шаблона stream_restart_message_template, использую дефолт. template=%r",
             template,
@@ -118,7 +122,7 @@ def render_stream_online_message(
         return "\n".join(lines)
     try:
         return template.format(streamer=streamer, title=title, category=category, link=link, login=login)
-    except (KeyError, IndexError, ValueError):
+    except _TEMPLATE_FORMAT_ERRORS:
         logger.warning(
             "Ошибка форматирования шаблона stream_message_template, используем дефолт. template=%r",
             template,
@@ -229,7 +233,7 @@ def render_stream_offline_message(tg: TelegramSettings, values: Mapping[str, str
         return DEFAULT_STREAM_OFFLINE_TEMPLATE.format(**values)
     try:
         return template.format(**values)
-    except (KeyError, IndexError, ValueError):
+    except _TEMPLATE_FORMAT_ERRORS:
         logger.warning(
             "Ошибка форматирования шаблона stream_offline_message_template, использую дефолт. template=%r",
             template,
@@ -533,17 +537,29 @@ class StreamNotificationsService:
             )
             await db.commit()
 
-    async def _clear_online_message_id(self, user_id: int) -> None:
+    async def _clear_online_message_id(self, user_id: int, *, stream_meta: Mapping[str, Any] | None = None) -> None:
         """Обнулить ``last_stream_message_id`` и данные стрима (``last_stream_meta``).
 
         ``last_stream_offline_message_id`` не трогаем: его записывает колбэк
         ``handle_telegram_result`` по результату доставки «Завершён», и общая
         очистка могла бы затереть его (race publish → cleanup → callback).
+
+        ``stream_meta`` — данные стрима, которые джоба прочитала в начале работы. Очистка
+        условная, по времени старта в них: если за время джобы начался новый стрим и успел
+        записать свои данные (перезапуск на границе окна W), они остаются — иначе конец
+        нового стрима остался бы без названия и длительности.
         """
+        read_start = stream_meta.get("started_at") if isinstance(stream_meta, dict) else None
         async with self._db_session_factory() as db:
             await db.execute(
                 sa.update(TelegramSettings)
-                .where(TelegramSettings.user_id == user_id)
+                .where(
+                    TelegramSettings.user_id == user_id,
+                    # NULL IS NOT DISTINCT FROM NULL: без данных стрима чистим, пока их не появилось.
+                    TelegramSettings.last_stream_meta["started_at"].astext.is_not_distinct_from(
+                        str(read_start) if read_start is not None else None
+                    ),
+                )
                 .values(last_stream_message_id=None, last_stream_meta=None)
             )
             await db.commit()
@@ -686,10 +702,11 @@ async def process_deferred_stream_offline(user_id: int, attempt: int = 1, offlin
         )
         return
 
-    # Данные стрима (last_stream_meta) читаются внутри — до того как очистятся вместе с online-id.
+    # Данные стрима (last_stream_meta) читаются внутри — до того как очистятся вместе с online-id;
+    # очистка условная: данные стрима, начавшегося уже во время джобы, не трогаются.
     await service._apply_stream_offline_behavior(user, tg, _parse_offline_at(offline_at))  # noqa: SLF001
     # Чистим только online-id (и данные стрима): offline-id заполняет колбэк доставки «Завершён».
-    await service._clear_online_message_id(user_id)  # noqa: SLF001
+    await service._clear_online_message_id(user_id, stream_meta=tg.last_stream_meta)  # noqa: SLF001
     logger.info(
         "stream_offline_deferred: user_id=%s — окончание подтверждено, применён behavior=%s",
         user_id,

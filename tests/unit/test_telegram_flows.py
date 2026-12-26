@@ -13,6 +13,8 @@ import pytest
 import sqlalchemy as sa
 
 from database.models import TelegramSettings, User
+from services.stream_notifications import StreamNotificationsService
+from services.telegram_gateway import TelegramGateway
 from services.telegram_integration import (
     _ensure_stream_subscriptions,
     _reconcile_user_subs,
@@ -452,6 +454,63 @@ async def test_clear_binding_by_chat_id_stream(db_session, test_user, twitch_con
     assert tg.tg_to_twitch_enabled is False
     twitch_container.unsubscribe_stream_online.assert_awaited_once()
     twitch_container.unsubscribe_stream_offline.assert_awaited_once()
+
+
+def _stream_service(db_session) -> StreamNotificationsService:
+    return StreamNotificationsService(
+        twitch=None, db_session_factory=lambda: SessionCtx(db_session), telegram=TelegramGateway(None)
+    )
+
+
+async def _store_stream_meta(db_session, user_id, meta) -> None:
+    await db_session.execute(
+        sa.update(TelegramSettings).where(TelegramSettings.user_id == user_id).values(last_stream_meta=meta)
+    )
+
+
+async def test_clear_online_message_id_keeps_data_of_a_newer_stream(db_session, test_user):
+    """Очистка после окончания условная, по времени старта прочитанного стрима: если за время
+    джобы начался новый стрим и записал свои данные (перезапуск на границе окна), они остаются —
+    иначе конец нового стрима остался бы без названия и длительности."""
+    first = {"streamer": "Q", "title": "Первый стрим", "started_at": "2026-12-26T15:00:00+00:00"}
+    second = {"streamer": "Q", "title": "Второй стрим", "started_at": "2026-12-26T16:00:00+00:00"}
+    await add_tg_settings(
+        db_session, test_user.id, stream_chat_id="100", last_stream_message_id="55", last_stream_meta=first
+    )
+    service = _stream_service(db_session)
+
+    # Джоба прочитала данные первого стрима, а в базе уже второй.
+    await _store_stream_meta(db_session, test_user.id, second)
+    await service._clear_online_message_id(test_user.id, stream_meta=first)
+    tg = await fetch_tg(db_session, test_user.id)
+    assert tg.last_stream_meta == second
+    assert tg.last_stream_message_id == "55"
+
+    # Данные своего стрима чистятся вместе с message_id; offline-id не трогается.
+    await service._clear_online_message_id(test_user.id, stream_meta=second)
+    tg = await fetch_tg(db_session, test_user.id)
+    assert tg.last_stream_meta is None
+    assert tg.last_stream_message_id is None
+    assert tg.last_stream_offline_message_id is None
+
+
+async def test_clear_online_message_id_without_stream_data(db_session, test_user):
+    """Данных стрима не было: message_id чистится, пока данные не появились; появившиеся за время
+    джобы — не трогаются."""
+    second = {"streamer": "Q", "title": "Второй стрим", "started_at": "2026-12-26T16:00:00+00:00"}
+    await add_tg_settings(db_session, test_user.id, stream_chat_id="100", last_stream_message_id="55")
+    service = _stream_service(db_session)
+
+    await _store_stream_meta(db_session, test_user.id, second)
+    await service._clear_online_message_id(test_user.id, stream_meta=None)
+    tg = await fetch_tg(db_session, test_user.id)
+    assert tg.last_stream_meta == second
+    assert tg.last_stream_message_id == "55"
+
+    await _store_stream_meta(db_session, test_user.id, None)
+    await service._clear_online_message_id(test_user.id, stream_meta=None)
+    tg = await fetch_tg(db_session, test_user.id)
+    assert tg.last_stream_message_id is None
 
 
 async def test_clear_binding_clips_disables_clips(db_session, test_user, twitch_container):

@@ -3,6 +3,7 @@
 """Юнит-тесты StreamNotificationsService: шаблоны, перезапуск стрима, отложенное окончание."""
 
 import asyncio
+import html
 import json
 import logging
 import re
@@ -33,6 +34,7 @@ from services.stream_notifications import (
 )
 from services.telegram_gateway import TelegramGateway
 from tests.unit.fixtures.fake_redis import FakeRedis
+from utils.observability import spawn_logged_task
 
 USER_ID = 7
 
@@ -216,15 +218,35 @@ async def fire_and_forget_scope():
     Session-loop общий для всех тестов (conftest), и в нём могут жить фоновые
     задачи от предыдущих файлов — ждём только задачи, появившиеся после входа
     в блок, иначе зависнем на «чужой» бесконечной задаче.
+
+    Упавшая задача роняет тест: хендлеры fire-and-forget, и без этого падение
+    видно только в логе (``spawn_logged_task``), а тест проходит.
     """
     me = asyncio.current_task()
     before = {t for t in asyncio.all_tasks() if t is not me}
     yield
+    created: list[asyncio.Task] = []
     for _ in range(50):
         pending = [t for t in asyncio.all_tasks() if t is not me and t not in before and not t.done()]
+        created.extend(task for task in pending if task not in created)
         if not pending:
-            return
+            break
         await asyncio.gather(*pending, return_exceptions=True)
+    failures = [error for task in created if task.done() and not task.cancelled() and (error := task.exception())]
+    if failures:
+        raise failures[0]
+
+
+async def test_fire_and_forget_scope_fails_the_test_when_the_task_crashes(caplog):
+    """Самопроверка хелпера: упавшая фоновая задача роняет тест, а не глотается."""
+    caplog.set_level(logging.ERROR, logger="utils.observability")
+
+    async def crash() -> None:
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        async with fire_and_forget_scope():
+            spawn_logged_task(crash())
 
 
 # ----------------------------------------------------------------------
@@ -263,13 +285,24 @@ def test_render_online_template_accepts_login():
 
 
 def test_panel_shows_the_same_default_offline_text():
-    """Панель показывает в поле тот же текст, что уйдёт в Telegram при пустом шаблоне."""
-    panel_js = Path(__file__).resolve().parents[2] / "static" / "js" / "panel-telegram.js"
+    """Панель показывает тот же текст, что уйдёт в Telegram при пустом шаблоне: и JS-константа,
+    и placeholder в шаблоне страницы."""
+    panel_dir = Path(__file__).resolve().parents[2]
     match = re.search(
-        r"^const TG_DEFAULT_OFFLINE_TEMPLATE = (.+);$", panel_js.read_text(encoding="utf-8"), re.MULTILINE
+        r"^const TG_DEFAULT_OFFLINE_TEMPLATE = (.+);$",
+        (panel_dir / "static" / "js" / "panel-telegram.js").read_text(encoding="utf-8"),
+        re.MULTILINE,
     )
     assert match is not None
     assert json.loads(match.group(1)) == DEFAULT_STREAM_OFFLINE_TEMPLATE
+
+    placeholder = re.search(
+        r'id="tg-offline-template"[^>]*placeholder="([^"]*)"',
+        (panel_dir / "templates" / "panel" / "telegram.html").read_text(encoding="utf-8"),
+        re.DOTALL,
+    )
+    assert placeholder is not None
+    assert html.unescape(placeholder.group(1)) == DEFAULT_STREAM_OFFLINE_TEMPLATE
 
 
 def test_render_offline_default_text():
@@ -289,7 +322,70 @@ def test_render_offline_custom_and_invalid_template():
     assert render_stream_offline_message(broken, values) == DEFAULT_STREAM_OFFLINE_TEMPLATE.format(**values)
 
 
-def test_offline_values_without_meta_fall_back_to_login_and_dash():
+@pytest.mark.parametrize("template", ["{title.upper()}", "{title[a]}", "{nope}", "{", "{title:{length}}"])
+def test_bad_offline_template_falls_back_instead_of_crashing(template):
+    """Шаблон стримера может быть каким угодно: обращение к атрибуту или по строковому
+    индексу, неизвестное поле, одиночная скобка. Всё это — дефолтный текст, а не упавшая
+    джоба окончаний (тогда пост о начале остался бы навсегда)."""
+    values = offline_values(make_tg(last_stream_meta=META))
+    tg = make_tg(stream_offline_message_template=template, last_stream_meta=META)
+
+    assert render_stream_offline_message(tg, values) == DEFAULT_STREAM_OFFLINE_TEMPLATE.format(**values)
+
+
+@pytest.mark.parametrize("template", ["{title.upper()}", "{title[a]}"])
+def test_bad_start_and_restart_templates_fall_back_instead_of_crashing(template):
+    """То же для шаблонов поста о начале и перезапуска — там теряется сам пост."""
+    online = render_stream_online_message(make_tg(stream_message_template=template), "Q", "T", "C", "L")
+
+    assert online.startswith("🔴 Q начинает стрим!")
+    assert (
+        render_stream_restart_message(make_tg(stream_restart_message_template=template), "Q", "L")
+        == _STREAM_RESTART_TEXT
+    )
+
+
+async def test_deferred_job_survives_a_bad_template(fake_container):
+    """Джоба окончаний не падает на шаблоне с обращением к атрибуту: уходит дефолтный текст
+    с данными стрима, и джоба доходит до очистки."""
+    user = make_user(
+        make_tg(
+            stream_offline_behavior="message",
+            stream_offline_message_template="{title.upper()}",
+            last_stream_meta=META,
+        )
+    )
+    service, session = make_service(user, twitch=FakeTwitch(streams={}))
+    _wire_service(fake_container, service)
+
+    await process_deferred_stream_offline(USER_ID, offline_at=OFFLINE_AT.isoformat())
+
+    topic, payload = service._telegram._mqtt.published[0]
+    assert topic == "telegram/send_message"
+    assert payload["message_text"] == END_TEXT
+    assert len(session.statements) == 2  # select + очистка
+
+
+async def test_deferred_clears_stream_data_only_after_the_action(fake_container):
+    """Порядок «действие → очистка»: данные стрима и message_id поста нужны самому действию.
+    Очистка условная — по времени старта стрима, который прочитала джоба."""
+    user = make_user(make_tg(stream_offline_behavior="edit", last_stream_meta=META))
+    service, session = make_service(user, twitch=FakeTwitch(streams={}))
+    _wire_service(fake_container, service)
+    statements_when_published: list[int] = []
+    original_publish = service._telegram._mqtt.publish
+
+    async def publishing(topic, payload, *, qos=0):
+        statements_when_published.append(len(session.statements))
+        return await original_publish(topic, payload, qos=qos)
+
+    service._telegram._mqtt.publish = publishing
+
+    await process_deferred_stream_offline(USER_ID, offline_at=OFFLINE_AT.isoformat())
+
+    assert statements_when_published == [1]  # в момент команды выполнен только select
+    assert len(session.statements) == 2  # затем — очистка
+    assert META["started_at"] in session.statements[1].compile().params.values()
     """Поста о начале не было (стрим шёл до включения уведомлений): вместо названия — ник
     стримера, длительность неизвестна."""
     assert offline_values(make_tg()) == {
