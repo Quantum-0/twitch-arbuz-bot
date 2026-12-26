@@ -38,23 +38,30 @@ router = APIRouter(prefix="/telegram", tags=["Telegram"])
 _THUMBNAIL_SIZES = {ClipDeliveryKind.CLIP: (260, 147), ClipDeliveryKind.HIGHLIGHT: (320, 180)}
 
 
-def _prepare_stream_buttons(data: TelegramSettingsUpdateSchema) -> str | None:
-    """Проверить список кнопок из запроса; текст ошибки для 400 или None.
+# Поля-списки кнопок и то, как они названы в тексте ошибки 400: списки приходят в одном
+# запросе с шаблонами, поэтому при ошибке не сохраняется ничего.
+_BUTTON_LISTS = (
+    ("stream_buttons", "в списке кнопок"),
+    ("stream_offline_buttons", "в списке кнопок об окончании"),
+)
+
+
+def _prepare_button_lists(data: TelegramSettingsUpdateSchema) -> str | None:
+    """Проверить списки кнопок из запроса; текст ошибки для 400 или None.
 
     Поле из одних пробелов заменяется на ``""`` — то же, что пустое поле: пост без кнопок.
-    Шаблоны текста приходят в том же запросе, что и кнопки, поэтому в ошибке говорится,
-    что не сохранилось ничего.
     """
-    raw = data.stream_buttons
-    if raw is None:
-        return None
-    if not raw.strip():
-        data.stream_buttons = ""
-        return None
-    try:
-        parse_stream_buttons(raw)
-    except StreamButtonsError as exc:
-        return f"Ничего не сохранено. Ошибка в списке кнопок: {exc}."
+    for field, label in _BUTTON_LISTS:
+        raw = getattr(data, field)
+        if raw is None:
+            continue
+        if not raw.strip():
+            setattr(data, field, "")
+            continue
+        try:
+            parse_stream_buttons(raw)
+        except StreamButtonsError as exc:
+            return f"Ничего не сохранено. Ошибка {label}: {exc}."
     return None
 
 
@@ -82,6 +89,7 @@ async def get_telegram_settings_endpoint(
         stream_buttons=tg.stream_buttons,
         stream_link_preview_enabled=tg.stream_link_preview_enabled,
         stream_offline_message_template=tg.stream_offline_message_template,
+        stream_offline_buttons=tg.stream_offline_buttons,
         stream_restart_behavior=tg.stream_restart_behavior,
         stream_restart_message_template=tg.stream_restart_message_template,
         clips_enabled=tg.clips_enabled,
@@ -113,10 +121,10 @@ async def update_telegram_settings(
       созданы автоматически при подключении чата (см. ``handle_chat_connected``)
       или при следующем логине (см. ``login_callback_task``).
     При выключении — отписывается от EventSub.
-    Список кнопок ``stream_buttons`` проверяется до любых записей: неверная строка — 400
-    с номером строки, и ничего из запроса не сохраняется.
+    Списки кнопок (``stream_buttons``, ``stream_offline_buttons``) проверяются до любых
+    записей: неверная строка — 400 с номером строки, и ничего из запроса не сохраняется.
     """
-    if (error := _prepare_stream_buttons(data)) is not None:
+    if (error := _prepare_button_lists(data)) is not None:
         return JSONResponse({"title": "Ошибка", "message": error}, 400)
 
     tg = await ensure_telegram_settings(db, user)

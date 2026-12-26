@@ -10,17 +10,21 @@
  *
  * Тумблеры — q0ui-switch, радио и шаблоны — нативные элементы.
  *
- * Кнопки под постом о начале стрима (поле-список «Текст | ссылка») идут в запрос только
- * кнопкой «Сохранить шаблон» и только если поле меняли: тумблеры и радио не должны
- * срываться из-за недописанного черновика списка.
+ * Кнопки под постом о начале стрима и под сообщением об окончании — поля-списки
+ * «Текст | ссылка»; они идут в запрос только кнопкой «Сохранить шаблоны и кнопки» и только
+ * если поле меняли: тумблеры и радио не должны срываться из-за недописанного черновика списка.
  */
 
 const TG_DEFAULT_TEMPLATE = "🔴 {streamer} начинает стрим!\n{title}\n{category}\n\n{link}";
-const TG_DEFAULT_OFFLINE_TEMPLATE = "⚪️ Стрим завершён.";
+// Дефолты шаблонов и списков повторяют Python (services/stream_notifications.py,
+// services/stream_buttons.py) — свереняется unit-тестами: панель не должна показывать
+// один текст, когда в Telegram уйдёт другой.
+const TG_DEFAULT_OFFLINE_TEMPLATE = "Стрим {title} завершён.\nДлительность: {length}.";
 const TG_DEFAULT_RESTART_TEMPLATE = "🟠 Стрим упал, но был перезапущен.";
-// Кнопки под постом о начале стрима: правила те же, что в services/stream_buttons.py —
+// Кнопки под постами о стриме: правила те же, что в services/stream_buttons.py —
 // панель показывает ошибку сразу, API отказывает тем же текстом.
 const TG_DEFAULT_STREAM_BUTTONS = "Смотреть | {link}";
+const TG_DEFAULT_OFFLINE_BUTTONS = "Канал | {link}";
 const TG_BUTTONS_MAX = 8;
 const TG_BUTTON_TEXT_LIMIT = 64;
 const TG_BUTTON_URL_LIMIT = 255;
@@ -39,8 +43,15 @@ const TG_URL_FORBIDDEN_RE = /[\p{Cc}\p{Cf}\p{Cs}]/u;
 const TG_HTTP_URL_RE = /^https?:\/\/[^\s/?#]+/i;
 const TG_TG_URL_RE = /^tg:\/\/[^\s/?#]/i;
 
-// Значение поля кнопок на момент загрузки: пока поле не меняли, в запрос его не кладём.
-let streamButtonsShown = null;
+// Поля-списки кнопок: под каким постом, в какую настройку уходят и что писать при пустом списке.
+const TG_BUTTON_FIELDS = [
+    { id: "tg-stream-buttons", setting: "stream_buttons", empty: "Пост выйдет без кнопок", fallback: TG_DEFAULT_STREAM_BUTTONS },
+    { id: "tg-offline-buttons", setting: "stream_offline_buttons", empty: "Сообщение выйдет без кнопок", fallback: TG_DEFAULT_OFFLINE_BUTTONS },
+];
+
+// Значения полей кнопок на момент загрузки (id поля → показанное значение): пока поле не меняли,
+// в запрос его не кладём.
+const buttonsShown = new Map();
 
 const byId = (id) => document.getElementById(id);
 
@@ -168,11 +179,12 @@ function streamButtonUrlProblem(url) {
 }
 
 /** Предпросмотр кнопок «как в Telegram» и строка состояния: сколько кнопок, какая будет
-    пропущена после подстановки, либо первая ошибка. */
-function renderStreamButtonsPreview() {
-    const field = byId("tg-stream-buttons");
-    const preview = byId("tg-stream-buttons-preview");
-    const status = byId("tg-stream-buttons-status");
+    пропущена после подстановки, либо первая ошибка. `fieldId` — id поля списка. */
+function renderStreamButtonsPreview(fieldId) {
+    const spec = TG_BUTTON_FIELDS.find((item) => item.id === fieldId) ?? TG_BUTTON_FIELDS[0];
+    const field = byId(spec.id);
+    const preview = byId(`${spec.id}-preview`);
+    const status = byId(`${spec.id}-status`);
     if (!field || !preview || !status) return;
 
     const { buttons, error } = parseStreamButtons(field.value);
@@ -201,7 +213,7 @@ function renderStreamButtonsPreview() {
     status.classList.toggle("error", Boolean(error));
     const count = `Кнопок: ${buttons.length} из ${TG_BUTTONS_MAX}`;
     const skipped = broken === 1 ? "1 будет пропущена после подстановки" : `${broken} будут пропущены после подстановки`;
-    status.textContent = error || (buttons.length === 0 ? "Пост выйдет без кнопок" : broken ? `${count}, ${skipped}` : count);
+    status.textContent = error || (buttons.length === 0 ? spec.empty : broken ? `${count}, ${skipped}` : count);
 }
 
 async function loadSettings() {
@@ -241,14 +253,15 @@ async function loadSettings() {
     setTemplate("tg-offline-template", data.stream_offline_message_template, TG_DEFAULT_OFFLINE_TEMPLATE);
     setTemplate("tg-restart-template", data.stream_restart_message_template, TG_DEFAULT_RESTART_TEMPLATE);
 
-    // ── Кнопки под постом о начале стрима ──
+    // ── Кнопки: под постом о начале и под сообщением об окончании ──
     // Настройки нет (null) — показываем список по умолчанию прямо в поле; пустая строка —
     // это уже решение «без кнопок», поле остаётся пустым.
-    const buttonsField = byId("tg-stream-buttons");
-    if (buttonsField) {
-        buttonsField.value = data.stream_buttons ?? TG_DEFAULT_STREAM_BUTTONS;
-        streamButtonsShown = buttonsField.value;
-        renderStreamButtonsPreview();
+    for (const { id, setting, fallback } of TG_BUTTON_FIELDS) {
+        const field = byId(id);
+        if (!field) continue;
+        field.value = data[setting] ?? fallback;
+        buttonsShown.set(id, field.value);
+        renderStreamButtonsPreview(id);
     }
 }
 
@@ -260,7 +273,7 @@ function templatePayload(id, fallback) {
     return value === undefined || value.trim() === fallback.trim() ? undefined : value;
 }
 
-/** `withButtons` — сохранение кнопкой «Сохранить шаблон»: поле кнопок меняли — оно уходит в запрос. */
+/** `withButtons` — сохранение кнопкой «Сохранить шаблоны и кнопки»: поле кнопок меняли — оно уходит в запрос. */
 async function saveSettings(withButtons = false) {
     const checkedOf = (id) => {
         const el = byId(id);
@@ -297,8 +310,10 @@ async function saveSettings(withButtons = false) {
     if (restartTemplate !== undefined) body.stream_restart_message_template = restartTemplate;
 
     if (withButtons) {
-        const buttonsField = byId("tg-stream-buttons");
-        if (buttonsField && buttonsField.value !== streamButtonsShown) body.stream_buttons = buttonsField.value;
+        for (const { id, setting } of TG_BUTTON_FIELDS) {
+            const field = byId(id);
+            if (field && field.value !== buttonsShown.get(id)) body[setting] = field.value;
+        }
     }
 
     try {
@@ -310,7 +325,12 @@ async function saveSettings(withButtons = false) {
         });
         const result = await resp.json();
         showNotification(result.title, result.message, !resp.ok);
-        if (resp.ok && body.stream_buttons !== undefined) streamButtonsShown = body.stream_buttons;
+        if (resp.ok) {
+            // Сохранённые списки снова «нетронутые» — пока поле не поменяют.
+            for (const { id, setting } of TG_BUTTON_FIELDS) {
+                if (body[setting] !== undefined) buttonsShown.set(id, body[setting]);
+            }
+        }
     } catch (e) {
         showNotification("Ошибка", "Не удалось сохранить настройки", true);
     }
@@ -355,7 +375,7 @@ function initTelegramSection() {
     // выходим сразу, не дёргая settings-API впустую.
     if (!document.getElementById("telegram-panel")) return;
 
-    // Тумблеры и радио автосохраняются, шаблоны и кнопки — кнопкой «Сохранить шаблон».
+    // Тумблеры и радио автосохраняются, шаблоны и кнопки — кнопкой «Сохранить шаблоны и кнопки».
     document.querySelectorAll("#telegram-panel q0ui-switch").forEach((control) => {
         control.addEventListener("change", () => void saveSettings());
     });
@@ -373,8 +393,10 @@ function initTelegramSection() {
     const saveTemplatesBtn = byId("tg-save-templates-btn");
     if (saveTemplatesBtn) saveTemplatesBtn.addEventListener("click", () => void saveSettings(true));
 
-    const buttonsField = byId("tg-stream-buttons");
-    if (buttonsField) buttonsField.addEventListener("input", renderStreamButtonsPreview);
+    for (const { id } of TG_BUTTON_FIELDS) {
+        const field = byId(id);
+        if (field) field.addEventListener("input", () => renderStreamButtonsPreview(id));
+    }
 
     void loadSettings();
 }

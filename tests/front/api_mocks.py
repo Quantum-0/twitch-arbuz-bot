@@ -74,6 +74,8 @@ TELEGRAM_SETTINGS: dict[str, Any] = {
     # None — кнопки по умолчанию («Смотреть | {link}»), "" — пост без кнопок.
     "stream_buttons": None,
     "stream_offline_message_template": "",
+    # Кнопки под сообщением об окончании: None — по умолчанию («Канал | {link}»).
+    "stream_offline_buttons": None,
     "stream_restart_message_template": "",
     "clips_chat_id": None,
     "clips_chat_title": None,

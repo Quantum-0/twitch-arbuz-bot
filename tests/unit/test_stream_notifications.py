@@ -3,8 +3,12 @@
 """Юнит-тесты StreamNotificationsService: шаблоны, перезапуск стрима, отложенное окончание."""
 
 import asyncio
+import json
+import logging
+import re
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY
 
@@ -16,13 +20,16 @@ from services.cache import Cache
 from services.stream_notifications import (
     _DEFERRED_OFFLINE_JOB_PREFIX,
     _DEFERRED_OFFLINE_MAX_ATTEMPTS,
-    _STREAM_OFFLINE_TEXT,
     _STREAM_RESTART_TEXT,
+    DEFAULT_STREAM_OFFLINE_TEMPLATE,
     StreamNotificationsService,
+    format_stream_length,
+    parse_stream_meta,
     process_deferred_stream_offline,
     render_stream_offline_message,
     render_stream_online_message,
     render_stream_restart_message,
+    stream_offline_values,
 )
 from services.telegram_gateway import TelegramGateway
 from tests.unit.fixtures.fake_redis import FakeRedis
@@ -111,12 +118,15 @@ def make_tg(**overrides) -> SimpleNamespace:
         "stream_chat_id": "100",
         "stream_message_template": None,
         "stream_buttons": None,
+        "stream_offline_behavior": "keep",
         "stream_offline_message_template": None,
+        "stream_offline_buttons": None,
         "stream_restart_message_template": None,
         "stream_restart_behavior": None,
         "stream_link_preview_enabled": True,
         "last_stream_message_id": "55",
         "last_stream_offline_message_id": None,
+        "last_stream_meta": None,
     }
     fields.update(overrides)
     return SimpleNamespace(**fields)
@@ -128,7 +138,7 @@ def make_user(tg=None, **overrides) -> SimpleNamespace:
     return _HashableNS(**fields)
 
 
-def online_payload(user_id=200) -> SimpleNamespace:
+def online_payload(user_id=200, started_at=None) -> SimpleNamespace:
     return SimpleNamespace(
         event=StreamOnlineEventSchema(
             id="stream-1",
@@ -136,7 +146,7 @@ def online_payload(user_id=200) -> SimpleNamespace:
             broadcaster_user_login="quantum075",
             broadcaster_user_name="Quantum075",
             type="live",
-            started_at=datetime.now(UTC),
+            started_at=started_at or datetime.now(UTC),
         )
     )
 
@@ -160,6 +170,33 @@ def make_service(user, *, twitch=None, mqtt=None, cache=None):
         cache=cache,
     )
     return service, session
+
+
+# Данные стрима, сохранённые при отправке поста о начале (last_stream_meta), и момент
+# события stream.offline: стрим шёл с 15:00 до 17:15 по UTC.
+META = {
+    "streamer": "Quantum075",
+    "login": "quantum075",
+    "title": "Вечерний стрим",
+    "category": "Just Chatting",
+    "started_at": "2026-12-26T15:00:00+00:00",
+}
+OFFLINE_AT = datetime(2026, 12, 26, 17, 15, tzinfo=UTC)
+END_TEXT = "Стрим Вечерний стрим завершён.\nДлительность: 2ч 15м."
+CHANNEL_BUTTON = {"text": "Канал", "url": "https://twitch.tv/quantum075"}
+
+
+def offline_values(tg, offline_at=OFFLINE_AT) -> dict:
+    return stream_offline_values(make_user(tg), tg, offline_at)
+
+
+def saved_meta(session) -> dict | None:
+    """last_stream_meta из UPDATE, прошедших через фейковую сессию (None — не сохранялся)."""
+    for stmt in session.statements:
+        params = stmt.compile().params
+        if "last_stream_meta" in params:
+            return params["last_stream_meta"]
+    return None
 
 
 @pytest.fixture
@@ -225,15 +262,103 @@ def test_render_online_template_accepts_login():
     )
 
 
+def test_panel_shows_the_same_default_offline_text():
+    """Панель показывает в поле тот же текст, что уйдёт в Telegram при пустом шаблоне."""
+    panel_js = Path(__file__).resolve().parents[2] / "static" / "js" / "panel-telegram.js"
+    match = re.search(
+        r"^const TG_DEFAULT_OFFLINE_TEMPLATE = (.+);$", panel_js.read_text(encoding="utf-8"), re.MULTILINE
+    )
+    assert match is not None
+    assert json.loads(match.group(1)) == DEFAULT_STREAM_OFFLINE_TEMPLATE
+
+
 def test_render_offline_default_text():
-    assert render_stream_offline_message(make_tg(), "q", "https://twitch.tv/q") == _STREAM_OFFLINE_TEXT
+    text = render_stream_offline_message(make_tg(last_stream_meta=META), offline_values(make_tg(last_stream_meta=META)))
+    assert text == "Стрим Вечерний стрим завершён.\nДлительность: 2ч 15м."
 
 
 def test_render_offline_custom_and_invalid_template():
-    custom = make_tg(stream_offline_message_template="{streamer} закончил: {link}")
-    assert render_stream_offline_message(custom, "Q", "L") == "Q закончил: L"
+    values = offline_values(make_tg(last_stream_meta=META))
+    custom = make_tg(
+        stream_offline_message_template="{streamer} ({login}) закончил «{title}» [{category}]: {link} — {length}"
+    )
+    assert render_stream_offline_message(custom, values) == (
+        "Quantum075 (quantum075) закончил «Вечерний стрим» [Just Chatting]: https://twitch.tv/quantum075 — 2ч 15м"
+    )
     broken = make_tg(stream_offline_message_template="{nope}")
-    assert render_stream_offline_message(broken, "Q", "L") == _STREAM_OFFLINE_TEXT
+    assert render_stream_offline_message(broken, values) == DEFAULT_STREAM_OFFLINE_TEMPLATE.format(**values)
+
+
+def test_offline_values_without_meta_fall_back_to_login_and_dash():
+    """Поста о начале не было (стрим шёл до включения уведомлений): вместо названия — ник
+    стримера, длительность неизвестна."""
+    assert offline_values(make_tg()) == {
+        "streamer": "quantum075",
+        "login": "quantum075",
+        "link": "https://twitch.tv/quantum075",
+        "title": "quantum075",
+        "category": "",
+        "length": "—",
+    }
+
+
+def test_offline_values_take_everything_from_meta():
+    assert offline_values(make_tg(last_stream_meta=META)) == {
+        "streamer": "Quantum075",
+        "login": "quantum075",
+        "link": "https://twitch.tv/quantum075",
+        "title": "Вечерний стрим",
+        "category": "Just Chatting",
+        "length": "2ч 15м",
+    }
+
+
+def test_offline_values_length_unknown_without_start_or_offline_moment():
+    assert offline_values(make_tg(last_stream_meta={**META, "started_at": "не дата"}))["length"] == "—"
+    assert offline_values(make_tg(last_stream_meta=META), offline_at=None)["length"] == "—"
+
+
+def test_offline_values_empty_title_becomes_streamer():
+    assert offline_values(make_tg(last_stream_meta={**META, "title": ""}))["title"] == "Quantum075"
+
+
+def test_offline_values_survive_broken_meta():
+    """Битый JSON в last_stream_meta не роняет окончание стрима — как будто данных нет."""
+    assert offline_values(make_tg(last_stream_meta="не словарь"))["title"] == "quantum075"
+    assert parse_stream_meta(None) is None
+    assert parse_stream_meta(["x"]) is None
+
+
+def test_offline_values_use_login_from_meta():
+    """Отображаемое имя и ник разные: {streamer} — имя из поста о начале, {link} — по нику."""
+    values = offline_values(make_tg(last_stream_meta={**META, "login": "other_login"}))
+    assert values["streamer"] == "Quantum075"
+    assert values["link"] == "https://twitch.tv/other_login"
+
+
+@pytest.mark.parametrize(
+    ("delta", "expected"),
+    [
+        (timedelta(hours=2, minutes=15), "2ч 15м"),
+        (timedelta(minutes=45, seconds=59), "45м"),
+        (timedelta(hours=2), "2ч 0м"),
+        (timedelta(hours=25, minutes=3), "25ч 3м"),
+        (timedelta(seconds=59), "меньше минуты"),
+        (timedelta(0), "меньше минуты"),
+        (timedelta(seconds=-5), "меньше минуты"),  # старт позже окончания — расхождение часов
+    ],
+)
+def test_format_stream_length(delta, expected):
+    assert format_stream_length(delta) == expected
+
+
+def test_parse_stream_meta_normalizes_start_time():
+    aware = parse_stream_meta(META)
+    naive = parse_stream_meta({**META, "started_at": "2026-12-26T15:00:00"})  # без зоны — это UTC
+    msk = parse_stream_meta({**META, "started_at": "2026-12-26T18:00:00+03:00"})
+    assert aware.started_at == naive.started_at == msk.started_at == datetime(2026, 12, 26, 15, tzinfo=UTC)
+    assert parse_stream_meta({**META, "started_at": "сегодня"}).started_at is None
+    assert parse_stream_meta(META).title == "Вечерний стрим"
 
 
 def test_render_restart_default_and_custom():
@@ -367,6 +492,38 @@ async def test_online_preview_disabled_flag(fake_container):
     assert mqtt.published[0][1]["disable_web_page_preview"] is True
 
 
+async def test_online_new_stream_saves_stream_meta_for_the_end_post(fake_container):
+    """Название и категория сохраняются при отправке поста о начале: в конце стрима Get Streams уже пуст."""
+    started_at = datetime(2026, 12, 26, 15, 0, tzinfo=UTC)
+    user = make_user(make_tg())
+    stream = SimpleNamespace(title="Тестовый стрим", game_name="Just Chatting")
+    service, session = make_service(user, twitch=FakeTwitch(streams={user: stream}))
+
+    async with fire_and_forget_scope():
+        await service.handle_stream_online(online_payload(started_at=started_at))
+
+    assert saved_meta(session) == {
+        "streamer": "Quantum075",
+        "login": "quantum075",
+        "title": "Тестовый стрим",
+        "category": "Just Chatting",
+        "started_at": started_at.isoformat(),
+    }
+
+
+async def test_online_quick_restart_keeps_the_first_start(fake_container):
+    """Пост о начале один — данные стрима не перезаписываются, длительность считается от первого старта."""
+    user = make_user(make_tg(stream_restart_behavior="silent"))
+    service, session = make_service(user)
+    scheduler = fake_container.scheduler_obj
+    scheduler.jobs[f"{_DEFERRED_OFFLINE_JOB_PREFIX}:{USER_ID}"] = {"kwargs": {"user_id": USER_ID}}
+
+    async with fire_and_forget_scope():
+        await service.handle_stream_online(online_payload())
+
+    assert saved_meta(session) is None
+
+
 async def test_online_quick_restart_silent_cancels_job(fake_container):
     """Быстрый перезапуск с behavior=silent: джоба отменяется, тишина в TG."""
     user = make_user(make_tg(stream_restart_behavior="silent"))
@@ -434,7 +591,10 @@ async def test_offline_schedules_deferred_confirmation(fake_container):
     job_id = f"{_DEFERRED_OFFLINE_JOB_PREFIX}:{USER_ID}"
     assert job_id in scheduler.jobs
     job = scheduler.jobs[job_id]
-    assert job["kwargs"] == {"user_id": USER_ID}
+    assert job["kwargs"]["user_id"] == USER_ID
+    # Момент окончания фиксируется в событии и уходит в джобу: длительность стрима
+    # не вырастет на окно подтверждения.
+    assert abs(datetime.fromisoformat(job["kwargs"]["offline_at"]) - datetime.now(UTC)) < timedelta(seconds=30)
     expected_delay = timedelta(minutes=settings.app.stream_restart_window_minutes)
     assert datetime.now(UTC) + expected_delay - timedelta(seconds=30) <= job["run_date"]
 
@@ -486,11 +646,15 @@ async def test_deferred_helix_unknown_retries_then_gives_up(fake_container):
     scheduler = fake_container.scheduler_obj
     job_id = f"{_DEFERRED_OFFLINE_JOB_PREFIX}:{USER_ID}"
 
-    await process_deferred_stream_offline(USER_ID, attempt=1)
+    await process_deferred_stream_offline(USER_ID, attempt=1, offline_at=OFFLINE_AT.isoformat())
 
-    # Перепланировали попытку 2.
+    # Перепланировали попытку 2 — с тем же моментом окончания.
     assert job_id in scheduler.jobs
-    assert scheduler.jobs[job_id]["kwargs"] == {"user_id": USER_ID, "attempt": 2}
+    assert scheduler.jobs[job_id]["kwargs"] == {
+        "user_id": USER_ID,
+        "attempt": 2,
+        "offline_at": OFFLINE_AT.isoformat(),
+    }
 
     # Последняя попытка — сдаёмся, не перепланируем.
     scheduler.jobs.clear()
@@ -517,12 +681,166 @@ async def test_deferred_confirmed_offline_message_behavior(fake_container):
     service, _ = make_service(user, twitch=FakeTwitch(streams={}))
     _wire_service(fake_container, service)
 
-    await process_deferred_stream_offline(USER_ID)
+    await process_deferred_stream_offline(USER_ID, offline_at=OFFLINE_AT.isoformat())
 
     topic, payload = service._telegram._mqtt.published[0]
     assert topic == "telegram/send_message"
     assert payload["request_id"] == f"stream_offline:{USER_ID}"
-    assert payload["message_text"] == _STREAM_OFFLINE_TEXT
+    # Поста о начале не было: вместо названия — ник, длительность неизвестна.
+    assert payload["message_text"] == "Стрим quantum075 завершён.\nДлительность: —."
+    assert payload["inline_buttons"] == [CHANNEL_BUTTON]  # список по умолчанию «Канал»
+
+
+async def test_deferred_message_custom_template_and_buttons(fake_container):
+    user = make_user(
+        make_tg(
+            stream_offline_behavior="message",
+            stream_offline_message_template="{streamer}: «{title}» шёл {length}",
+            stream_offline_buttons="Клипы | {link}\nПоддержать | https://boosty.to/q",
+            last_stream_meta=META,
+        )
+    )
+    service, _ = make_service(user, twitch=FakeTwitch(streams={}))
+    _wire_service(fake_container, service)
+
+    await process_deferred_stream_offline(USER_ID, offline_at=OFFLINE_AT.isoformat())
+
+    payload = service._telegram._mqtt.published[0][1]
+    assert payload["message_text"] == "Quantum075: «Вечерний стрим» шёл 2ч 15м"
+    assert payload["inline_buttons"] == [
+        {"text": "Клипы", "url": "https://twitch.tv/quantum075"},
+        {"text": "Поддержать", "url": "https://boosty.to/q"},
+    ]
+
+
+async def test_deferred_message_empty_buttons_send_no_keyboard(fake_container):
+    user = make_user(make_tg(stream_offline_behavior="message", stream_offline_buttons=""))
+    service, _ = make_service(user, twitch=FakeTwitch(streams={}))
+    _wire_service(fake_container, service)
+
+    await process_deferred_stream_offline(USER_ID)
+
+    assert "inline_buttons" not in service._telegram._mqtt.published[0][1]
+
+
+async def test_deferred_job_from_before_this_feature_reports_unknown_length(fake_container):
+    """Джоба, поставленная до того, как момент окончания начали сохранять, приходит без offline_at."""
+    user = make_user(make_tg(stream_offline_behavior="message", last_stream_meta=META))
+    service, _ = make_service(user, twitch=FakeTwitch(streams={}))
+    _wire_service(fake_container, service)
+
+    await process_deferred_stream_offline(USER_ID)
+
+    assert service._telegram._mqtt.published[0][1]["message_text"] == END_TEXT.replace("2ч 15м", "—")
+
+
+# ── окончание стрима: edit ─────────────────────────────────────────────────
+
+
+async def test_deferred_edit_replaces_the_start_post(fake_container):
+    """edit: пост о начале заменяется на текст об окончании с кнопкой «Канал»; нового сообщения нет."""
+    user = make_user(make_tg(stream_offline_behavior="edit", last_stream_meta=META))
+    service, session = make_service(user, twitch=FakeTwitch(streams={}))
+    _wire_service(fake_container, service)
+
+    await process_deferred_stream_offline(USER_ID, offline_at=OFFLINE_AT.isoformat())
+
+    assert service._telegram._mqtt.published == [
+        (
+            "telegram/edit_message",
+            {
+                "request_id": f"stream_offline:{USER_ID}",
+                "chat_id": "100",
+                "message_id": "55",
+                "message_text": END_TEXT,
+                # Пост удалили вручную — TG-сервис отправит тот же текст отдельным сообщением.
+                "fallback_message_text": END_TEXT,
+                "inline_buttons": [CHANNEL_BUTTON],
+            },
+        )
+    ]
+    # online-id и данные стрима очищены, offline-id — нет (его заполняет колбэк доставки).
+    assert len(session.statements) == 2
+    cleared = session.statements[1].compile().params
+    assert cleared["last_stream_message_id"] is None
+    assert cleared["last_stream_meta"] is None
+    assert "last_stream_offline_message_id" not in cleared
+
+
+async def test_deferred_edit_without_start_post_does_nothing(fake_container):
+    """Поста о начале нет (не отправлялся или уже отредактирован) — как у delete: ничего."""
+    user = make_user(make_tg(stream_offline_behavior="edit", last_stream_message_id=None, last_stream_meta=META))
+    service, _ = make_service(user, twitch=FakeTwitch(streams={}))
+    _wire_service(fake_container, service)
+
+    await process_deferred_stream_offline(USER_ID, offline_at=OFFLINE_AT.isoformat())
+
+    assert service._telegram._mqtt.published == []
+
+
+async def test_deferred_edit_empty_buttons_remove_the_start_post_buttons(fake_container):
+    """Пустой список уходит в команде явно: TG-сервис уберёт кнопки поста о начале."""
+    user = make_user(make_tg(stream_offline_behavior="edit", stream_offline_buttons=""))
+    service, _ = make_service(user, twitch=FakeTwitch(streams={}))
+    _wire_service(fake_container, service)
+
+    await process_deferred_stream_offline(USER_ID, offline_at=OFFLINE_AT.isoformat())
+
+    assert service._telegram._mqtt.published[0][1]["inline_buttons"] == []
+
+
+async def test_deferred_edit_custom_buttons_and_preview_flag(fake_container):
+    user = make_user(
+        make_tg(
+            stream_offline_behavior="edit",
+            stream_offline_buttons="Чат | https://t.me/{login}",
+            stream_link_preview_enabled=False,
+        )
+    )
+    service, _ = make_service(user, twitch=FakeTwitch(streams={}))
+    _wire_service(fake_container, service)
+
+    await process_deferred_stream_offline(USER_ID, offline_at=OFFLINE_AT.isoformat())
+
+    payload = service._telegram._mqtt.published[0][1]
+    assert payload["inline_buttons"] == [{"text": "Чат", "url": "https://t.me/quantum075"}]
+    assert payload["disable_web_page_preview"] is True
+
+
+async def test_deferred_edit_and_message_share_text_and_buttons(fake_container):
+    """Один шаблон на два действия: текст и кнопки не зависят от того, редактируем или шлём новым."""
+    payloads = {}
+    for behavior in ("edit", "message"):
+        user = make_user(
+            make_tg(
+                stream_offline_behavior=behavior,
+                stream_offline_message_template="{streamer}: «{title}» — {length}",
+                stream_offline_buttons="Клипы | {link}",
+                last_stream_meta=META,
+            )
+        )
+        service, _ = make_service(user, twitch=FakeTwitch(streams={}))
+        _wire_service(fake_container, service)
+
+        await process_deferred_stream_offline(USER_ID, offline_at=OFFLINE_AT.isoformat())
+
+        payloads[behavior] = service._telegram._mqtt.published[0][1]
+
+    assert payloads["edit"]["message_text"] == payloads["message"]["message_text"]
+    assert payloads["edit"]["inline_buttons"] == payloads["message"]["inline_buttons"]
+
+
+async def test_deferred_edit_broken_button_list_falls_back_to_offline_default(fake_container, caplog):
+    """Испорченный список кнопок — кнопки по умолчанию для окончания («Канал»), а не для начала."""
+    caplog.set_level(logging.WARNING, logger="services.stream_buttons")
+    user = make_user(make_tg(stream_offline_behavior="edit", stream_offline_buttons="Канал"))
+    service, _ = make_service(user, twitch=FakeTwitch(streams={}))
+    _wire_service(fake_container, service)
+
+    await process_deferred_stream_offline(USER_ID, offline_at=OFFLINE_AT.isoformat())
+
+    assert service._telegram._mqtt.published[0][1]["inline_buttons"] == [CHANNEL_BUTTON]
+    assert any("кнопки по умолчанию" in record.getMessage() for record in caplog.records)
 
 
 async def test_deferred_confirmed_offline_keep_behavior_silent(fake_container):

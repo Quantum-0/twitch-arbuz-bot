@@ -434,6 +434,7 @@ async def test_clear_binding_by_chat_id_stream(db_session, test_user, twitch_con
         stream_chat_title="t",
         stream_notification_enabled=True,
         last_stream_message_id="m-1",
+        last_stream_meta={"streamer": "Q", "title": "Тестовый стрим", "started_at": "2026-12-26T15:00:00+00:00"},
         twitch_to_tg_enabled=True,
         tg_to_twitch_enabled=True,
     )
@@ -446,6 +447,7 @@ async def test_clear_binding_by_chat_id_stream(db_session, test_user, twitch_con
     assert tg.stream_connected_at is None
     assert tg.stream_notification_enabled is False
     assert tg.last_stream_message_id is None
+    assert tg.last_stream_meta is None  # данные стрима сбрасываются вместе с message_id поста
     assert tg.twitch_to_tg_enabled is False
     assert tg.tg_to_twitch_enabled is False
     twitch_container.unsubscribe_stream_online.assert_awaited_once()

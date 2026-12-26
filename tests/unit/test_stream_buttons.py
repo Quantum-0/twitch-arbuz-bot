@@ -13,6 +13,7 @@ from services.stream_buttons import (
     BUTTON_TEXT_LIMIT,
     BUTTON_URL_LIMIT,
     DEFAULT_STREAM_BUTTONS,
+    DEFAULT_STREAM_OFFLINE_BUTTONS,
     MAX_RAW_LENGTH,
     MAX_STREAM_BUTTONS,
     STREAM_BUTTON_PLACEHOLDERS,
@@ -200,6 +201,7 @@ def test_panel_constants_mirror_python() -> None:
         return json.loads(match.group(1))
 
     assert js_const("TG_DEFAULT_STREAM_BUTTONS") == DEFAULT_STREAM_BUTTONS
+    assert js_const("TG_DEFAULT_OFFLINE_BUTTONS") == DEFAULT_STREAM_OFFLINE_BUTTONS
     assert js_const("TG_BUTTONS_MAX") == MAX_STREAM_BUTTONS
     assert js_const("TG_BUTTON_TEXT_LIMIT") == BUTTON_TEXT_LIMIT
     assert js_const("TG_BUTTON_URL_LIMIT") == BUTTON_URL_LIMIT
@@ -314,3 +316,19 @@ def test_stored_list_that_no_longer_parses_falls_back_to_default(caplog: pytest.
     caplog.set_level(logging.WARNING, logger="services.stream_buttons")
     assert built("Смотреть") == [("Смотреть", "https://twitch.tv/quantum075")]
     assert "кнопки по умолчанию" in caplog.records[0].getMessage()
+
+
+def test_offline_list_has_its_own_default() -> None:
+    """Кнопки об окончании — отдельный список со своим умолчанием: None и значение, что не
+    разбирается, дают «Канал», а не «Смотреть»."""
+
+    def offline(raw: str | None) -> list[tuple[str, str]]:
+        return [
+            (button.text, button.url)
+            for button in build_stream_buttons(raw, VALUES, default=DEFAULT_STREAM_OFFLINE_BUTTONS)
+        ]
+
+    assert parsed(DEFAULT_STREAM_OFFLINE_BUTTONS) == [("Канал", "{link}")]
+    assert offline(None) == [("Канал", "https://twitch.tv/quantum075")]
+    assert offline("Смотреть") == [("Канал", "https://twitch.tv/quantum075")]  # нет «|» — не разбирается
+    assert offline("") == []

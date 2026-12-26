@@ -51,6 +51,7 @@ _SCOPE_RESET_FIELDS: dict[str, list[tuple[str, object]]] = {
         ("stream_notification_enabled", False),
         ("last_stream_message_id", None),
         ("last_stream_offline_message_id", None),
+        ("last_stream_meta", None),
         ("twitch_to_tg_enabled", False),
         ("tg_to_twitch_enabled", False),
     ],

@@ -134,6 +134,7 @@ class TestGetSettings:
         assert body["clips_enabled"] is False
         assert body["stickers_enabled"] is False
         assert body["stream_buttons"] is None  # строки настроек нет — кнопки по умолчанию
+        assert body["stream_offline_buttons"] is None
 
     async def test_with_row_real_values(self, client, user_auth_mock, db_session, test_user):
         await make_tg_settings(
@@ -144,6 +145,8 @@ class TestGetSettings:
             stream_notification_enabled=True,
             stickers_mode="document",
             stream_buttons="Смотреть | {link}\nПоддержать | https://boosty.to/q",
+            stream_offline_behavior="edit",
+            stream_offline_buttons="Клипы | {link}",
         )
         resp = await client.get("/api/user/telegram/settings")
         body = resp.json()
@@ -153,6 +156,8 @@ class TestGetSettings:
         assert body["stream_notification_enabled"] is True
         assert body["stickers_mode"] == "document"
         assert body["stream_buttons"] == "Смотреть | {link}\nПоддержать | https://boosty.to/q"
+        assert body["stream_offline_behavior"] == "edit"
+        assert body["stream_offline_buttons"] == "Клипы | {link}"
 
 
 class TestUpdateSettings:
@@ -263,6 +268,74 @@ class TestUpdateSettings:
         assert tg is not None
         assert tg.stream_buttons is None
         assert tg.stream_message_template == "Старый шаблон"
+
+    async def test_offline_behavior_edit_is_saved(self, client, user_auth_mock, db_session, test_user, twitch_fake):
+        """Четвёртое поведение окончания — «отредактировать пост о начале»."""
+        route = tg_routes.update_telegram_settings
+        with provide_overrides(route, {"twitch": twitch_fake}):
+            resp = await client.post("/api/user/telegram/settings", json={"stream_offline_behavior": "edit"})
+        assert resp.status_code == 200
+        tg = await get_tg(db_session, test_user)
+        assert tg is not None
+        assert tg.stream_offline_behavior == "edit"
+        body = (await client.get("/api/user/telegram/settings")).json()
+        assert body["stream_offline_behavior"] == "edit"
+
+    async def test_offline_behavior_unknown_is_422(self, client, user_auth_mock, db_session, test_user, twitch_fake):
+        route = tg_routes.update_telegram_settings
+        with provide_overrides(route, {"twitch": twitch_fake}):
+            resp = await client.post("/api/user/telegram/settings", json={"stream_offline_behavior": "explode"})
+        assert resp.status_code == 422
+        assert await get_tg(db_session, test_user) is None
+
+    async def test_stream_offline_buttons_saved_and_returned(
+        self, client, user_auth_mock, db_session, test_user, twitch_fake
+    ):
+        """Список кнопок об окончании — отдельная настройка: кнопки поста о начале не трогает."""
+        raw = "Клипы | {link}\n\nПоддержать | https://boosty.to/q"
+        route = tg_routes.update_telegram_settings
+        with provide_overrides(route, {"twitch": twitch_fake}):
+            resp = await client.post("/api/user/telegram/settings", json={"stream_offline_buttons": raw})
+        assert resp.status_code == 200
+        tg = await get_tg(db_session, test_user)
+        assert tg is not None
+        assert tg.stream_offline_buttons == raw
+        assert tg.stream_buttons is None
+        body = (await client.get("/api/user/telegram/settings")).json()
+        assert body["stream_offline_buttons"] == raw
+
+    async def test_stream_offline_buttons_invalid_400_names_the_list(
+        self, client, user_auth_mock, db_session, test_user, twitch_fake
+    ):
+        await make_tg_settings(db_session, test_user, stream_message_template="Старый шаблон")
+        route = tg_routes.update_telegram_settings
+        with provide_overrides(route, {"twitch": twitch_fake}):
+            resp = await client.post(
+                "/api/user/telegram/settings",
+                json={"stream_offline_buttons": "Канал", "stream_message_template": "Новый шаблон"},
+            )
+        assert resp.status_code == 400
+        assert resp.json()["message"] == (
+            "Ничего не сохранено. Ошибка в списке кнопок об окончании: Строка 1: ожидается «Текст | ссылка»."
+        )
+        tg = await get_tg(db_session, test_user)
+        assert tg is not None
+        assert tg.stream_offline_buttons is None
+        assert tg.stream_message_template == "Старый шаблон"
+
+    async def test_both_button_lists_are_checked_before_any_write(
+        self, client, user_auth_mock, db_session, test_user, twitch_fake
+    ):
+        """Ошибка во втором списке не даёт сохранить первый — и наоборот."""
+        route = tg_routes.update_telegram_settings
+        for payload in (
+            {"stream_buttons": "Смотреть | {link}", "stream_offline_buttons": "Смотреть"},
+            {"stream_buttons": "Смотреть", "stream_offline_buttons": "Канал | {link}"},
+        ):
+            with provide_overrides(route, {"twitch": twitch_fake}):
+                resp = await client.post("/api/user/telegram/settings", json=payload)
+            assert resp.status_code == 400
+            assert await get_tg(db_session, test_user) is None
 
     async def test_update_without_toggle_change_skips_subscriptions(
         self, client, user_auth_mock, db_session, test_user, twitch_fake

@@ -15,6 +15,7 @@ import pytest
 
 from schemas.telegram import (
     DeleteMessageRequest,
+    EditMessageRequest,
     InlineButton,
     SendDocumentRequest,
     SendMessageRequest,
@@ -138,6 +139,53 @@ async def test_delete_message(mqtt):
     assert payload["message_id"] == "777"
 
 
+async def test_edit_message_payload_and_button_semantics(mqtt):
+    """У редактирования кнопки значат: None — не трогать (ключа нет), [] — убрать (ключ с пустым
+    списком), список — поставить. У send_message пустой список ключа не даёт — тут наоборот."""
+    gateway = TelegramGateway(mqtt)
+    buttons = [InlineButton(text="Канал", url="https://twitch.tv/x")]
+
+    await gateway.edit_message("42", "777", "Стрим завершён.", request_id="stream_offline:42")
+    await gateway.edit_message("42", "777", "текст", request_id="a", inline_buttons=[])
+    await gateway.edit_message(
+        "42",
+        "777",
+        "текст",
+        request_id="b",
+        fallback_message_text="фолбэк",
+        disable_web_page_preview=True,
+        inline_buttons=buttons,
+    )
+
+    assert mqtt.published[0][1] == {
+        "request_id": "stream_offline:42",
+        "chat_id": "42",
+        "message_id": "777",
+        "message_text": "Стрим завершён.",
+    }
+    assert mqtt.published[1][1] == {
+        "request_id": "a",
+        "chat_id": "42",
+        "message_id": "777",
+        "message_text": "текст",
+        "inline_buttons": [],
+    }
+    assert mqtt.published[2][1] == {
+        "request_id": "b",
+        "chat_id": "42",
+        "message_id": "777",
+        "message_text": "текст",
+        "fallback_message_text": "фолбэк",
+        "disable_web_page_preview": True,
+        "inline_buttons": [{"text": "Канал", "url": "https://twitch.tv/x"}],
+    }
+    assert {topic for topic, _, _ in mqtt.published} == {"telegram/edit_message"}
+    # Порядок ключей — как в EditMessageRequest (контракт twibot-tg сверяется с schemas/telegram.py).
+    assert list(mqtt.published[2][1]) == list(EditMessageRequest.model_fields)
+    # MQTTClient сериализует dict через json.dumps — payload кладётся в брокер как есть.
+    json.dumps(mqtt.published[2][1], ensure_ascii=False)
+
+
 @pytest.mark.parametrize(
     ("model", "topic"),
     [
@@ -146,6 +194,7 @@ async def test_delete_message(mqtt):
         (SendPhotoRequest(request_id="p", chat_id="1", photo_url="u"), "telegram/send_photo"),
         (SendDocumentRequest(request_id="d", chat_id="1", document_url="u"), "telegram/send_document"),
         (DeleteMessageRequest(request_id="x", chat_id="1", message_id="5"), "telegram/delete_message"),
+        (EditMessageRequest(request_id="e", chat_id="1", message_id="5", message_text="t"), "telegram/edit_message"),
     ],
 )
 async def test_publish_routes_model_by_its_type(mqtt, model, topic):
@@ -172,6 +221,7 @@ async def test_without_mqtt_everything_is_a_polite_noop():
     assert await gateway.send_photo("42", "u", caption="c") is False
     assert await gateway.send_document("42", "u") is False
     assert await gateway.delete_message("42", "7") is False
+    assert await gateway.edit_message("42", "7", "текст") is False
     assert await gateway.publish(SendMessageRequest(request_id="r", chat_id="1", message_text="t")) is False
 
 

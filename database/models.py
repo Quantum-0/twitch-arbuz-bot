@@ -986,6 +986,9 @@ class TelegramSettings(Base):
         Boolean, default=True, server_default=true(), nullable=False
     )
     stream_offline_message_template: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    # Кнопки-ссылки под сообщением об окончании: тот же формат, что stream_buttons.
+    # NULL — список по умолчанию, пустая строка — без кнопок.
+    stream_offline_buttons: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     # server_default="edit" оставлен без миграции: сырые SQL-insert'ы не используются,
     # ORM-дефолт для новых записей — silent (edit ≡ silent, см. docs/telegram.md).
     stream_restart_behavior: Mapped[str] = mapped_column(
@@ -993,6 +996,10 @@ class TelegramSettings(Base):
     )
     stream_restart_message_template: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     last_stream_offline_message_id: Mapped[str | None] = mapped_column(String, nullable=True, default=None)
+    # Данные стрима на момент отправки поста о начале (streamer, login, title, category,
+    # started_at): в конце стрима Get Streams уже пуст — брать их неоткуда, а текст об
+    # окончании пишет название и длительность. Сбрасывается вместе с last_stream_message_id.
+    last_stream_meta: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True, default=None)
 
     # ── Clips ──
     clips_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)

@@ -1,4 +1,7 @@
-"""Кнопки-ссылки под постом о начале стрима: список ``Текст | ссылка`` из ``stream_buttons``.
+"""Кнопки-ссылки под постами о стриме: список ``Текст | ссылка``.
+
+Список поста о начале — ``telegram_settings.stream_buttons``, сообщения об окончании —
+``stream_offline_buttons``; формат и правила у них одни.
 
 Чистые функции без I/O: разбор списка (проверка при сохранении и перед отправкой)
 и подстановка плейсхолдеров. Поведение — ``docs/telegram.md``. Правила проверки
@@ -6,9 +9,9 @@
 истина — здесь: API отвечает пользователю тем же текстом. Константы панели сверяются
 с этим модулем тестом.
 
-Значение ``telegram_settings.stream_buttons``:
+Значение колонки со списком:
 
-- ``None`` — список по умолчанию (``DEFAULT_STREAM_BUTTONS``);
+- ``None`` — список по умолчанию (``DEFAULT_STREAM_BUTTONS`` / ``DEFAULT_STREAM_OFFLINE_BUTTONS``);
 - ``""`` (или одни пробелы) — пост без кнопок;
 - иначе — по кнопке в строке ``Текст | ссылка``; пустые строки пропускаются.
 """
@@ -24,6 +27,8 @@ from dataclasses import dataclass
 logger = logging.getLogger(__name__)
 
 DEFAULT_STREAM_BUTTONS = "Смотреть | {link}"
+# Кнопки под сообщением об окончании — отдельным сообщением или вместо поста о начале.
+DEFAULT_STREAM_OFFLINE_BUTTONS = "Канал | {link}"
 # twibot-tg кладёт все кнопки одной строкой клавиатуры — больше не влезет.
 MAX_STREAM_BUTTONS = 8
 # Лимиты Telegram. Длина — в UTF-16 кодовых единицах, как считает сам Telegram (эмодзи — две).
@@ -182,23 +187,26 @@ def _url_reason(url: str) -> str | None:
     return None
 
 
-def build_stream_buttons(raw: str | None, values: Mapping[str, str]) -> list[StreamButton]:
+def build_stream_buttons(
+    raw: str | None, values: Mapping[str, str], *, default: str = DEFAULT_STREAM_BUTTONS
+) -> list[StreamButton]:
     """Кнопки поста о начале стрима с подставленными значениями (``[]`` — без кнопок).
 
-    Список, не проходящий разбор (его больше не пропустило бы сохранение), заменяется
-    кнопками по умолчанию — как шаблон текста на дефолтный. Кнопка, ставшая некорректной
-    после подстановки (пробел или лишняя длина в значении плейсхолдера), пропускается
-    с warning: одна плохая кнопка роняет весь пост в Telegram, поэтому пост уходит без неё.
+    ``default`` — список для ``None`` и для списка, что не проходит разбор (его больше
+    не пропустило бы сохранение): заменяется кнопками по умолчанию — как шаблон текста
+    на дефолтный. Кнопка, ставшая некорректной после подстановки (пробел или лишняя длина
+    в значении плейсхолдера), пропускается с warning: одна плохая кнопка роняет весь пост
+    в Telegram, поэтому пост уходит без неё.
     """
     if raw is None:
-        raw = DEFAULT_STREAM_BUTTONS
+        raw = default
     if not raw.strip():
         return []
     try:
         parsed = parse_stream_buttons(raw)
     except StreamButtonsError as exc:
         logger.warning("stream_buttons не проходит проверку, отправляю кнопки по умолчанию: %s", exc)
-        parsed = parse_stream_buttons(DEFAULT_STREAM_BUTTONS)
+        parsed = parse_stream_buttons(default)
 
     buttons: list[StreamButton] = []
     for button in parsed:

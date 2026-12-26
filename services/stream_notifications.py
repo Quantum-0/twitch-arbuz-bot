@@ -16,11 +16,15 @@
   из ``stream_buttons`` (``services/stream_buttons.py``).
 - Джоба (``process_deferred_stream_offline``) → проверка Get Streams: онлайн →
   тихо выйти (гонка offline/online); офлайн → подтверждённое окончание:
-  ``delete``/``message``/``keep`` по ``stream_offline_behavior``.
+  ``delete``/``message``/``edit``/``keep`` по ``stream_offline_behavior``. Текст и
+  кнопки об окончании — одни на ``message`` (отдельным сообщением) и ``edit`` (вместо
+  поста о начале): название и категория берутся из ``last_stream_meta``, ``{length}`` —
+  от ``started_at`` события stream.online до момента события stream.offline.
 """
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -35,7 +39,7 @@ from database.models import TelegramSettings, User
 from schemas.telegram import InlineButton
 from schemas.twitch import StreamOfflineSchema, StreamOnlineSchema
 from services.cache import Cache
-from services.stream_buttons import build_stream_buttons
+from services.stream_buttons import DEFAULT_STREAM_OFFLINE_BUTTONS, build_stream_buttons
 from services.telegram_gateway import TelegramGateway
 from twitch.client.twitch import Twitch
 from utils.observability import spawn_logged_task
@@ -45,8 +49,11 @@ tracer = trace.get_tracer(__name__)
 
 _STREAM_ONLINE_REQUEST_PREFIX = "stream_online"
 _STREAM_OFFLINE_REQUEST_PREFIX = "stream_offline"
-_STREAM_OFFLINE_TEXT = "⚪️ Стрим завершён."
+# Текст об окончании по умолчанию; панель повторяет его в TG_DEFAULT_OFFLINE_TEMPLATE.
+DEFAULT_STREAM_OFFLINE_TEMPLATE = "Стрим {title} завершён.\nДлительность: {length}."
 _STREAM_RESTART_TEXT = "🟠 Стрим упал, но был перезапущен."
+# Длительность неизвестна (пост о начале не отправлялся или время старта не сохранилось).
+_UNKNOWN_LENGTH = "—"
 # Redis-ключ CD сообщений о рестарте (режим notify): не чаще одного за окно.
 _RESTART_NOTIFY_CD_REDIS_KEY = "telegram:restart_notify_cd"
 
@@ -126,25 +133,108 @@ def render_stream_online_message(
         return "\n".join(lines)
 
 
-def render_stream_offline_message(tg: TelegramSettings, streamer: str, link: str) -> str:
-    """Сформировать текст уведомления об окончании стрима.
+@dataclass(frozen=True)
+class StreamMeta:
+    """Данные стрима из ``last_stream_meta`` — на момент отправки поста о начале."""
 
-    Если задан ``stream_offline_message_template`` — использует его с
-    плейсхолдерами ``{streamer}``, ``{link}`` (title/категорию при offline
-    взять неоткуда — Get Streams уже пуст). При ошибке форматирования —
-    fallback на дефолтный текст.
+    streamer: str
+    login: str
+    title: str
+    category: str
+    started_at: datetime | None
+
+
+def parse_stream_meta(raw: Any) -> StreamMeta | None:
+    """``last_stream_meta`` → :class:`StreamMeta`; ``None`` — данных нет или JSON битый.
+
+    ``started_at`` без зоны (так записал бы наивный источник) считается UTC.
+    """
+    if not isinstance(raw, dict):
+        return None
+    started_at: datetime | None = None
+    if raw.get("started_at"):
+        try:
+            started_at = datetime.fromisoformat(str(raw["started_at"]))
+        except ValueError:
+            logger.warning("last_stream_meta: started_at не разбирается, длительность стрима неизвестна")
+        else:
+            if started_at.tzinfo is None:
+                started_at = started_at.replace(tzinfo=UTC)
+    return StreamMeta(
+        streamer=str(raw.get("streamer") or ""),
+        login=str(raw.get("login") or ""),
+        title=str(raw.get("title") or ""),
+        category=str(raw.get("category") or ""),
+        started_at=started_at,
+    )
+
+
+def format_stream_length(delta: timedelta) -> str:
+    """Сколько шёл стрим — для ``{length}``: ``2ч 15м``, ``45м``; короче минуты — «меньше минуты»."""
+    minutes = int(delta.total_seconds() // 60)
+    if minutes <= 0:
+        return "меньше минуты"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}ч {minutes}м" if hours else f"{minutes}м"
+
+
+def _parse_offline_at(value: str | None) -> datetime | None:
+    """Момент окончания из kwargs джобы (ISO) → datetime; пустое или битое — None."""
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        logger.warning("stream_offline_deferred: offline_at не разбирается, длительность стрима неизвестна")
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def stream_offline_values(user: User, tg: TelegramSettings, offline_at: datetime | None) -> dict[str, str]:
+    """Плейсхолдеры текста и кнопок об окончании.
+
+    Название, категория, отображаемое имя и время старта — из ``last_stream_meta``
+    (сохраняется при отправке поста о начале: в конце стрима Get Streams уже пуст).
+    ``{length}`` — от старта до ``offline_at`` (момент события stream.offline, он
+    фиксируется в джобе и не сдвигается на окно подтверждения). Данных нет — пост о
+    начале не отправлялся (стрим шёл до включения уведомлений): вместо названия —
+    ник стримера, вместо длительности — «—».
+    """
+    meta = parse_stream_meta(tg.last_stream_meta)
+    login = meta.login if meta is not None and meta.login else user.login_name
+    streamer = meta.streamer if meta is not None and meta.streamer else login
+    length = _UNKNOWN_LENGTH
+    if meta is not None and meta.started_at is not None and offline_at is not None:
+        length = format_stream_length(offline_at - meta.started_at)
+    return {
+        "streamer": streamer,
+        "login": login,
+        "link": f"https://twitch.tv/{login}",
+        "title": (meta.title if meta is not None else "") or streamer,
+        "category": meta.category if meta is not None else "",
+        "length": length,
+    }
+
+
+def render_stream_offline_message(tg: TelegramSettings, values: Mapping[str, str]) -> str:
+    """Сформировать текст об окончании стрима — один на «message» и «edit».
+
+    ``values`` — из ``stream_offline_values``: ``{streamer}``, ``{login}``, ``{link}``,
+    ``{title}``, ``{category}``, ``{length}``. Если задан ``stream_offline_message_template``
+    — использует его; при ошибке форматирования (неизвестный плейсхолдер) — fallback
+    на дефолтный текст.
     """
     template = tg.stream_offline_message_template
     if not template or not template.strip():
-        return _STREAM_OFFLINE_TEXT
+        return DEFAULT_STREAM_OFFLINE_TEMPLATE.format(**values)
     try:
-        return template.format(streamer=streamer, link=link)
+        return template.format(**values)
     except (KeyError, IndexError, ValueError):
         logger.warning(
             "Ошибка форматирования шаблона stream_offline_message_template, использую дефолт. template=%r",
             template,
         )
-        return _STREAM_OFFLINE_TEXT
+        return DEFAULT_STREAM_OFFLINE_TEMPLATE.format(**values)
 
 
 class StreamNotificationsService:
@@ -236,6 +326,19 @@ class StreamNotificationsService:
                 "title": title,
                 "category": category,
                 "link": stream_url,
+            },
+        )
+
+        # Данные стрима — для текста и кнопок об окончании: в конце стрима Get Streams уже пуст.
+        # Быстрый перезапуск сюда не попадает — отсчёт длительности остаётся от первого старта.
+        await self._save_stream_meta(
+            user.id,
+            {
+                "streamer": channel_name,
+                "login": channel_login,
+                "title": title,
+                "category": category,
+                "started_at": payload.event.started_at.isoformat(),
             },
         )
 
@@ -357,6 +460,7 @@ class StreamNotificationsService:
         - ``message`` → отправить сообщение об окончании (request_id =
           ``stream_offline:{user_id}``, message_id сохранится в
           ``last_stream_offline_message_id``);
+        - ``edit``    → тот же текст и кнопки — вместо поста о начале (тот же request_id);
         - ``keep``    → ничего.
 
         ``last_stream_message_id`` здесь НЕ чистится — он нужен джобе.
@@ -373,6 +477,9 @@ class StreamNotificationsService:
         from container_runtime import get_container
 
         run_date = datetime.now(UTC) + timedelta(minutes=settings.app.stream_restart_window_minutes)
+        # Момент окончания фиксируется здесь и уходит в джобу (и в её перепланирования):
+        # иначе к длительности стрима прибавилось бы окно подтверждения.
+        offline_at = datetime.now(UTC).isoformat()
         try:
             get_container().scheduler().add_job(
                 process_deferred_stream_offline,
@@ -381,7 +488,7 @@ class StreamNotificationsService:
                 id=f"{_DEFERRED_OFFLINE_JOB_PREFIX}:{user.id}",
                 replace_existing=True,
                 misfire_grace_time=None,
-                kwargs={"user_id": user.id},
+                kwargs={"user_id": user.id, "offline_at": offline_at},
             )
         except Exception:
             logger.error(
@@ -396,7 +503,7 @@ class StreamNotificationsService:
             settings.app.stream_restart_window_minutes,
         )
 
-    # ── message_id текущих постов в БД ─────────────────────────────────────
+    # ── message_id текущих постов и данные стрима в БД ─────────────────────
 
     async def _set_stream_message_ids(
         self,
@@ -416,8 +523,18 @@ class StreamNotificationsService:
             )
             await db.commit()
 
+    async def _save_stream_meta(self, user_id: int, meta: Mapping[str, Any]) -> None:
+        """Запомнить данные стрима (``last_stream_meta``) при отправке поста о начале."""
+        async with self._db_session_factory() as db:
+            await db.execute(
+                sa.update(TelegramSettings)
+                .where(TelegramSettings.user_id == user_id)
+                .values(last_stream_meta=dict(meta))
+            )
+            await db.commit()
+
     async def _clear_online_message_id(self, user_id: int) -> None:
-        """Обнулить только ``last_stream_message_id``.
+        """Обнулить ``last_stream_message_id`` и данные стрима (``last_stream_meta``).
 
         ``last_stream_offline_message_id`` не трогаем: его записывает колбэк
         ``handle_telegram_result`` по результату доставки «Завершён», и общая
@@ -427,19 +544,80 @@ class StreamNotificationsService:
             await db.execute(
                 sa.update(TelegramSettings)
                 .where(TelegramSettings.user_id == user_id)
-                .values(last_stream_message_id=None)
+                .values(last_stream_message_id=None, last_stream_meta=None)
             )
             await db.commit()
 
+    def _stream_end(
+        self, user: User, tg: TelegramSettings, offline_at: datetime | None
+    ) -> tuple[str, list[InlineButton], str]:
+        """Текст об окончании, его кнопки и request_id — одни на «message» и «edit»."""
+        values = stream_offline_values(user, tg, offline_at)
+        text = render_stream_offline_message(tg, values)
+        buttons = build_stream_buttons(tg.stream_offline_buttons, values, default=DEFAULT_STREAM_OFFLINE_BUTTONS)
+        inline_buttons = [InlineButton(text=button.text, url=button.url) for button in buttons]
+        return text, inline_buttons, f"{_STREAM_OFFLINE_REQUEST_PREFIX}:{user.id}"
 
-async def process_deferred_stream_offline(user_id: int, attempt: int = 1) -> None:
+    async def _apply_stream_offline_behavior(
+        self, user: User, tg: TelegramSettings, offline_at: datetime | None
+    ) -> None:
+        """Подтверждённое окончание стрима: действие по ``stream_offline_behavior``.
+
+        ``keep`` — ничего; ``delete`` — удалить пост о начале; ``message`` — текст об
+        окончании отдельным сообщением; ``edit`` — тот же текст и кнопки вместо поста
+        о начале. Без поста о начале (``last_stream_message_id`` пуст) ``delete`` и
+        ``edit`` ничего не делают.
+        """
+        chat_id = tg.stream_chat_id
+        if not chat_id:  # проверено в handle_stream_offline, защита для независимых вызовов
+            return
+        behavior = tg.stream_offline_behavior or "keep"
+        message_id = tg.last_stream_message_id
+        preview_off = not tg.stream_link_preview_enabled
+        if behavior == "delete":
+            if message_id:
+                await self._telegram.delete_message(chat_id, message_id)
+            return
+        if behavior == "edit" and message_id:
+            text, buttons, request_id = self._stream_end(user, tg, offline_at)
+            # Кнопки передаём всегда списком, пустой — убрать кнопки поста о начале: Bot API
+            # не гарантирует их сохранение при редактировании. Пост удалили вручную —
+            # TG-сервис отправит тот же текст отдельным сообщением.
+            await self._telegram.edit_message(
+                chat_id,
+                message_id,
+                text,
+                request_id=request_id,
+                fallback_message_text=text,
+                disable_web_page_preview=preview_off,
+                inline_buttons=buttons,
+            )
+            return
+        if behavior == "message":
+            text, buttons, request_id = self._stream_end(user, tg, offline_at)
+            await self._telegram.send_message(
+                chat_id,
+                text,
+                request_id=request_id,
+                disable_web_page_preview=preview_off,
+                inline_buttons=buttons or None,
+            )
+
+
+async def process_deferred_stream_offline(user_id: int, attempt: int = 1, offline_at: str | None = None) -> None:
     """APScheduler-джоба ``stream_offline_deferred:{user_id}`` — подтверждённое окончание стрима.
 
     Ставится в ``StreamNotificationsService.handle_stream_offline`` через W минут
     после stream.offline (docs/telegram.md). Проверяет через Get Streams, что
     стрим действительно офлайн, и только тогда выполняет
     ``stream_offline_behavior`` (delete → удалить пост о начале /
-    message → «Завершён» / keep → ничего) и чистит ``last_stream_message_id``.
+    message → «Завершён» / edit → «Завершён» вместо поста / keep → ничего) и чистит
+    ``last_stream_message_id``.
+
+    ``offline_at`` (ISO) — момент события stream.offline, зафиксированный при постановке
+    джобы: от него считается длительность стрима. Перепланирования переносят его как есть.
+    ``None`` — джоба поставлена до того, как момент начали сохранять: длительность
+    неизвестна.
 
     Если Get Streams недоступен (статус неизвестен) — перезапланируется на
     ``_DEFERRED_OFFLINE_RETRY_MINUTES`` минут, всего не более
@@ -482,7 +660,7 @@ async def process_deferred_stream_offline(user_id: int, attempt: int = 1) -> Non
                 id=f"{_DEFERRED_OFFLINE_JOB_PREFIX}:{user_id}",
                 replace_existing=True,
                 misfire_grace_time=None,
-                kwargs={"user_id": user_id, "attempt": attempt + 1},
+                kwargs={"user_id": user_id, "attempt": attempt + 1, "offline_at": offline_at},
             )
         except Exception:
             logger.error(
@@ -508,23 +686,12 @@ async def process_deferred_stream_offline(user_id: int, attempt: int = 1) -> Non
         )
         return
 
-    behavior = tg.stream_offline_behavior or "keep"
-    if behavior == "delete" and tg.last_stream_message_id:
-        await service._telegram.delete_message(tg.stream_chat_id, tg.last_stream_message_id)  # noqa: SLF001
-    elif behavior == "message":
-        stream_url = f"https://twitch.tv/{user.login_name}"
-        message_text = render_stream_offline_message(tg, user.login_name, stream_url)
-        request_id = f"{_STREAM_OFFLINE_REQUEST_PREFIX}:{user_id}"
-        await service._telegram.send_message(  # noqa: SLF001
-            tg.stream_chat_id,
-            message_text,
-            request_id=request_id,
-            disable_web_page_preview=not tg.stream_link_preview_enabled,
-        )
-    # Чистим только online-id: offline-id заполняет колбэк доставки «Завершён».
+    # Данные стрима (last_stream_meta) читаются внутри — до того как очистятся вместе с online-id.
+    await service._apply_stream_offline_behavior(user, tg, _parse_offline_at(offline_at))  # noqa: SLF001
+    # Чистим только online-id (и данные стрима): offline-id заполняет колбэк доставки «Завершён».
     await service._clear_online_message_id(user_id)  # noqa: SLF001
     logger.info(
         "stream_offline_deferred: user_id=%s — окончание подтверждено, применён behavior=%s",
         user_id,
-        behavior,
+        tg.stream_offline_behavior or "keep",
     )

@@ -75,22 +75,47 @@
                             <input type="radio" name="tg-offline-behavior" value="message">
                             Отправить сообщение об окончании
                         </label>
+                        <label class="overlay-radio-option">
+                            <input type="radio" name="tg-offline-behavior" value="edit">
+                            Отредактировать пост о начале
+                        </label>
                     </fieldset>
                 </div>
                 <small class="overlay-copy-hint">
                     Окончание подтверждается через 15 минут после ухода стримера с эфира. Если стрим вернётся
                     раньше — ничего не удаляется и не отправляется. Само действие выполняется
-                    после подтверждения: удаление поста или сообщение об окончании.
+                    после подтверждения: удаление поста, сообщение об окончании — новым сообщением
+                    или вместо текста поста о начале.
                 </small>
             </div>
             <div class="toggle-label tg-column">
                 <span>Шаблон текста уведомления об окончании стрима</span>
                 <textarea id="tg-offline-template" class="tg-textarea" rows="3"
-                    placeholder="⚪️ Стрим завершён."></textarea>
+                    placeholder="Стрим {title} завершён.&#10;Длительность: {length}."></textarea>
                 <small class="overlay-copy-hint">
-                    Доступные плейсхолдеры: <code>{streamer}</code> — ник стримера,
-                    <code>{link}</code> — ссылка на стрим. Если оставить пустым — используется текст по умолчанию.
-                    Применяется при поведении «Отправить сообщение об окончании».
+                    Доступные плейсхолдеры: <code>{title}</code> — название стрима,
+                    <code>{length}</code> — сколько шёл стрим (например, «2ч 15м»),
+                    <code>{category}</code> — категория, <code>{streamer}</code> — ник стримера,
+                    <code>{login}</code> — ник латиницей, <code>{link}</code> — ссылка на стрим.
+                    Название и категория берутся на момент начала стрима; если данных нет —
+                    ник стримера и «—» вместо длительности. Если оставить пустым — используется
+                    текст по умолчанию. Применяется к «Отправить сообщение об окончании»
+                    и «Отредактировать пост о начале».
+                </small>
+            </div>
+            <div class="toggle-label tg-column">
+                <span>Кнопки под сообщением об окончании</span>
+                <textarea id="tg-offline-buttons" class="tg-textarea tg-textarea-mono" rows="3" spellcheck="false"
+                    aria-describedby="tg-offline-buttons-status tg-offline-buttons-hint"
+                    placeholder="Поле пустое — сообщение выйдет без кнопок"></textarea>
+                <div class="tg-buttons-preview" id="tg-offline-buttons-preview" aria-hidden="true"></div>
+                <div class="tg-buttons-status" id="tg-offline-buttons-status" aria-live="polite"></div>
+                <small class="overlay-copy-hint" id="tg-offline-buttons-hint">
+                    Тот же формат, что у кнопок поста о начале: <code>Текст | ссылка</code>. По умолчанию — одна
+                    кнопка «Канал» (<code>Канал | {link}</code>). При «Отредактировать пост о начале» заменяют
+                    кнопки поста, при «Отправить сообщение об окончании» идут под новым сообщением.<br>
+                    Плейсхолдеры те же: <code>{streamer}</code>, <code>{login}</code>, <code>{title}</code>,
+                    <code>{category}</code>, <code>{link}</code>. Оставьте поле пустым — сообщение выйдет без кнопок.
                 </small>
             </div>
             <div class="toggle-label tg-column">
@@ -157,7 +182,7 @@
                     Ссылка должна начинаться с <code>http://</code>, <code>https://</code> или <code>tg://</code>;
                     кнопок — не больше 8. Оставьте поле пустым — пост выйдет без кнопок.
                 </small>
-                <button id="tg-save-templates-btn" class="tg-save-template-btn" type="button">Сохранить шаблон</button>
+                <button id="tg-save-templates-btn" class="tg-save-template-btn" type="button">Сохранить шаблоны и кнопки</button>
             </div>
         </div>
 

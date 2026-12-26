@@ -15,6 +15,10 @@ from schemas.enums import ClipDeliveryKind, ClipDeliveryStatus
 
 # ── Настройки интеграции (основной сервис → фронтенд) ─────────────────────
 
+# `edit` — пост о начале заменяется на текст об окончании (TWI-42); значение строки без
+# CHECK-ограничения, колонки под него не нужно.
+StreamOfflineBehavior = Literal["delete", "message", "keep", "edit"]
+
 
 class TelegramSettingsSchema(BaseModel):
     """Текущие настройки Telegram-интеграции для панели управления."""
@@ -28,13 +32,15 @@ class TelegramSettingsSchema(BaseModel):
     is_connected: bool = False
 
     stream_notification_enabled: bool = False
-    stream_offline_behavior: Literal["delete", "message", "keep"] = "keep"
+    stream_offline_behavior: StreamOfflineBehavior = "keep"
     stream_message_template: str | None = None
     # Список кнопок под постом о начале стрима («Текст | ссылка» по кнопке в строке):
     # None — кнопки по умолчанию, "" — без кнопок (services/stream_buttons.py).
     stream_buttons: str | None = None
     stream_link_preview_enabled: bool = True
     stream_offline_message_template: str | None = None
+    # Кнопки под сообщением об окончании — тот же формат; по умолчанию «Канал».
+    stream_offline_buttons: str | None = None
     stream_restart_behavior: Literal["notify", "silent", "edit"] = "silent"
     stream_restart_message_template: str | None = None
 
@@ -54,11 +60,12 @@ class TelegramSettingsUpdateSchema(BaseModel):
     """Частичное обновление настроек Telegram-интеграции."""
 
     stream_notification_enabled: bool | None = None
-    stream_offline_behavior: Literal["delete", "message", "keep"] | None = None
+    stream_offline_behavior: StreamOfflineBehavior | None = None
     stream_message_template: str | None = None
     stream_buttons: str | None = None
     stream_link_preview_enabled: bool | None = None
     stream_offline_message_template: str | None = None
+    stream_offline_buttons: str | None = None
     stream_restart_behavior: Literal["notify", "silent", "edit"] | None = None
     stream_restart_message_template: str | None = None
     clips_enabled: bool | None = None
@@ -153,10 +160,13 @@ class DeleteMessageRequest(BaseModel):
 class EditMessageRequest(BaseModel):
     """Отредактировать текст сообщения в Telegram-чате по message_id.
 
-    Используется при детекте быстрого перезапуска стрима: сообщение об окончании
-    заменяется на текст перезапуска. Если редактирование не удалось (сообщение
-    удалено/недоступно) и задан ``fallback_message_text`` — TG-сервис отправляет
-    его как новое сообщение и возвращает его message_id в результате.
+    Окончание стрима (``stream_offline_behavior = edit``): пост о начале заменяется
+    на текст об окончании. ``inline_buttons`` — кнопки после редактирования: ``None`` —
+    не трогать клавиатуру, ``[]`` — убрать кнопки, список — поставить свои (Bot API не
+    гарантирует сохранение кнопок при редактировании без ``reply_markup``, поэтому
+    вызывающий всегда передаёт список явно). Если отредактировать не удалось (пост
+    удалили вручную) и задан ``fallback_message_text`` — TG-сервис отправляет его как
+    новое сообщение с теми же кнопками и возвращает его message_id в результате.
     """
 
     request_id: str
@@ -165,6 +175,7 @@ class EditMessageRequest(BaseModel):
     message_text: str
     fallback_message_text: str | None = None
     disable_web_page_preview: bool = False
+    inline_buttons: list[InlineButton] | None = Field(default=None, max_length=8)
 
 
 # ── Ответ TG-сервиса (через MQTT twibot/telegram/result/{request_id}) ──────

@@ -585,6 +585,146 @@ async def test_telegram_stream_buttons_empty_setting_means_no_buttons(front_page
     assert ("GET", "/api/user/telegram/settings") in [(c.method, c.path) for c in calls]
 
 
+async def _wait_offline_buttons(page: Page) -> None:
+    """Дождаться заполнения поля кнопок об окончании из настроек (loadSettings)."""
+    await page.wait_for_function(
+        "document.getElementById('tg-offline-buttons-status').textContent.includes('Кнопок')", timeout=10_000
+    )
+
+
+def _tg_posts(calls: list[APICall]) -> list[APICall]:
+    return [c for c in calls if c.path == "/api/user/telegram/settings" and c.method == "POST"]
+
+
+async def test_telegram_offline_end_options(front_page: Page, front_server_url: str) -> None:
+    """Окончание стрима: четвёртая радиоопция «Отредактировать пост о начале», текст об
+    окончании по умолчанию — с названием и длительностью, кнопки под ним — «Канал»."""
+    page = front_page
+    calls = await _open(page, front_server_url, "/panel/telegram")
+    await _wait_offline_buttons(page)
+
+    behavior = page.locator("input[name='tg-offline-behavior']")
+    assert await behavior.evaluate_all("(inputs) => inputs.map((input) => input.value)") == [
+        "keep",
+        "delete",
+        "message",
+        "edit",
+    ]
+    assert await behavior.evaluate_all(
+        "(inputs) => inputs.filter((input) => input.checked).map((input) => input.value)"
+    ) == ["keep"]
+    labels = [
+        text.strip() for text in await page.locator("label:has(input[name='tg-offline-behavior'])").all_text_contents()
+    ]
+    assert labels[-1] == "Отредактировать пост о начале"
+
+    assert await page.locator("#tg-offline-template").input_value() == (
+        "Стрим {title} завершён.\nДлительность: {length}."
+    )
+    assert await page.locator("#tg-offline-buttons").input_value() == "Канал | {link}"
+    assert await page.locator("#tg-offline-buttons-preview .tg-button-pill").all_text_contents() == ["Канал"]
+    assert "Кнопок: 1 из 8" in (await page.locator("#tg-offline-buttons-status").text_content() or "")
+
+    # Радио автосохраняется; списки кнопок в автосохранение не попадают.
+    await page.locator("input[name='tg-offline-behavior'][value='edit']").check()
+    await page.wait_for_timeout(300)
+    (post,) = _tg_posts(calls)
+    body = json.loads(post.body or "{}")
+    assert body["stream_offline_behavior"] == "edit"
+    assert "stream_buttons" not in body
+    assert "stream_offline_buttons" not in body
+
+
+async def test_telegram_offline_buttons_saved_only_when_changed(front_page: Page, front_server_url: str) -> None:
+    """Кнопки об окончании: нетронутое поле не уходит в запрос, изменённое сохраняет
+    «Сохранить шаблоны и кнопки», пустое уходит пустой строкой — сообщение без кнопок."""
+    page = front_page
+    calls = await _open(page, front_server_url, "/panel/telegram")
+    await _wait_offline_buttons(page)
+    field = page.locator("#tg-offline-buttons")
+    pills = page.locator("#tg-offline-buttons-preview .tg-button-pill")
+    status = page.locator("#tg-offline-buttons-status")
+
+    await page.locator("#tg-save-templates-btn").click()
+    await page.wait_for_timeout(150)
+    assert len(_tg_posts(calls)) == 1
+    assert "stream_offline_buttons" not in (_tg_posts(calls)[0].body or "")
+
+    await field.fill("Клипы | {link}\nЧат | https://t.me/{login}")
+    assert await pills.all_text_contents() == ["Клипы", "Чат"]
+    await page.locator("#tg-save-templates-btn").click()
+    await page.wait_for_timeout(150)
+    assert json.loads(_tg_posts(calls)[1].body or "{}")["stream_offline_buttons"] == (
+        "Клипы | {link}\nЧат | https://t.me/{login}"
+    )
+
+    # После сохранения список снова «нетронутый» — повторное сохранение его не шлёт.
+    await page.locator("#tg-save-templates-btn").click()
+    await page.wait_for_timeout(150)
+    assert "stream_offline_buttons" not in (_tg_posts(calls)[2].body or "")
+
+    await field.fill("")
+    assert "Сообщение выйдет без кнопок" in (await status.text_content() or "")
+    await page.locator("#tg-save-templates-btn").click()
+    await page.wait_for_timeout(150)
+    assert json.loads(_tg_posts(calls)[3].body or "{}")["stream_offline_buttons"] == ""
+
+
+async def test_telegram_both_button_lists_save_together(front_page: Page, front_server_url: str) -> None:
+    """Оба списка кнопок — в одном сохранении, каждое в своей настройке."""
+    page = front_page
+    calls = await _open(page, front_server_url, "/panel/telegram")
+    await _wait_offline_buttons(page)
+
+    await page.locator("#tg-stream-buttons").fill("Смотреть | {link}\nПоддержать | https://boosty.to/q")
+    await page.locator("#tg-offline-buttons").fill("Канал | {link}\nЧат | https://t.me/{login}")
+    await page.locator("#tg-save-templates-btn").click()
+    await page.wait_for_timeout(150)
+
+    (post,) = _tg_posts(calls)
+    body = json.loads(post.body or "{}")
+    assert body["stream_buttons"] == "Смотреть | {link}\nПоддержать | https://boosty.to/q"
+    assert body["stream_offline_buttons"] == "Канал | {link}\nЧат | https://t.me/{login}"
+
+
+async def test_telegram_offline_settings_restored_from_api(front_page: Page, front_server_url: str) -> None:
+    """Сохранённые поведение «edit», свой шаблон об окончании и свои кнопки возвращаются в поля."""
+    page = front_page
+    settings = {
+        **api_mocks.TELEGRAM_SETTINGS,
+        "stream_offline_behavior": "edit",
+        "stream_offline_message_template": "{streamer}: стрим шёл {length}",
+        "stream_offline_buttons": "Клипы | {link}",
+    }
+    await _open(page, front_server_url, "/panel/telegram", {("GET", "/api/user/telegram/settings"): (200, settings)})
+    await _wait_offline_buttons(page)
+
+    assert await page.locator("input[name='tg-offline-behavior'][value='edit']").is_checked()
+    assert await page.locator("#tg-offline-template").input_value() == "{streamer}: стрим шёл {length}"
+    assert await page.locator("#tg-offline-buttons").input_value() == "Клипы | {link}"
+    assert await page.locator("#tg-offline-buttons-preview .tg-button-pill").all_text_contents() == ["Клипы"]
+
+
+async def test_telegram_offline_buttons_server_error_names_the_list(front_page: Page, front_server_url: str) -> None:
+    """API отказал (400): текст ошибки — в тосте, с названием списка об окончании; список
+    не считается сохранённым и уйдёт снова."""
+    page = front_page
+    message = "Ничего не сохранено. Ошибка в списке кнопок об окончании: Строка 1: ожидается «Текст | ссылка»."
+    expect_console_error(page, "400")
+    overrides = {("POST", "/api/user/telegram/settings"): (400, {"title": "Ошибка", "message": message})}
+    calls = await _open(page, front_server_url, "/panel/telegram", overrides)
+    await _wait_offline_buttons(page)
+
+    await page.locator("#tg-offline-buttons").fill("Канал")
+    await page.locator("#tg-save-templates-btn").click()
+    await page.wait_for_selector(".notification.error")
+    assert message in (await page.locator(".notification.error .notification-body").text_content() or "")
+
+    await page.locator("#tg-save-templates-btn").click()
+    await page.wait_for_timeout(150)
+    assert json.loads(_tg_posts(calls)[1].body or "{}")["stream_offline_buttons"] == "Канал"
+
+
 async def test_telegram_clips_orientation_saved(front_page: Page, front_server_url: str) -> None:
     """Формат видео клипа: из настроек отмечен «Горизонтальный»; «Вертикальный» автосохраняется по клику,
     как остальные радио раздела (без кнопки сохранения)."""

@@ -17,6 +17,7 @@ from pydantic import BaseModel
 
 from schemas.telegram import (
     DeleteMessageRequest,
+    EditMessageRequest,
     InlineButton,
     SendDocumentRequest,
     SendMessageRequest,
@@ -32,6 +33,7 @@ class TelegramGateway:
     # Топик по типу запроса schemas/telegram.py.
     _TOPICS: dict[type[BaseModel], str] = {
         DeleteMessageRequest: "telegram/delete_message",
+        EditMessageRequest: "telegram/edit_message",
         SendDocumentRequest: "telegram/send_document",
         SendMessageRequest: "telegram/send_message",
         SendPhotoRequest: "telegram/send_photo",
@@ -99,6 +101,34 @@ class TelegramGateway:
     async def delete_message(self, chat_id: str, message_id: str) -> bool:
         payload = {"request_id": str(uuid4()), "chat_id": chat_id, "message_id": message_id}
         return await self._publish("telegram/delete_message", payload)
+
+    async def edit_message(
+        self,
+        chat_id: str,
+        message_id: str,
+        message_text: str,
+        *,
+        request_id: str | None = None,
+        fallback_message_text: str | None = None,
+        disable_web_page_preview: bool = False,
+        inline_buttons: list[InlineButton] | None = None,
+    ) -> bool:
+        """Отредактировать текст сообщения. ``inline_buttons`` — кнопки после редактирования:
+        ключ появляется в payload, когда список задан, в том числе пустой (``[]`` — убрать
+        кнопки); ``None`` — TG-сервис клавиатуру не трогает."""
+        payload: dict[str, Any] = {
+            "request_id": request_id or str(uuid4()),
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "message_text": message_text,
+        }
+        if fallback_message_text is not None:
+            payload["fallback_message_text"] = fallback_message_text
+        if disable_web_page_preview:
+            payload["disable_web_page_preview"] = True
+        if inline_buttons is not None:
+            payload["inline_buttons"] = [button.model_dump(mode="json") for button in inline_buttons]
+        return await self._publish("telegram/edit_message", payload)
 
     async def _publish(self, topic: str, payload: BaseModel | dict[str, Any], *, qos: int = 0) -> bool:
         if self._mqtt is None:
