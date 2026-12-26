@@ -190,6 +190,12 @@ poetry run uvicorn main:app --reload   # запустить дев-сервер
   `loop_scope="session"`). Не оставляйте в тестах бесконечные фоновые задачи (реальные
   websocket/upstream-циклы) — они утекают в общий loop; ждите только собственные задачи
   (см. `fire_and_forget_scope` в `test_stream_notifications.py`).
+- **Unit-тесты не изолированы от сети.** В локальном `.env` лежат реальные учётные данные
+  Twitch: тест, который собирает настоящий twitchAPI-клиент, идёт с ними в живой API
+  (валидация и refresh токена бота, чтение данных приложения). Тесты клиентов подменяют
+  единственную фабрику `_new_twitch_client` (`twitch/client/twitch.py`), а не класс
+  библиотеки. Переименовав точку создания клиента, до прогона suite проверь подмены по
+  старому имени: `rg -n "TwitchClient|_new_twitch_client" tests`.
 - **Готча dependency_overrides:** `lambda f=fake: f` как override НЕЛЬЗЯ — FastAPI/Pydantic
   трактует callable-default как factory и вызывает `fake()`, подменяя объект. Только замыкание
   без параметров: `def override(): return fake` (см. `_make_override` в `test_user_api.py`).
@@ -208,6 +214,10 @@ poetry run uvicorn main:app --reload   # запустить дев-сервер
 
 ## Соглашения по коду
 
+- **Приложение однопроцессное** (uvicorn без `--workers`, `Dockerfile`): SSEManager, чат-бот,
+  MQTT-клиент, планировщик и live-реестр `/flowviz` (`services/live_metrics.py`) живут в памяти
+  процесса. Второй worker разделил бы их состояние и live-числа и запускал бы джобы дважды;
+  новый in-memory синглтон — только с учётом этого (подробности — `docs/monitoring.md`).
 - Длина строки: 120 символов.
 - FastAPI-роуты с DI: `Annotated[T, Depends(Provide[Container.x])]` + `@inject`.
 - Не-endpoint функции берут зависимости через `from container_runtime import get_container`.
