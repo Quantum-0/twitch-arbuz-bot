@@ -58,7 +58,7 @@ class ClipsMetaResolver:
                 "game_name": self._get("g", str(clip["game_id"]) if clip.get("game_id") else None),
                 "duration": clip.get("duration"),
                 "video_id": video_id,
-                # Смещение в записи Twitch отдаёт с задержкой — кнопка «момент в VOD» не всегда есть.
+                # Смещение в записи Twitch отдаёт с задержкой — кнопка «Момент в VOD» не всегда есть.
                 "vod_offset": offset if isinstance(offset, int) else None,
                 "stream_title": self._get("v", video_id),
                 "language": clip.get("language"),

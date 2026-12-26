@@ -147,13 +147,13 @@ def build_clip_post(
     if duration:
         lines.append(f"⏱ {duration}")
 
-    buttons = [{"text": "клип", "url": url}]
+    buttons = [{"text": "Клип", "url": url}]
     if broadcaster_login:
-        buttons.append({"text": "канал", "url": channel_url(broadcaster_login)})
+        buttons.append({"text": "Канал", "url": channel_url(broadcaster_login)})
     video_id, vod_offset = meta.get("video_id"), meta.get("vod_offset")
     # Смещение в записи Twitch отдаёт с задержкой в несколько минут — кнопка не всегда есть.
     if video_id and isinstance(vod_offset, int):
-        buttons.append({"text": "момент в VOD", "url": vod_moment_url(video_id, vod_offset)})
+        buttons.append({"text": "Момент в VOD", "url": vod_moment_url(video_id, vod_offset)})
 
     return ClipPost(text=_join(lines), buttons=buttons)
 
@@ -169,9 +169,9 @@ def build_highlight_post(*, title: str, url: str, meta: dict[str, Any] | None) -
     if duration:
         lines.append(f"⏱ {duration}")
 
-    buttons = [{"text": "момент", "url": url}]
+    buttons = [{"text": "Момент", "url": url}]
     if meta.get("broadcaster_login"):
-        buttons.append({"text": "канал", "url": channel_url(meta["broadcaster_login"])})
+        buttons.append({"text": "Канал", "url": channel_url(meta["broadcaster_login"])})
     return ClipPost(text=_join(lines), buttons=buttons)
 
 

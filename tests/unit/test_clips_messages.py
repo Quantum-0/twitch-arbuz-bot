@@ -87,9 +87,9 @@ def test_clip_post_full() -> None:
     # Клип — первая ссылка: по ней Telegram строит превью поста.
     assert post.text.index(CLIP_URL) < post.text.index("blacknova03")
     assert post.buttons == [
-        {"text": "клип", "url": CLIP_URL},
-        {"text": "канал", "url": "https://www.twitch.tv/chewiemelodies"},
-        {"text": "момент в VOD", "url": "https://www.twitch.tv/videos/205586603?t=0h08m00s"},
+        {"text": "Клип", "url": CLIP_URL},
+        {"text": "Канал", "url": "https://www.twitch.tv/chewiemelodies"},
+        {"text": "Момент в VOD", "url": "https://www.twitch.tv/videos/205586603?t=0h08m00s"},
     ]
 
 
@@ -131,10 +131,10 @@ def test_clip_post_without_optional_data() -> None:
         "👤 Автор: Viewer\n"
         '📺 Канал: <a href="https://www.twitch.tv/streamer">streamer</a>'
     )
-    # Без video_id/vod_offset кнопки «момент в VOD» нет.
+    # Без video_id/vod_offset кнопки «Момент в VOD» нет.
     assert post.buttons == [
-        {"text": "клип", "url": CLIP_URL},
-        {"text": "канал", "url": "https://www.twitch.tv/streamer"},
+        {"text": "Клип", "url": CLIP_URL},
+        {"text": "Канал", "url": "https://www.twitch.tv/streamer"},
     ]
 
 
@@ -148,7 +148,7 @@ def test_clip_post_vod_button_requires_integer_offset() -> None:
         meta={"video_id": "123", "vod_offset": None},
     )
     assert "👤" not in post.text
-    assert [button["text"] for button in post.buttons] == ["клип", "канал"]
+    assert [button["text"] for button in post.buttons] == ["Клип", "Канал"]
 
 
 def test_clip_post_fits_caption_limit() -> None:
@@ -177,8 +177,8 @@ def test_highlight_post() -> None:
         "⏱ 12:34"
     )
     assert post.buttons == [
-        {"text": "момент", "url": "https://www.twitch.tv/videos/111"},
-        {"text": "канал", "url": "https://www.twitch.tv/streamer"},
+        {"text": "Момент", "url": "https://www.twitch.tv/videos/111"},
+        {"text": "Канал", "url": "https://www.twitch.tv/streamer"},
     ]
 
 

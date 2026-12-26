@@ -404,7 +404,7 @@ async def test_deliver_publishes_with_qos1_and_marks_sent() -> None:
     assert request.parse_mode == "HTML"
     assert request.idempotent is True
     assert request.message_text.startswith('🎬 <a href="' + CLIP_URL + '">Заголовок 3</a>')
-    assert [button.text for button in request.inline_buttons] == ["клип", "канал"]
+    assert [button.text for button in request.inline_buttons] == ["Клип", "Канал"]
     assert ledger.published_ids == [3, 4]
 
 
@@ -518,7 +518,7 @@ async def test_highlights_always_go_as_link(monkeypatch: pytest.MonkeyPatch) -> 
     request = mqtt.published[0][1]
     assert mqtt.published[0][0] == "telegram/send_message"
     assert request.message_text.startswith("⭐ ")
-    assert [button.text for button in request.inline_buttons] == ["момент", "канал"]
+    assert [button.text for button in request.inline_buttons] == ["Момент", "Канал"]
 
 
 @pytest.mark.asyncio
