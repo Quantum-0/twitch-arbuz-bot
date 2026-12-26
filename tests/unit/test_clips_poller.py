@@ -471,6 +471,7 @@ async def test_video_mode_uses_orientation(monkeypatch: pytest.MonkeyPatch) -> N
     assert request.caption.startswith("🎬 ")
     assert request.parse_mode == "HTML"
     assert request.idempotent is True
+    assert [button.text for button in request.inline_buttons or []] == ["Клип", "Канал"]
 
 
 @pytest.mark.asyncio
