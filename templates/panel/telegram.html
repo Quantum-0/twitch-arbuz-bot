@@ -138,6 +138,24 @@
                     <code>{title}</code> — название стрима, <code>{category}</code> — категория,
                     <code>{link}</code> — ссылка на стрим. Если оставить пустым — используется текст по умолчанию.
                 </small>
+            </div>
+            <div class="toggle-label tg-column">
+                <span>Кнопки под постом о начале стрима</span>
+                <textarea id="tg-stream-buttons" class="tg-textarea tg-textarea-mono" rows="4" spellcheck="false"
+                    aria-describedby="tg-stream-buttons-status tg-stream-buttons-hint"
+                    placeholder="Поле пустое — пост выйдет без кнопок"></textarea>
+                <div class="tg-buttons-preview" id="tg-stream-buttons-preview" aria-hidden="true"></div>
+                <div class="tg-buttons-status" id="tg-stream-buttons-status" aria-live="polite"></div>
+                <small class="overlay-copy-hint" id="tg-stream-buttons-hint">
+                    По одной кнопке в строке: <code>Текст | ссылка</code>. По умолчанию — одна кнопка
+                    «Смотреть» (<code>Смотреть | {link}</code>).<br>
+                    Плейсхолдеры: <code>{streamer}</code> — ник стримера, <code>{login}</code> — ник латиницей,
+                    <code>{title}</code> — название стрима, <code>{category}</code> — категория,
+                    <code>{link}</code> — ссылка на стрим. В ссылках удобнее <code>{link}</code> и <code>{login}</code>:
+                    ник, название и категория бывают с пробелами.<br>
+                    Ссылка должна начинаться с <code>http://</code>, <code>https://</code> или <code>tg://</code>;
+                    кнопок — не больше 8. Оставьте поле пустым — пост выйдет без кнопок.
+                </small>
                 <button id="tg-save-templates-btn" class="tg-save-template-btn" type="button">Сохранить шаблон</button>
             </div>
         </div>

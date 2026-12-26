@@ -7,6 +7,7 @@
 ``MQTTClient.publish`` сериализует словарь как есть).
 """
 
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -14,6 +15,7 @@ import pytest
 
 from schemas.telegram import (
     DeleteMessageRequest,
+    InlineButton,
     SendDocumentRequest,
     SendMessageRequest,
     SendPhotoRequest,
@@ -72,6 +74,28 @@ async def test_send_message_link_preview_flag_only_when_disabled(mqtt):
         "disable_web_page_preview": True,
     }
     assert mqtt.published[1][1] == {"request_id": "b", "chat_id": "42", "message_text": "пост"}
+
+
+async def test_send_message_inline_buttons_only_when_given(mqtt):
+    """Ключ ``inline_buttons`` появляется в payload только с непустым списком — контракт
+    остальных команд не меняется."""
+    gateway = TelegramGateway(mqtt)
+    buttons = [InlineButton(text="Смотреть", url="https://twitch.tv/x")]
+
+    await gateway.send_message("42", "пост", request_id="a", inline_buttons=[])
+    await gateway.send_message("42", "пост", request_id="b", inline_buttons=None)
+    await gateway.send_message("42", "пост", request_id="c", inline_buttons=buttons)
+
+    assert "inline_buttons" not in mqtt.published[0][1]
+    assert "inline_buttons" not in mqtt.published[1][1]
+    assert mqtt.published[2][1] == {
+        "request_id": "c",
+        "chat_id": "42",
+        "message_text": "пост",
+        "inline_buttons": [{"text": "Смотреть", "url": "https://twitch.tv/x"}],
+    }
+    # MQTTClient сериализует dict через json.dumps: кнопки — словарями, не моделями.
+    json.dumps(mqtt.published[2][1], ensure_ascii=False)
 
 
 async def test_send_photo_and_document_share_sticker_payload_shape(mqtt):

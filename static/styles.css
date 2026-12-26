@@ -2702,6 +2702,52 @@ q0ui-slider:not(:defined), q0ui-point-picker:not(:defined) { min-height: 28px; }
     border-color: var(--color-primary);
 }
 
+/* Поле-список «Текст | ссылка» (кнопки под постом о начале стрима): моноширинный шрифт —
+   видны разделители и выравнивание строк. */
+.tg-textarea-mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    line-height: 1.5;
+}
+
+/* Предпросмотр кнопок «как в Telegram» и строка состояния под полем. */
+.tg-buttons-preview {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    max-width: 720px;
+    margin-top: 6px;
+    padding: 10px 12px;
+    background: var(--color-bg-secondary);
+    border: 1px solid var(--color-border);
+    border-radius: 12px;
+}
+.tg-buttons-preview[hidden] {
+    display: none;
+}
+.tg-button-pill {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    padding: 5px 16px;
+    border-radius: 8px;
+    background: var(--color-bg);
+    color: var(--color-primary);
+    font-size: 14px;
+}
+html[data-theme="dark"] .tg-button-pill {
+    background: rgba(255, 255, 255, 0.09);
+}
+.tg-buttons-status {
+    max-width: 720px;
+    margin-top: 4px;
+    color: var(--color-text-muted);
+    font-size: 12px;
+}
+.tg-buttons-status.error {
+    color: var(--color-danger);
+}
+
 /* Кнопки в строках секции Telegram (бывшие инлайн-стили). */
 .tg-section-block .btn-danger {
     display: inline-block;

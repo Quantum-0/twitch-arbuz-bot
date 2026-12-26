@@ -5,6 +5,7 @@
 ходит ровно в те ручки и с теми телами, что ожидает бэк. Ошибки консоли и
 внешние вызовы роняет фикстура front_page."""
 
+import json
 from collections import Counter
 
 from playwright.async_api import Page
@@ -397,6 +398,113 @@ async def test_telegram_save_templates(front_page: Page, front_server_url: str) 
     await page.locator("#tg-save-templates-btn").click()
     await page.wait_for_timeout(150)
     assert ("POST", "/api/user/telegram/settings") in [(c.method, c.path) for c in calls]
+
+
+async def _wait_stream_buttons(page: Page) -> None:
+    """Дождаться заполнения поля кнопок из настроек (loadSettings)."""
+    await page.wait_for_function(
+        """() => {
+            const field = document.getElementById('tg-stream-buttons');
+            const status = document.getElementById('tg-stream-buttons-status');
+            return field && field.value !== '' && status && status.textContent !== '';
+        }""",
+        timeout=10_000,
+    )
+
+
+async def test_telegram_stream_buttons_default_list_and_save(front_page: Page, front_server_url: str) -> None:
+    """Кнопки под постом о начале стрима: настройку не трогали — в поле список по умолчанию, и
+    нетронутое поле не уходит в запрос; изменённое сохраняет «Сохранить шаблон»."""
+    page = front_page
+    calls = await _open(page, front_server_url, "/panel/telegram")
+    field = page.locator("#tg-stream-buttons")
+    await _wait_stream_buttons(page)
+    pills = page.locator("#tg-stream-buttons-preview .tg-button-pill")
+
+    assert await field.input_value() == "Смотреть | {link}"
+    assert await pills.all_text_contents() == ["Смотреть"]
+    assert "Кнопок: 1 из 8" in (await page.locator("#tg-stream-buttons-status").text_content() or "")
+
+    def tg_posts() -> list[APICall]:
+        return [c for c in calls if c.path == "/api/user/telegram/settings" and c.method == "POST"]
+
+    await page.locator("#tg-save-templates-btn").click()
+    await page.wait_for_timeout(150)
+    assert len(tg_posts()) == 1
+    assert "stream_buttons" not in (tg_posts()[0].body or "")  # поле не меняли
+
+    await field.fill("Смотреть | {link}\n\nПоддержать | https://boosty.to/q")
+    assert await pills.all_text_contents() == ["Смотреть", "Поддержать"]
+    await page.locator("#tg-save-templates-btn").click()
+    await page.wait_for_timeout(150)
+    assert len(tg_posts()) == 2
+    assert json.loads(tg_posts()[1].body or "{}")["stream_buttons"] == (
+        "Смотреть | {link}\n\nПоддержать | https://boosty.to/q"
+    )
+
+    # После сохранения список снова «нетронутый»: автосохранение тумблера его не шлёт.
+    await page.locator("#tg-stream-notif-toggle").click()
+    await page.wait_for_timeout(300)
+    assert len(tg_posts()) == 3
+    assert "stream_buttons" not in (tg_posts()[2].body or "")
+
+
+async def test_telegram_stream_buttons_invalid_line_shown_while_typing(front_page: Page, front_server_url: str) -> None:
+    """Неверная строка видна под полем сразу — с тем номером строки, что в поле; черновик
+    с ошибкой не мешает автосохранению тумблеров."""
+    page = front_page
+    calls = await _open(page, front_server_url, "/panel/telegram")
+    await _wait_stream_buttons(page)
+    status = page.locator("#tg-stream-buttons-status")
+
+    await page.locator("#tg-stream-buttons").fill("\nСмотреть | {link}\nПоддержать")
+
+    assert "Строка 3: ожидается «Текст | ссылка»" in (await status.text_content() or "")
+    assert "error" in ((await status.get_attribute("class")) or "")
+    assert await page.locator("#tg-stream-buttons-preview").is_hidden()
+
+    await page.locator("#tg-stream-notif-toggle").click()
+    await page.wait_for_timeout(300)
+    tg_posts = [c for c in calls if c.path == "/api/user/telegram/settings" and c.method == "POST"]
+    assert len(tg_posts) == 1
+    assert "stream_buttons" not in (tg_posts[0].body or "")
+
+
+async def test_telegram_stream_buttons_server_error_is_shown(front_page: Page, front_server_url: str) -> None:
+    """API отказал (400): текст ошибки — в тосте, список не считается сохранённым и уйдёт снова."""
+    page = front_page
+    message = "Кнопки не сохранены. Строка 2: ожидается «Текст | ссылка»."
+    expect_console_error(page, "400")
+    overrides = {("POST", "/api/user/telegram/settings"): (400, {"title": "Ошибка", "message": message})}
+    calls = await _open(page, front_server_url, "/panel/telegram", overrides)
+    await _wait_stream_buttons(page)
+
+    await page.locator("#tg-stream-buttons").fill("Смотреть | {link}\nПоддержать")
+    await page.locator("#tg-save-templates-btn").click()
+    await page.wait_for_selector(".notification.error")
+    assert message in (await page.locator(".notification.error .notification-body").text_content() or "")
+
+    await page.locator("#tg-save-templates-btn").click()
+    await page.wait_for_timeout(150)
+    tg_posts = [c for c in calls if c.path == "/api/user/telegram/settings" and c.method == "POST"]
+    assert len(tg_posts) == 2
+    assert json.loads(tg_posts[1].body or "{}")["stream_buttons"] == "Смотреть | {link}\nПоддержать"
+
+
+async def test_telegram_stream_buttons_empty_setting_means_no_buttons(front_page: Page, front_server_url: str) -> None:
+    """Сохранённый пустой список — пустое поле и «Пост выйдет без кнопок», а не список по умолчанию."""
+    page = front_page
+    settings = {**api_mocks.TELEGRAM_SETTINGS, "stream_buttons": ""}
+    calls = await _open(
+        page, front_server_url, "/panel/telegram", {("GET", "/api/user/telegram/settings"): (200, settings)}
+    )
+    await page.wait_for_function(
+        "document.getElementById('tg-stream-buttons-status').textContent.includes('без кнопок')", timeout=10_000
+    )
+
+    assert await page.locator("#tg-stream-buttons").input_value() == ""
+    assert await page.locator("#tg-stream-buttons-preview").is_hidden()
+    assert ("GET", "/api/user/telegram/settings") in [(c.method, c.path) for c in calls]
 
 
 async def test_telegram_clips_orientation_saved(front_page: Page, front_server_url: str) -> None:

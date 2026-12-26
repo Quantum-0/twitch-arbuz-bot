@@ -25,6 +25,7 @@ from schemas.telegram import (
 )
 from services.clips_messages import thumbnail_url
 from services.mqtt import MQTTClient
+from services.stream_buttons import StreamButtonsError, parse_stream_buttons
 from services.telegram_integration import reset_scope_fields
 from twitch.client.twitch import Twitch
 from utils.telegram import TG_CLIPS_BETA_USERS, ensure_telegram_settings, get_telegram_settings
@@ -35,6 +36,24 @@ router = APIRouter(prefix="/telegram", tags=["Telegram"])
 
 # Размеры превью для истории (шаблон Twitch требует подстановки): 16:9 под ячейку 120×68.
 _THUMBNAIL_SIZES = {ClipDeliveryKind.CLIP: (260, 147), ClipDeliveryKind.HIGHLIGHT: (320, 180)}
+
+
+def _prepare_stream_buttons(data: TelegramSettingsUpdateSchema) -> str | None:
+    """Проверить список кнопок из запроса; текст ошибки для 400 или None.
+
+    Поле из одних пробелов заменяется на ``""`` — то же, что пустое поле: пост без кнопок.
+    """
+    raw = data.stream_buttons
+    if raw is None:
+        return None
+    if not raw.strip():
+        data.stream_buttons = ""
+        return None
+    try:
+        parse_stream_buttons(raw)
+    except StreamButtonsError as exc:
+        return f"Кнопки не сохранены. {exc}."
+    return None
 
 
 @router.get("/settings")
@@ -58,6 +77,7 @@ async def get_telegram_settings_endpoint(
         stream_notification_enabled=tg.stream_notification_enabled,
         stream_offline_behavior=tg.stream_offline_behavior,
         stream_message_template=tg.stream_message_template,
+        stream_buttons=tg.stream_buttons,
         stream_link_preview_enabled=tg.stream_link_preview_enabled,
         stream_offline_message_template=tg.stream_offline_message_template,
         stream_restart_behavior=tg.stream_restart_behavior,
@@ -91,7 +111,12 @@ async def update_telegram_settings(
       созданы автоматически при подключении чата (см. ``handle_chat_connected``)
       или при следующем логине (см. ``login_callback_task``).
     При выключении — отписывается от EventSub.
+    Список кнопок ``stream_buttons`` проверяется до любых записей: неверная строка — 400
+    с номером строки, и ничего из запроса не сохраняется.
     """
+    if (error := _prepare_stream_buttons(data)) is not None:
+        return JSONResponse({"title": "Ошибка", "message": error}, 400)
+
     tg = await ensure_telegram_settings(db, user)
     # Автозагрузка клипов — поэтапный rollout, пока только бета-тестерам.
     if data.clips_enabled is True and user.login_name not in TG_CLIPS_BETA_USERS:

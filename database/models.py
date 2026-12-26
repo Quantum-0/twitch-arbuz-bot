@@ -978,6 +978,9 @@ class TelegramSettings(Base):
     )
     stream_offline_behavior: Mapped[str] = mapped_column(String, default="keep", server_default="keep", nullable=False)
     stream_message_template: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    # Кнопки-ссылки под постом о начале стрима: список «Текст | ссылка» по кнопке в строке.
+    # NULL — список по умолчанию, пустая строка — пост без кнопок (services/stream_buttons.py).
+    stream_buttons: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     last_stream_message_id: Mapped[str | None] = mapped_column(String, nullable=True, default=None)
     stream_link_preview_enabled: Mapped[bool] = mapped_column(
         Boolean, default=True, server_default=true(), nullable=False

@@ -12,7 +12,8 @@
 - ``stream.online`` при живой джобе → быстрый перезапуск: джоба отменяется;
   ``silent``/``edit`` — тишина, ``notify`` — сообщение о рестарте не чаще
   одного за W (Redis-CD ``telegram:restart_notify_cd``).
-- ``stream.online`` без джобы → новый стрим: обычный пост «начало стрима».
+- ``stream.online`` без джобы → новый стрим: обычный пост «начало стрима» с кнопками-ссылками
+  из ``stream_buttons`` (``services/stream_buttons.py``).
 - Джоба (``process_deferred_stream_offline``) → проверка Get Streams: онлайн →
   тихо выйти (гонка offline/online); офлайн → подтверждённое окончание:
   ``delete``/``message``/``keep`` по ``stream_offline_behavior``.
@@ -31,8 +32,10 @@ from sqlalchemy.orm import selectinload
 
 from config import settings
 from database.models import TelegramSettings, User
+from schemas.telegram import InlineButton
 from schemas.twitch import StreamOfflineSchema, StreamOnlineSchema
 from services.cache import Cache
+from services.stream_buttons import build_stream_buttons
 from services.telegram_gateway import TelegramGateway
 from twitch.client.twitch import Twitch
 from utils.observability import spawn_logged_task
@@ -220,6 +223,17 @@ class StreamNotificationsService:
         title, category = await self._fetch_stream_meta(user)
 
         message_text = render_stream_online_message(tg, channel_name, title, category, stream_url)
+        # Кнопки-ссылки под постом: список стримера с подставленными значениями, по умолчанию «Смотреть».
+        buttons = build_stream_buttons(
+            tg.stream_buttons,
+            {
+                "streamer": channel_name,
+                "login": payload.event.broadcaster_user_login,
+                "title": title,
+                "category": category,
+                "link": stream_url,
+            },
+        )
 
         # Старый offline-msg больше не актуален (на случай потерянного stream.offline).
         await self._set_stream_message_ids(user.id, online_message_id=tg.last_stream_message_id)
@@ -230,6 +244,7 @@ class StreamNotificationsService:
             message_text,
             request_id=request_id,
             disable_web_page_preview=not tg.stream_link_preview_enabled,
+            inline_buttons=[InlineButton(text=button.text, url=button.url) for button in buttons] or None,
         )
 
     async def _cancel_deferred_stream_offline(self, user_id: int) -> bool:

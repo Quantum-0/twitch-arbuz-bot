@@ -110,6 +110,7 @@ def make_tg(**overrides) -> SimpleNamespace:
         "stream_notification_enabled": True,
         "stream_chat_id": "100",
         "stream_message_template": None,
+        "stream_buttons": None,
         "stream_offline_message_template": None,
         "stream_restart_message_template": None,
         "stream_restart_behavior": None,
@@ -274,6 +275,49 @@ async def test_online_new_stream_publishes_message(fake_container):
     assert "Тестовый стрим" in payload["message_text"]
     assert "Just Chatting" in payload["message_text"]
     assert "disable_web_page_preview" not in payload  # preview включён
+    # Настройку кнопок стример не трогал — кнопка по умолчанию «Смотреть».
+    assert payload["inline_buttons"] == [{"text": "Смотреть", "url": "https://twitch.tv/quantum075"}]
+
+
+async def test_online_custom_buttons_published(fake_container):
+    user = make_user(make_tg(stream_buttons="Поддержать | https://boosty.to/q\n\nКатегория | {link}"))
+    stream = SimpleNamespace(title="Тестовый стрим", game_name="Just Chatting")
+    service, _ = make_service(user, twitch=FakeTwitch(streams={user: stream}))
+    mqtt = service._telegram._mqtt
+
+    async with fire_and_forget_scope():
+        await service.handle_stream_online(online_payload())
+
+    assert mqtt.published[0][1]["inline_buttons"] == [
+        {"text": "Поддержать", "url": "https://boosty.to/q"},
+        {"text": "Категория", "url": "https://twitch.tv/quantum075"},
+    ]
+
+
+async def test_online_empty_buttons_send_post_without_keyboard(fake_container):
+    user = make_user(make_tg(stream_buttons=""))
+    service, _ = make_service(user)
+    mqtt = service._telegram._mqtt
+
+    async with fire_and_forget_scope():
+        await service.handle_stream_online(online_payload())
+
+    assert len(mqtt.published) == 1
+    assert "inline_buttons" not in mqtt.published[0][1]
+
+
+async def test_online_button_broken_by_substitution_is_dropped(fake_container):
+    """Категория с пробелом ломает ссылку — пост уходит, просто без этой кнопки."""
+    user = make_user(make_tg(stream_buttons="Категория | https://twitch.tv/directory/game/{category}"))
+    stream = SimpleNamespace(title="Тестовый стрим", game_name="Just Chatting")
+    service, _ = make_service(user, twitch=FakeTwitch(streams={user: stream}))
+    mqtt = service._telegram._mqtt
+
+    async with fire_and_forget_scope():
+        await service.handle_stream_online(online_payload())
+
+    assert len(mqtt.published) == 1
+    assert "inline_buttons" not in mqtt.published[0][1]
 
 
 async def test_online_preview_disabled_flag(fake_container):
@@ -319,6 +363,7 @@ async def test_online_quick_restart_notify_respects_cooldown(fake_container):
     await restart()
     assert len(mqtt.published) == 1
     assert mqtt.published[0][1]["message_text"] == _STREAM_RESTART_TEXT
+    assert "inline_buttons" not in mqtt.published[0][1]  # кнопки — только у поста о начале
 
     # Второй рестарт в том же окне — CD активен, не дублируем.
     await restart()

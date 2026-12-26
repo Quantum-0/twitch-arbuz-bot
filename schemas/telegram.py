@@ -30,6 +30,9 @@ class TelegramSettingsSchema(BaseModel):
     stream_notification_enabled: bool = False
     stream_offline_behavior: Literal["delete", "message", "keep"] = "keep"
     stream_message_template: str | None = None
+    # Список кнопок под постом о начале стрима («Текст | ссылка» по кнопке в строке):
+    # None — кнопки по умолчанию, "" — без кнопок (services/stream_buttons.py).
+    stream_buttons: str | None = None
     stream_link_preview_enabled: bool = True
     stream_offline_message_template: str | None = None
     stream_restart_behavior: Literal["notify", "silent", "edit"] = "silent"
@@ -53,6 +56,7 @@ class TelegramSettingsUpdateSchema(BaseModel):
     stream_notification_enabled: bool | None = None
     stream_offline_behavior: Literal["delete", "message", "keep"] | None = None
     stream_message_template: str | None = None
+    stream_buttons: str | None = None
     stream_link_preview_enabled: bool | None = None
     stream_offline_message_template: str | None = None
     stream_restart_behavior: Literal["notify", "silent", "edit"] | None = None

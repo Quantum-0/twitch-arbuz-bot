@@ -133,6 +133,7 @@ class TestGetSettings:
         assert body["stickers_mode"] == "photo"
         assert body["clips_enabled"] is False
         assert body["stickers_enabled"] is False
+        assert body["stream_buttons"] is None  # строки настроек нет — кнопки по умолчанию
 
     async def test_with_row_real_values(self, client, user_auth_mock, db_session, test_user):
         await make_tg_settings(
@@ -142,6 +143,7 @@ class TestGetSettings:
             stream_chat_title="Stream Chat",
             stream_notification_enabled=True,
             stickers_mode="document",
+            stream_buttons="Смотреть | {link}\nПоддержать | https://boosty.to/q",
         )
         resp = await client.get("/api/user/telegram/settings")
         body = resp.json()
@@ -150,6 +152,7 @@ class TestGetSettings:
         assert body["stream_chat_title"] == "Stream Chat"
         assert body["stream_notification_enabled"] is True
         assert body["stickers_mode"] == "document"
+        assert body["stream_buttons"] == "Смотреть | {link}\nПоддержать | https://boosty.to/q"
 
 
 class TestUpdateSettings:
@@ -185,6 +188,50 @@ class TestUpdateSettings:
         with provide_overrides(route, {"twitch": twitch_fake}):
             resp = await client.post("/api/user/telegram/settings", json={"clips_orientation": "square"})
         assert resp.status_code == 422
+
+    async def test_stream_buttons_saved_verbatim(self, client, user_auth_mock, db_session, test_user, twitch_fake):
+        """Список кнопок хранится как ввёл стример и в том же виде возвращается в панель."""
+        route = tg_routes.update_telegram_settings
+        raw = "Смотреть | {link}\n\nПоддержать | https://boosty.to/q"
+        with provide_overrides(route, {"twitch": twitch_fake}):
+            resp = await client.post("/api/user/telegram/settings", json={"stream_buttons": raw})
+        assert resp.status_code == 200
+        tg = await get_tg(db_session, test_user)
+        assert tg.stream_buttons == raw
+        body = (await client.get("/api/user/telegram/settings")).json()
+        assert body["stream_buttons"] == raw
+
+    async def test_stream_buttons_blank_saved_as_empty(
+        self, client, user_auth_mock, db_session, test_user, twitch_fake
+    ):
+        """Пустое поле (и одни пробелы тоже) — пост без кнопок, а не список по умолчанию."""
+        route = tg_routes.update_telegram_settings
+        with provide_overrides(route, {"twitch": twitch_fake}):
+            resp = await client.post("/api/user/telegram/settings", json={"stream_buttons": "  \n\t "})
+        assert resp.status_code == 200
+        tg = await get_tg(db_session, test_user)
+        assert tg.stream_buttons == ""
+        body = (await client.get("/api/user/telegram/settings")).json()
+        assert body["stream_buttons"] == ""
+
+    @pytest.mark.parametrize("raw", ["Смотреть", "Текст | ftp://a.b", "Чат | {nope}", "\nСмотреть"])
+    async def test_stream_buttons_invalid_400_saves_nothing(
+        self, client, user_auth_mock, db_session, test_user, twitch_fake, raw
+    ):
+        """Неверная строка — 400 с номером строки, и ничего из запроса не сохраняется."""
+        await make_tg_settings(db_session, test_user, stream_message_template="Старый шаблон")
+        route = tg_routes.update_telegram_settings
+        with provide_overrides(route, {"twitch": twitch_fake}):
+            resp = await client.post(
+                "/api/user/telegram/settings",
+                json={"stream_buttons": raw, "stream_message_template": "Новый шаблон"},
+            )
+        assert resp.status_code == 400
+        assert resp.json()["title"] == "Ошибка"
+        assert resp.json()["message"].startswith("Кнопки не сохранены. Строка")
+        tg = await get_tg(db_session, test_user)
+        assert tg.stream_buttons is None
+        assert tg.stream_message_template == "Старый шаблон"
 
     async def test_update_without_toggle_change_skips_subscriptions(
         self, client, user_auth_mock, db_session, test_user, twitch_fake

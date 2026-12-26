@@ -17,6 +17,7 @@ from pydantic import BaseModel
 
 from schemas.telegram import (
     DeleteMessageRequest,
+    InlineButton,
     SendDocumentRequest,
     SendMessageRequest,
     SendPhotoRequest,
@@ -58,7 +59,10 @@ class TelegramGateway:
         *,
         request_id: str | None = None,
         disable_web_page_preview: bool = False,
+        inline_buttons: list[InlineButton] | None = None,
     ) -> bool:
+        """Отправить текст. ``inline_buttons`` — кнопки-ссылки под сообщением: ключ появляется
+        в payload только когда кнопки заданы (контракт остальных команд не меняется)."""
         payload: dict[str, Any] = {
             "request_id": request_id or str(uuid4()),
             "chat_id": chat_id,
@@ -66,6 +70,8 @@ class TelegramGateway:
         }
         if disable_web_page_preview:
             payload["disable_web_page_preview"] = True
+        if inline_buttons:
+            payload["inline_buttons"] = [button.model_dump(mode="json") for button in inline_buttons]
         return await self._publish("telegram/send_message", payload)
 
     async def send_photo(
