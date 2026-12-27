@@ -1,10 +1,13 @@
 # ruff: noqa: S101, ARG001, ARG002
 
+import re
 from base64 import b64encode
 
 import pytest
 
 from config import settings
+
+_MONTH_YEAR = re.compile(r"^[А-ЯЁ][а-яё]+ \d{4}$")  # «Декабрь 2026»
 
 
 @pytest.mark.asyncio
@@ -384,6 +387,22 @@ async def test_cmdlist_unknown_streamer_is_404(client, user_auth_mock):
 async def test_todo(client, user_auth_mock):
     resp = await client.get("/kinda_roadmap")
     assert resp.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_roadmap_one_entry_per_month(client, user_auth_mock):
+    """Один месяц — одна запись (AGENTS.md, «Roadmap»): новый пункт дописывается в существующую запись.
+
+    Проверяются только даты вида «<Месяц Год>»: ручные записи владельца за 2025 год с диапазоном
+    дней («27-31 июля 2025») могут повторяться.
+    """
+    resp = await client.get("/kinda_roadmap")
+    assert resp.status_code == 200
+    dates = re.findall(r'roadmap-circle">(.*?)</div>', resp.text)
+    assert dates, "даты не нашлись — поменялась вёрстка `templates/roadmap.html`"
+    months = [date for date in dates if _MONTH_YEAR.match(date)]
+    duplicated = sorted({month for month in months if months.count(month) > 1})
+    assert not duplicated, f"несколько записей за один месяц: {duplicated}"
 
 
 @pytest.mark.asyncio
