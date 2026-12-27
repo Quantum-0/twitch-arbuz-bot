@@ -57,6 +57,7 @@
     <source src="/static/sounds/sticker-pop.mp3" type="audio/mpeg">
 </audio>
 
+<script src="{{ static_url('js/sse-reconnect.js') }}"></script>
 <script>
     const SSE_URL = "{{ request.base_url }}sse/{{ channel_id }}/ai-sticker";
     const RETRY_URL = "{{ request.base_url }}api/user/not-shown-sticker-id?channel={{ channel_id }}";
@@ -72,33 +73,32 @@
 
     let zIndexCounter = 1;
 
-    const eventSource = new EventSource(SSE_URL);
+    // Соединение переживает перекат сервера (sse-reconnect.js): иначе после 502 от
+    // прокси браузер закрыл бы его насовсем — показ стикеров останавливался бы до
+    // перезагрузки источника в OBS, а награды возвращали баллы.
+    connectEventSource(SSE_URL, {
+        onopen: () => {
+            // При (ре)коннекте сразу проверяем пропущенные стикеры — чтобы те, что
+            // были сгенерированы в окно разрыва соединения, прилетели мгновенно,
+            // не дожидаясь ближайшего 30-секундного опроса.
+            checkMissingStickers();
+        },
 
-    eventSource.onopen = () => {
-        // При (ре)коннекте сразу проверяем пропущенные стикеры — чтобы те, что
-        // были сгенерированы в окно разрыва соединения, прилетели мгновенно,
-        // не дожидаясь ближайшего 30-секундного опроса.
-        checkMissingStickers();
-    };
+        onmessage: (event) => {
+            try {
+                const data = JSON.parse(event.data);
+                const fileId = data.sticker_file_id;
 
-    eventSource.onmessage = (event) => {
-        try {
-            const data = JSON.parse(event.data);
-            const fileId = data.sticker_file_id;
-
-            if (fileId) {
-                // Формируем полный URL к картинке
-                const fullImageUrl = `${IMAGE_BASE_URL}${fileId}?mark_viewed=1&t=${new Date().getTime()}`;
-                spawnImage(fullImageUrl);
+                if (fileId) {
+                    // Формируем полный URL к картинке
+                    const fullImageUrl = `${IMAGE_BASE_URL}${fileId}?mark_viewed=1&t=${new Date().getTime()}`;
+                    spawnImage(fullImageUrl);
+                }
+            } catch (e) {
+                console.error("SSE parse error:", e);
             }
-        } catch (e) {
-            console.error("SSE parse error:", e);
-        }
-    };
-
-    eventSource.onerror = (e) => {
-        console.error("SSE error:", e);
-    };
+        },
+    });
 
     // --- Логика Retry (Polling) ---
     async function checkMissingStickers() {

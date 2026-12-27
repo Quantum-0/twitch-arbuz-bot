@@ -16,6 +16,7 @@
 </head>
 <body>
 <div id="unlock">Click to enable TTS</div>
+<script src="{{ static_url('js/sse-reconnect.js') }}"></script>
 <script>
     // ── Настройки из сервера ───────────────────────────────────
     const CHANNEL_ID = {{ channel_id|tojson }};
@@ -84,32 +85,31 @@
     // ───────────────────────────────────────────────────────────
 
     // ── SSE-клиент ──────────────────────────────────────────────
-    let eventSource = null;
+    // Соединение переживает перекат сервера (sse-reconnect.js): иначе после 502 от
+    // прокси браузер закрыл бы его насовсем — озвучка останавливалась бы до
+    // перезагрузки источника в OBS, а награды возвращали баллы.
+    let sse = null;
 
     function connectSSE() {
-        if (eventSource) {
-            eventSource.close();
+        if (sse) {
+            sse.close();
         }
-        eventSource = new EventSource(SSE_URL);
+        sse = connectEventSource(SSE_URL, {
+            onopen: () => {
+                console.log("[SSE] Connected to TTS channel");
+            },
 
-        eventSource.onopen = () => {
-            console.log("[SSE] Connected to TTS channel");
-        };
-
-        eventSource.onmessage = (event) => {
-            try {
-                const data = JSON.parse(event.data);
-                if (data.text) {
-                    enqueue(data.text, data.model);
+            onmessage: (event) => {
+                try {
+                    const data = JSON.parse(event.data);
+                    if (data.text) {
+                        enqueue(data.text, data.model);
+                    }
+                } catch (e) {
+                    console.error("SSE parse error:", e);
                 }
-            } catch (e) {
-                console.error("SSE parse error:", e);
-            }
-        };
-
-        eventSource.onerror = (e) => {
-            console.warn("[SSE] error:", e);
-        };
+            },
+        });
     }
     // ───────────────────────────────────────────────────────────
 

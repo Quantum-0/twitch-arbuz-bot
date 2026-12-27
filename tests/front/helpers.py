@@ -59,3 +59,43 @@ def expect_console_error(page: Page, marker: str) -> None:
         allowed = []
         page._front_allowed_console_errors = allowed  # type: ignore[attr-defined]
     allowed.append(marker)
+
+
+# Фиктивный EventSource (init-скрипт Playwright): сеть не нужна, события соединения
+# вызываем вручную. Все созданные соединения — в window.__esAll по порядку создания,
+# последнее — в window.__es; readyState — как у настоящего.
+FAKE_EVENT_SOURCE = """
+(() => {
+    window.__esAll = [];
+    window.EventSource = class {
+        static CONNECTING = 0;
+        static OPEN = 1;
+        static CLOSED = 2;
+        constructor(url) {
+            this.url = url;
+            this.readyState = 0;
+            window.__es = this;
+            window.__esAll.push(this);
+        }
+        close() { this.readyState = 2; }
+    };
+})();
+"""
+
+# readyState соединения в событии error.
+SSE_CONNECTING = 0  # обрыв сети — браузер переподключается сам
+SSE_CLOSED = 2  # HTTP-ошибка — браузер закрыл соединение насовсем
+
+
+async def fire_sse_error(page: Page, index: int, ready_state: int) -> None:
+    """Событие error у соединения №index (по порядку создания) с заданным readyState —
+    как его видит страница при обрыве сети (CONNECTING) и HTTP-ошибке (CLOSED)."""
+    await page.evaluate(
+        "([i, state]) => { const es = window.__esAll[i]; es.readyState = state; es.onerror(); }",
+        [index, ready_state],
+    )
+
+
+async def sse_urls(page: Page) -> list[str]:
+    """URL всех созданных фиктивных соединений, по порядку создания."""
+    return await page.evaluate("window.__esAll.map(es => es.url)")

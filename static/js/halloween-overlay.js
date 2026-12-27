@@ -4,7 +4,8 @@
    Halloween overlay для twitch-bot
    Порт из ~/Downloads/halloween-overlay/overlay/overlay.js
    Изменения:
-     - SSE twitch-events канал вместо прямого /events
+     - SSE twitch-events канал вместо прямого /events (через sse-reconnect.js —
+       переживает перекат сервера)
      - chat-listener.js для чат-сообщений (chat:message events)
      - windX импульс для листиков при !шуш/!фуф/!дуть/!дунуть
      - POST /api/user/eventsub при загрузке + heartbeat
@@ -477,12 +478,15 @@ function connectBackend() {
     console.warn('[halloween] CHANNEL_ID not defined, skipping SSE');
     return;
   }
-  const es = new EventSource(`/sse/${CHANNEL_ID}/twitch-events`);
-  es.onopen = () => console.log('[halloween] SSE twitch-events подключено');
-  es.onmessage = (e) => {
-    try { handleServerEvent(JSON.parse(e.data)); } catch (err) { console.error(err); }
-  };
-  es.onerror = () => console.warn('[halloween] SSE нет соединения, браузер повторит');
+  // Соединение через sse-reconnect.js: обрыв сети EventSource переживёт и сам, а на
+  // HTTP-ошибку (502 от прокси, пока сервис перезапускается) браузер закрывает его
+  // насовсем — тогда соединение пересоздаём мы.
+  connectEventSource(`/sse/${CHANNEL_ID}/twitch-events`, {
+    onopen: () => console.log('[halloween] SSE twitch-events подключено'),
+    onmessage: (e) => {
+      try { handleServerEvent(JSON.parse(e.data)); } catch (err) { console.error(err); }
+    },
+  });
 }
 
 

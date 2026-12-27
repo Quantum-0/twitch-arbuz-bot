@@ -43,6 +43,10 @@
 7. PNG в S3 (`services/s3.py`) + метаданные в `GeneratedImage` → broadcast
    `sticker_file_id` в SSE `ai-sticker` → показ на оверлее `/overlay/ai-sticker`.
    `get_unshown`/`get_sticker` — выдача неотображённых (после перезагрузки оверлея).
+   Оверлей пересоздаёт SSE-соединение сам после переката сервера
+   (`static/js/sse-reconnect.js`, пауза до 15 с) и на переподключении сразу
+   опрашивает `get_unshown`; пока не переподключился, награда отклоняется как при
+   неподключённом оверлее (шаг 1).
    SSE `ai-sticker` и `not-shown-sticker-id` публичны и без секрета — даже при скрытой
    из профиля галерее (`ai_stickers_show_in_profile=False`): почему, см.
    `docs/overlays.md` («SSE-инфраструктура»).

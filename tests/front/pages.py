@@ -286,6 +286,27 @@ def _overlay_ai_sticker(base_url: str) -> dict[str, Any]:
     }
 
 
+def _overlay_tts(base_url: str) -> dict[str, Any]:
+    """Оверлей TTS: канал без своих настроек — модель по умолчанию
+    (routers/web/overlays.py:overlay_tts)."""
+    return {
+        "request": MockRequest(base_url),
+        "channel_id": 42,
+        "model": "neco-arc",
+        "tts_speech_url": f"{base_url}overlay/tts/speech",
+    }
+
+
+def _overlay_halloween(base_url: str) -> dict[str, Any]:
+    """Оверлей Halloween без ключа в ссылке: подписка EventSub и временные команды
+    пропускаются, остаются SSE twitch-events и чат."""
+    return {
+        "request": MockRequest(base_url),
+        "channel_id": 42,
+        "channel_name": "mock_streamer",
+    }
+
+
 def _ui_demo(base_url: str) -> dict[str, Any]:
     return {"request": MockRequest(base_url), "user": None}
 
@@ -467,6 +488,8 @@ PAGES: tuple[PageSpec, ...] = (
     PageSpec("/panel/ai-stickers", "ai_stickers.html", _ai_stickers),
     PageSpec("/overlay/water", "overlays/water.html", _overlay_water),
     PageSpec("/overlay/ai-sticker", "overlays/imggen.html", _overlay_ai_sticker),
+    PageSpec("/overlay/tts", "overlays/tts.html", _overlay_tts),
+    PageSpec("/overlay/halloween", "overlays/halloween.html", _overlay_halloween),
     PageSpec("/dock/slovotron", "docks/slovotron.html", _dock_slovotron),
     PageSpec("/ui-demo", "ui-demo.html", _ui_demo),
     PageSpec("/streamers", "streamers.html", _streamers),
@@ -535,7 +558,9 @@ PAGE_MARKERS: dict[str, tuple[str, ...]] = {
     "/panel/tts": ("toggle-switch", "tts.js"),
     "/panel/ai-stickers": ("balance-card", "ai-stickers.js"),
     "/overlay/water": ("static/js/water.js", "sse/${CHANNEL_ID}/reward", "background: transparent"),
-    "/overlay/ai-sticker": ("/sse/42/ai-sticker", "api/user/not-shown-sticker-id?channel=42"),
+    "/overlay/ai-sticker": ("/sse/42/ai-sticker", "api/user/not-shown-sticker-id?channel=42", "js/sse-reconnect.js"),
+    "/overlay/tts": ("/sse/${CHANNEL_ID}/tts", "overlay/tts/speech", "js/sse-reconnect.js"),
+    "/overlay/halloween": ("js/sse-reconnect.js", "js/halloween-overlay.js", "const CHANNEL_ID = 42;"),
     "/dock/slovotron": (
         "sse/42/slovotron?secret=mock-secret",
         "'X-Overlay-Secret': 'mock-secret'",

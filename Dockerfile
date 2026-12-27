@@ -11,6 +11,8 @@ COPY static/js ./static/js
 
 # water.js — симуляция жидкости на горячем цикле: control-flow-flattening и
 # dead-code-injection превращают её в слайд-шоу. Секретов в файле нет — отдаём как есть.
+# sse-reconnect.js объявляет глобал connectEventSource для скриптов страниц оверлеев —
+# этими флагами он сохраняется; renameGlobals включать нельзя.
 RUN mkdir -p static_dist/js && \
     for f in static/js/*.js; do \
         if [ "$(basename "$f")" = "water.js" ]; then continue; fi; \

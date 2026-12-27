@@ -13,31 +13,18 @@ import pytest_asyncio
 from PIL import Image
 from playwright.async_api import Page
 
-from tests.front import api_mocks
+from tests.front import api_mocks, helpers
 
 REWARD_ID = api_mocks.REWARDS[0]["id"]
 OTHER_REWARD = api_mocks.REWARDS[2]["id"]
 
-# Счётчик requestAnimationFrame — видим, рисует ли оверлей кадры; EventSource — заглушка
-# с readyState, как у настоящего (все созданные соединения — в window.__esAll).
-FAKE_EVENT_SOURCE = """
+# Счётчик requestAnimationFrame — видим, рисует ли оверлей кадры. EventSource —
+# фиктивный класс из helpers (все созданные соединения — в window.__esAll).
+RAF_COUNTER = """
 (() => {
     window.__raf = 0;
     const raf = window.requestAnimationFrame.bind(window);
     window.requestAnimationFrame = (cb) => { window.__raf++; return raf(cb); };
-    window.__esAll = [];
-    window.EventSource = class {
-        static CONNECTING = 0;
-        static OPEN = 1;
-        static CLOSED = 2;
-        constructor(url) {
-            this.url = url;
-            this.readyState = 0;
-            window.__es = this;
-            window.__esAll.push(this);
-        }
-        close() { this.readyState = 2; }
-    };
 })();
 """
 
@@ -48,7 +35,8 @@ async def _webgl_available(page: Page, server_url: str) -> bool:
 
 
 async def _open_overlay(page: Page, server_url: str) -> None:
-    await page.add_init_script(FAKE_EVENT_SOURCE)
+    await page.add_init_script(helpers.FAKE_EVENT_SOURCE)
+    await page.add_init_script(RAF_COUNTER)
     await page.goto(server_url + "overlay/water")
     await page.wait_for_function("window.__es !== undefined", timeout=15_000)
 
