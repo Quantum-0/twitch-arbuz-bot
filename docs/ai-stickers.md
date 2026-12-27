@@ -14,6 +14,12 @@
 - **Провайдер — aitunnel** (env `OPENAI_BASE_URL`, `config.py:AISettings.base_url`).
   Решение зафиксировано: переход на routerai невыгоден (нет `gpt-image-2` и
   эндпоинта `/images/edits`, `glm-5.2` дороже на ~22–38%) — провайдера не менять.
+- Адрес провайдера берётся **только** из `OPENAI_BASE_URL` (дефолт — aitunnel). У поля
+  есть `validation_alias`: без него голый `BASE_URL` из `.env` заполнял его адресом
+  сайта (pydantic-settings подмешивает такие имена во все классы настроек), клиент
+  ходил в собственный FastAPI, и каждая генерация падала с 404 (TWI-45). Совпадение
+  адреса провайдера с адресом сайта — ошибка старта
+  (`Settings._ai_base_url_is_not_own_site`); инвариант имён — `tests/unit/test_config.py`.
 
 ## Пайплайн (`services/stickers.py:build_sticker`)
 

@@ -1,6 +1,8 @@
+from typing import Self
+from urllib.parse import urlsplit
 from uuid import UUID
 
-from pydantic import AnyHttpUrl, Field, SecretStr, field_validator
+from pydantic import AnyHttpUrl, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from twitchAPI.type import AuthScope
 
@@ -152,7 +154,11 @@ class AISettings(BaseSettings):
     """ИИ-генерация (провайдер aitunnel, env OPENAI_*; менять на routerai нельзя)."""
 
     api_key: SecretStr
-    base_url: str = "https://api.aitunnel.ru/v1/"
+    # Адрес провайдера — только OPENAI_BASE_URL. Алиас обязателен: DotEnvSettingsSource
+    # подмешивает в класс все имена .env, не совпавшие с «префикс + поле» (env_prefix
+    # на .env-файл не действует), и без алиаса поле заполнялось голым BASE_URL —
+    # адресом сайта. Клиент ходил в собственный FastAPI, генерация падала с 404 (TWI-45).
+    base_url: str = Field(default="https://api.aitunnel.ru/v1/", validation_alias="OPENAI_BASE_URL")
     # Алиасы — исторические имена энвов без префикса OPENAI_ (файлы .env не меняем).
     # 0.37-0.54; 2.5-4 => 0.49 -- 4.42
     cost_multiplier: float = Field(default=1.08, validation_alias="AI_COST_MULTIPLIER")  # 8%
@@ -305,6 +311,12 @@ class BoostySettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="BOOSTY_", env_file=".env", extra="ignore")
 
 
+def _origin(url: str) -> str:
+    """scheme://host[:port] в нижнем регистре — без пути, query и фрагмента."""
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}".lower()
+
+
 class Settings(BaseSettings):
     twitch: TwitchSettings = Field(default_factory=TwitchSettings)
     app: AppSettings = Field(default_factory=AppSettings)
@@ -322,6 +334,18 @@ class Settings(BaseSettings):
     monitoring: MonitoringSettings = Field(default_factory=MonitoringSettings)
     boosty: BoostySettings = Field(default_factory=BoostySettings)
     model_config = SettingsConfigDict(env_prefix="", env_file=".env", extra="ignore")
+
+    @model_validator(mode="after")
+    def _ai_base_url_is_not_own_site(self) -> Self:
+        """Провайдер ИИ не может быть адресом самого сайта.
+
+        Такое значение — всегда утечка чужого имени из .env в ``AISettings.base_url``:
+        каждая генерация бьёт в собственный FastAPI и зрители видят 404 в чате (TWI-45).
+        Ошибка старта вместо тихих сбоев у стримеров.
+        """
+        if _origin(self.ai.base_url) == _origin(self.app.base_url):
+            raise ValueError("AI base_url (OPENAI_BASE_URL) must not point at the site's own BASE_URL")
+        return self
 
 
 settings = Settings()

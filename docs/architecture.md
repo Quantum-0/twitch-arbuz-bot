@@ -151,5 +151,13 @@ Starlette (перевыброс исключения уже после обра�
 localhost. `SESSION_COOKIE_HTTPS_ONLY` (по умолчанию False) ставит `Secure` у cookie
 сессии — на проде `true` (`docs/auth.md`).
 
+`env_prefix` действует только на переменные окружения. Из `.env` (pydantic-settings,
+`DotEnvSettingsSource`) в **каждый** класс настроек попадают и все «чужие» имена —
+и заполняют одноимённое поле. Голое имя (поле класса без префикса — `AppSettings`,
+`DatabaseSettings` — или `validation_alias`) поэтому не должно совпадать с полем
+класса с префиксом; такое поле получает собственный `validation_alias` (образец —
+`AISettings.base_url`, TWI-45). Инвариант имён держит `tests/unit/test_config.py`;
+адрес ИИ-провайдера, совпадающий с адресом сайта, — ошибка старта.
+
 Ключевые файлы: `main.py`, `dependencies.py`, `container.py`, `config.py`,
 `twitch/state_manager.py`, `services/redis_state_manager.py`.
