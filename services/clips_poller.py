@@ -35,8 +35,10 @@ from __future__ import annotations
 import logging
 import re
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, Protocol
 
+import httpx
 import sqlalchemy as sa
 from sqlalchemy.orm import joinedload
 
@@ -49,7 +51,17 @@ from services.clips_ledger import ClipsLedgerService, request_id_for, utcnow
 from services.clips_messages import ClipPost, post_for_row
 from services.live_instrumentation import twitch_http_client
 from services.telegram_gateway import TelegramGateway
-from services.twitch_token_service import TwitchTokenExpiredError, TwitchTokenService
+from services.telegram_test_events import (
+    TEST_REAUTH_MESSAGE,
+    TEST_TWITCH_UNAVAILABLE_MESSAGE,
+    TEST_UNAVAILABLE_MESSAGE,
+    TestEventError,
+    TestEventKind,
+)
+from services.telegram_test_events import (
+    request_id_for as test_request_id_for,
+)
+from services.twitch_token_service import TwitchTokenExpiredError, TwitchTokenRefreshError, TwitchTokenService
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +82,24 @@ _ORIENTATION_PORTRAIT = "portrait"
 # thumbnail_url: https://clips-media-assets2.twitch.tv/<ID>-offset-NNN-preview-%{width}x%{height}.jpg
 # MP4 URL:       https://clips-media-assets2.twitch.tv/<ID>-offset-NNN.mp4
 _THUMBNAIL_PREVIEW_RE = re.compile(r"-preview-(?:%\{width\}x%\{height\}|\d+x\d+)\.jpg$")
+
+
+class _ClipVideoSource(Protocol):
+    """Что ``_resolve_video_url`` читает из строки: настоящая из журнала или тестовая
+    из панели (собирается в памяти, в БД не пишется)."""
+
+    twitch_id: str
+    thumbnail_url: str | None
+
+
+class TwitchClipsError(Exception):
+    """Get Clips ответил ошибочным статусом (строгий режим ``_fetch_clips`` — тестовый клип из
+    панели): без строгого режима ответ без ``is_success`` читался бы как «клипов нет»."""
+
+    def __init__(self, status_code: int):
+        super().__init__(f"Twitch Get Clips: HTTP {status_code}")
+        self.status_code = status_code
+
 
 # Get Videos отдаёт created_at с наносекундной точностью (9 цифр дробной части),
 # datetime.fromisoformat понимает максимум 6 — усекаем до микросекунд.
@@ -358,23 +388,49 @@ class ClipsPollerService:
         post: ClipPost = post_for_row(row)
         request_id = request_id_for(row.id)
 
+        video_url: str | None = None
         if row.kind == ClipDeliveryKind.CLIP and delivery == _CLIPS_DELIVERY_VIDEO:
             video_url = await self._resolve_video_url(access_token, broadcaster_id, row, orientation)
-            if video_url:
-                return await self._telegram.publish(
-                    SendVideoRequest(
-                        request_id=request_id,
-                        chat_id=chat_id,
-                        video_url=video_url,
-                        caption=post.text,
-                        source_url=row.url,
-                        parse_mode="HTML",
-                        inline_buttons=[InlineButton(**button) for button in post.buttons],
-                        idempotent=True,
-                    ),
-                    qos=1,
-                )
-            logger.warning("Пуллинг клипов: нет video URL для delivery_id=%s, отправляю ссылкой", row.id)
+            if not video_url:
+                logger.warning("Пуллинг клипов: нет video URL для delivery_id=%s, отправляю ссылкой", row.id)
+
+        return await self._publish_post(
+            post,
+            request_id=request_id,
+            chat_id=chat_id,
+            source_url=row.url,
+            video_url=video_url,
+        )
+
+    async def _publish_post(
+        self,
+        post: ClipPost,
+        *,
+        request_id: str,
+        chat_id: str,
+        source_url: str,
+        video_url: str | None,
+        idempotent: bool = True,
+    ) -> bool:
+        """Опубликовать пост клипа: видео-файлом, если есть прямая ссылка, иначе текстом.
+
+        ``idempotent`` — для журнала: повтор команды с тем же ``request_id`` не постит
+        второй раз. Тестовый клип из панели идёт без дедупа — каждый клик должен давать пост.
+        """
+        if video_url:
+            return await self._telegram.publish(
+                SendVideoRequest(
+                    request_id=request_id,
+                    chat_id=chat_id,
+                    video_url=video_url,
+                    caption=post.text,
+                    source_url=source_url,
+                    parse_mode="HTML",
+                    inline_buttons=[InlineButton(**button) for button in post.buttons],
+                    idempotent=idempotent,
+                ),
+                qos=1,
+            )
 
         return await self._telegram.publish(
             SendMessageRequest(
@@ -383,13 +439,13 @@ class ClipsPollerService:
                 message_text=post.text,
                 parse_mode="HTML",
                 inline_buttons=[InlineButton(**button) for button in post.buttons],
-                idempotent=True,
+                idempotent=idempotent,
             ),
             qos=1,
         )
 
     async def _resolve_video_url(
-        self, access_token: str, broadcaster_id: str, row: ClipDelivery, orientation: str
+        self, access_token: str, broadcaster_id: str, row: _ClipVideoSource, orientation: str
     ) -> str | None:
         """Прямой MP4 URL клипа тремя способами (по порядку):
         1. Get Clips Download API — ориентация из настройки; портретной версии
@@ -410,6 +466,98 @@ class ClipsPollerService:
                 logger.info("Пуллинг клипов: video URL из thumbnail_url для clip_id=%s", row.twitch_id)
         return video_url
 
+    # ── Тестовый клип из панели (services/telegram_test_events.py) ──────────
+
+    async def send_test_clip(self, user: User, tg: TelegramSettings) -> None:
+        """Отправить в clips-чат последний клип канала настоящим пайплайном.
+
+        Пост собирается и доставляется так же, как автозагрузкой (``clips_delivery`` /
+        ``clips_orientation``), но мимо журнала: строки в ``clip_deliveries`` нет —
+        поллер не подхватит тест, и он не попадёт в историю загрузки. ``request_id``
+        тестовый и без дедупа: каждый клик даёт новый пост.
+
+        В отличие от джобы поллера, здесь нет внешнего ``try``: ошибка Twitch превращается в
+        ``TestEventError``, чтобы панель получила понятный ответ, а не 500 — сетевая
+        (у ``_fetch_clips`` она не глушится), таймаут токен-сервиса и ошибочный статус
+        Get Clips (строгий режим: иначе «ошибка» читалась бы как «клипов нет»).
+        """
+        chat_id = tg.clips_chat_id
+        if not chat_id:
+            raise TestEventError("Чат для клипов не подключён.")
+
+        access_token = await self._test_access_token(user)
+        post, source_url, video_url = await self._test_clip_post(user, tg, access_token)
+
+        ok = await self._publish_post(
+            post,
+            request_id=test_request_id_for(TestEventKind.CLIP, user.id),
+            chat_id=chat_id,
+            source_url=source_url,
+            video_url=video_url,
+            idempotent=False,
+        )
+        logger.info("Тестовый клип в Telegram: user_id=%s published=%s", user.id, ok)
+        if not ok:
+            raise TestEventError(TEST_UNAVAILABLE_MESSAGE, status_code=502)
+
+    async def _test_access_token(self, user: User) -> str:
+        """Токен для тестового клипа. Ошибка Twitch — ``TestEventError``: панели нужен текст,
+        а не 500."""
+        try:
+            return await self._token_service.get_valid_access_token(user)
+        except TwitchTokenRefreshError:
+            raise TestEventError(TEST_REAUTH_MESSAGE) from None
+        except httpx.HTTPError:
+            # После ретраев токен-сервис пробрасывает сетевую ошибку Twitch как есть; исключение
+            # гасится (панели — текст), поэтому трейсбек обязан уйти в лог.
+            logger.warning("Тестовый клип: Twitch недоступен (токен) user_id=%s", user.id, exc_info=True)
+            raise TestEventError(TEST_TWITCH_UNAVAILABLE_MESSAGE, status_code=502) from None
+
+    async def _test_clip_post(
+        self, user: User, tg: TelegramSettings, access_token: str
+    ) -> tuple[ClipPost, str, str | None]:
+        """Пост последнего клипа канала — как его собрала бы автозагрузка: текст с кнопками,
+        ссылка на клип и URL видео (``None`` — уйдёт ссылкой). Ошибка Twitch — ``TestEventError``."""
+        try:
+            clip = await self._latest_clip(access_token, user.twitch_id)
+            if clip is None:
+                raise TestEventError("На канале нет ни одного клипа — отправить нечего. Создайте клип и повторите.")
+
+            metas = await self._meta_resolver.resolve_clips(access_token, [clip])
+            # Строка журнала без записи в БД: post_for_row и _resolve_video_url читают только атрибуты.
+            row = SimpleNamespace(kind=ClipDeliveryKind.CLIP, **self._clip_items(user, [clip], metas)[0])
+
+            video_url: str | None = None
+            if (tg.clips_delivery or "link") == _CLIPS_DELIVERY_VIDEO:
+                video_url = await self._resolve_video_url(
+                    access_token, user.twitch_id, row, tg.clips_orientation or _ORIENTATION_LANDSCAPE
+                )
+                if not video_url:
+                    logger.info("Тестовый клип: нет video URL для clip_id=%s, отправляю ссылкой", row.twitch_id)
+        except httpx.HTTPError:
+            logger.warning("Тестовый клип: Twitch недоступен user_id=%s", user.id, exc_info=True)
+            raise TestEventError(TEST_TWITCH_UNAVAILABLE_MESSAGE, status_code=502) from None
+        except TwitchClipsError as exc:
+            # 401/403: токен отозван на стороне Twitch, а локальный срок ещё не истёк.
+            if exc.status_code in (401, 403):
+                raise TestEventError(TEST_REAUTH_MESSAGE) from None
+            raise TestEventError(TEST_TWITCH_UNAVAILABLE_MESSAGE, status_code=502) from None
+
+        return post_for_row(row), row.url, video_url
+
+    async def _latest_clip(self, access_token: str, broadcaster_id: str) -> dict[str, Any] | None:
+        """Свежий клип за неделю — из тех, что вообще попадают в чат. За неделю ничего нет —
+        самый просматриваемый за всё время: без окна Get Clips сортирует по просмотрам, поэтому
+        берём первый результат и не листаем дальше. ``None`` — у канала нет клипов; ошибочный
+        статус Twitch не читается как «пусто» (строгий режим ``_fetch_clips``)."""
+        clips = await self._fetch_clips(
+            access_token, broadcaster_id, utcnow() - timedelta(days=_CLIPS_LOOKBACK_DAYS), strict=True
+        )
+        if clips:
+            return max(clips, key=lambda clip: self._parse_created_at(clip.get("created_at", "")))
+        top = await self._fetch_clips(access_token, broadcaster_id, None, first=1, max_pages=1, strict=True)
+        return top[0] if top else None
+
     # ── Twitch API ────────────────────────────────────────────────────────────
 
     @staticmethod
@@ -423,22 +571,32 @@ class ClipsPollerService:
     async def _fetch_clips(
         access_token: str,
         broadcaster_id: str,
-        started_at: datetime,
+        started_at: datetime | None,
+        *,
+        first: int = _CLIPS_PAGE_SIZE,
+        max_pages: int = 10,
+        strict: bool = False,
     ) -> list[dict[str, Any]]:
-        """Получить клипы через Twitch Helix API (с пагинацией)."""
-        started_at_iso = started_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+        """Получить клипы через Twitch Helix API (с пагинацией).
+
+        ``started_at`` — нижняя граница окна запроса; ``None`` — без окна: Twitch отдаёт
+        самые просматриваемые клипы канала за всё время (так ищет тестовый клип, когда
+        за неделю ничего нет). ``first`` — размер страницы, ``max_pages`` — лимит страниц.
+        Ошибки сети не глушатся: джоба поллера ловит их снаружи (``_poll_user``).
+        Ответ с ошибочным статусом джоба читает как «за эту страницу ничего нет» (строка
+        повторится на следующем опросе); ``strict`` — для пути, где повтора нет и путать
+        «пусто» с «ошибка» нельзя: бросает :class:`TwitchClipsError`.
+        """
+        params: dict[str, str] = {"broadcaster_id": broadcaster_id, "first": str(first)}
+        if started_at is not None:
+            params["started_at"] = started_at.strftime("%Y-%m-%dT%H:%M:%SZ")
 
         all_clips: list[dict[str, Any]] = []
         cursor: str | None = None
         pages = 0
 
         async with twitch_http_client() as client:
-            while pages < 10:
-                params: dict[str, str] = {
-                    "broadcaster_id": broadcaster_id,
-                    "started_at": started_at_iso,
-                    "first": str(_CLIPS_PAGE_SIZE),
-                }
+            while pages < max_pages:
                 if cursor:
                     params["after"] = cursor
 
@@ -455,6 +613,8 @@ class ClipsPollerService:
                         response.status_code,
                         response.text[:300],
                     )
+                    if strict:
+                        raise TwitchClipsError(response.status_code)
                     return all_clips
 
                 data = response.json()
@@ -462,7 +622,7 @@ class ClipsPollerService:
                 all_clips.extend(clips_data)
 
                 cursor = data.get("pagination", {}).get("cursor")
-                if not cursor or len(clips_data) < _CLIPS_PAGE_SIZE:
+                if not cursor or len(clips_data) < first:
                     break
 
                 pages += 1

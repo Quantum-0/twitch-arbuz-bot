@@ -13,6 +13,10 @@
  * Кнопки под постом о начале стрима и под сообщением об окончании — поля-списки
  * «Текст | ссылка»; они идут в запрос только кнопкой «Сохранить шаблоны и кнопки» и только
  * если поле меняли: тумблеры и радио не должны срываться из-за недописанного черновика списка.
+ *
+ * Тестовые события («Проверить в Telegram») — то же сообщение, что уйдёт в чат, но
+ * по кнопке стримера: сначала форма сохраняется, затем событие отправляется, и строка
+ * статуса ждёт результат доставки (GET /api/user/telegram/test_event).
  */
 
 const TG_DEFAULT_TEMPLATE = "🔴 {streamer} начинает стрим!\n{title}\n{category}\n\n{link}";
@@ -49,6 +53,26 @@ const TG_BUTTON_FIELDS = [
     { id: "tg-offline-buttons", setting: "stream_offline_buttons", empty: "Сообщение выйдет без кнопок", fallback: TG_DEFAULT_OFFLINE_BUTTONS },
 ];
 
+// ── Тестовые события («Проверить в Telegram») ──────────────────────────────
+// Строка статуса — одна на раздел; у стрима два события, показываем последнее отправленное.
+const TG_TEST_ROWS = [
+    { status: "tg-test-status-stream", row: "tg-stream-test-row", scope: "stream", kinds: ["stream_online", "stream_offline"] },
+    { status: "tg-test-status-clip", row: "tg-clips-test-row", scope: "clips", kinds: ["clip"] },
+];
+const TG_TEST_ROW_BY_SCOPE = Object.fromEntries(TG_TEST_ROWS.map((spec) => [spec.scope, spec.row]));
+// Что сделает тест «окончание» при выбранном поведении; при «Ничего не делать» кнопка не нужна.
+const TG_TEST_OFFLINE_HINTS = {
+    message: "«Тест: окончание» придёт в чат отдельным сообщением.",
+    edit: "«Тест: окончание» заменит текст тестового поста о начале — сначала отправите его.",
+    delete: "«Тест: окончание» удалит тестовый пост о начале — сначала отправите его.",
+    keep: "При поведении «Ничего не делать» сообщение об окончании не отправляется.",
+};
+const TG_TEST_WHAT = { stream_online: "пост о начале стрима", stream_offline: "текст об окончании", clip: "клип" };
+// Видео клипа загружается дольше текста: опрос статуса идёт до минуты.
+const TG_TEST_POLL_INTERVAL_MS = 1500;
+const TG_TEST_POLL_TIMEOUT_MS = 60000;
+const testStatusTimers = new Map(); // id строки статуса → таймер опроса
+
 // Значения полей кнопок на момент загрузки (id поля → показанное значение): пока поле не меняли,
 // в запрос его не кладём.
 const buttonsShown = new Map();
@@ -70,6 +94,10 @@ function applyChatSection(prefix, data) {
 
     const disconnectBtn = byId(`tg-${prefix}-disconnect-btn`);
     if (disconnectBtn) disconnectBtn.hidden = !data[`${prefix}_chat_id`];
+
+    // Кнопки тестовых событий нужны только с подключённым чатом.
+    const testRow = byId(TG_TEST_ROW_BY_SCOPE[prefix]);
+    if (testRow) testRow.hidden = !data[`${prefix}_chat_id`];
 }
 
 function applySwitch(id, checked) {
@@ -263,6 +291,9 @@ async function loadSettings() {
         buttonsShown.set(id, field.value);
         renderStreamButtonsPreview(id);
     }
+
+    applyOfflineTest();
+    await restoreTestStatuses();
 }
 
 /** Значение шаблона к отправке: undefined, если совпадает с дефолтом. */
@@ -273,8 +304,12 @@ function templatePayload(id, fallback) {
     return value === undefined || value.trim() === fallback.trim() ? undefined : value;
 }
 
-/** `withButtons` — сохранение кнопкой «Сохранить шаблоны и кнопки»: поле кнопок меняли — оно уходит в запрос. */
-async function saveSettings(withButtons = false) {
+/**
+ * `withButtons` — сохранение кнопкой «Сохранить шаблоны и кнопки»: поле кнопок меняли — оно уходит в запрос.
+ * `silent` — без тоста об успехе (так сохраняет кнопка тестового события: у неё свой ответ).
+ * Возвращает true, если настройки сохранились.
+ */
+async function saveSettings(withButtons = false, { silent = false } = {}) {
     const checkedOf = (id) => {
         const el = byId(id);
         return el ? el.checked : undefined;
@@ -324,15 +359,20 @@ async function saveSettings(withButtons = false) {
             credentials: "same-origin",
         });
         const result = await resp.json();
-        showNotification(result.title, result.message, !resp.ok);
+        // Инфраструктурные ответы (503 от лимита и т.п.) приходят без title/message — только detail.
+        if (!silent || !resp.ok) {
+            showNotification(result.title || "Ошибка", result.message || result.detail || "Не удалось сохранить настройки", !resp.ok);
+        }
         if (resp.ok) {
             // Сохранённые списки снова «нетронутые» — пока поле не поменяют.
             for (const { id, setting } of TG_BUTTON_FIELDS) {
                 if (body[setting] !== undefined) buttonsShown.set(id, body[setting]);
             }
         }
+        return resp.ok;
     } catch (e) {
         showNotification("Ошибка", "Не удалось сохранить настройки", true);
+        return false;
     }
 }
 
@@ -370,6 +410,130 @@ async function disconnectChat(scope) {
     }
 }
 
+// ── Тестовые события («Проверить в Telegram») ──────────────────────────────
+
+function offlineBehavior() {
+    return document.querySelector("input[name='tg-offline-behavior']:checked")?.value || "keep";
+}
+
+/** Вид теста «окончание» по выбранному поведению: при «Ничего не делать» кнопки нет. */
+function applyOfflineTest() {
+    const behavior = offlineBehavior();
+    const btn = byId("tg-test-offline-btn");
+    if (btn) btn.hidden = behavior === "keep";
+    const hint = byId("tg-test-offline-hint");
+    if (hint) hint.textContent = TG_TEST_OFFLINE_HINTS[behavior];
+}
+
+function testRowFor(kind) {
+    return TG_TEST_ROWS.find((spec) => spec.kinds.includes(kind));
+}
+
+function fetchTestStates() {
+    return fetch("/api/user/telegram/test_event", { credentials: "same-origin" })
+        .then((resp) => (resp.ok ? resp.json() : null))
+        .catch(() => null);
+}
+
+/** Показать состояние события в строке его раздела. `status: "timeout"` — локальный: результат не пришёл. */
+function renderTestStatus(kind, state) {
+    const spec = testRowFor(kind);
+    const status = spec && byId(spec.status);
+    if (!status) return;
+    // Итог получен — опрос больше не нужен; «отправляем…» таймер не трогает: опрос мог идти по другому событию.
+    if (state.status !== "sent") clearTimeout(testStatusTimers.get(spec.status));
+
+    const text = document.createElement("span");
+    if (state.status === "sent") {
+        text.textContent = "Отправляем…";
+    } else if (state.status === "failed") {
+        text.textContent = `Не доставлено: ${state.error || "неизвестная ошибка"}`;
+    } else if (state.status === "timeout") {
+        text.textContent = "Проверьте чат: результат доставки не пришёл за минуту.";
+    } else if (kind === "stream_offline" && offlineBehavior() === "delete") {
+        text.textContent = "Доставлено: тестовый пост о начале удалён.";
+    } else {
+        text.textContent = `Доставлено — ${TG_TEST_WHAT[kind]} уже в чате.`;
+    }
+    status.replaceChildren(text);
+    const removed = kind === "stream_offline" && offlineBehavior() === "delete";
+    if (state.status === "success" && !removed && /^https?:\/\//.test(state.message_link || "")) {
+        const link = document.createElement("a");
+        link.href = state.message_link;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = "Открыть пост";
+        status.append(" ", link);
+    }
+    status.className = `tg-test-status ${state.status === "success" ? "ok" : state.status === "failed" ? "error" : ""}`.trim();
+}
+
+/** Обновить строку статуса события и вернуть его статус; null — состояния нет или запрос не удался. */
+async function refreshTestStatus(kind) {
+    // Нет состояния (оно истеклось) и сбой запроса — как «результата ещё нет»: null, опрос продолжается.
+    const state = (await fetchTestStates())?.[kind];
+    if (!state || state.status === "none") return null;
+    renderTestStatus(kind, state);
+    return state.status;
+}
+
+/** Дождаться результата доставки: опрос, пока событие «в полёте», не дольше минуты. */
+function pollTestStatus(kind, { timeoutMs = TG_TEST_POLL_TIMEOUT_MS } = {}) {
+    const spec = testRowFor(kind);
+    if (!spec) return;
+    clearTimeout(testStatusTimers.get(spec.status));
+    const startedAt = Date.now();
+    const tick = async () => {
+        const status = await refreshTestStatus(kind);
+        if (status && status !== "sent") return; // итог показан; null — состояния ещё нет, ждём дальше
+        if (Date.now() - startedAt >= timeoutMs) {
+            renderTestStatus(kind, { status: "timeout" });
+            return;
+        }
+        testStatusTimers.set(spec.status, setTimeout(() => void tick(), TG_TEST_POLL_INTERVAL_MS));
+    };
+    void tick();
+}
+
+async function sendTestEvent(kind, btn) {
+    btn.disabled = true;
+    try {
+        // В чат уходит только сохранённое. Шаблоны и списки кнопок сохраняются отдельной кнопкой —
+        // перед тестом стрима форма сохраняется; у клипа всё и так автосохраняется (радио и тумблеры).
+        if (kind !== "clip" && !(await saveSettings(true, { silent: true }))) return;
+        const resp = await fetch(`/api/user/telegram/test_event/${kind}`, { method: "POST", credentials: "same-origin" });
+        const data = await resp.json();
+        if (!resp.ok) {
+            showNotification(data.title || "Ошибка", data.message || "Не удалось отправить тестовое событие", true);
+            // Причина отказа могла остаться в состоянии (нет клипов, сервис недоступен) — показать её в строке.
+            // А событие могло уйти, пока ответ не дошёл (сбой сети, шлюза): состояние «в полёте» — ждём результат.
+            if ((await refreshTestStatus(kind)) === "sent") pollTestStatus(kind);
+            return;
+        }
+        showNotification(data.title, data.message, false);
+        renderTestStatus(kind, { status: "sent" });
+        pollTestStatus(kind);
+    } catch (e) {
+        showNotification("Ошибка", "Не удалось отправить тестовое событие", true);
+    } finally {
+        btn.disabled = false;
+    }
+}
+
+/** После загрузки страницы вернуть в строки последний итог, а «в полёте» — продолжить ждать. */
+async function restoreTestStatuses() {
+    const states = await fetchTestStates();
+    if (!states) return;
+    for (const spec of TG_TEST_ROWS) {
+        const sent = spec.kinds.filter((kind) => states[kind] && states[kind].status !== "none");
+        if (!sent.length) continue;
+        // Моменты приходят ISO-строками одного формата — сортируются как текст.
+        const latest = sent.sort((a, b) => String(states[b].at).localeCompare(String(states[a].at)))[0];
+        renderTestStatus(latest, states[latest]);
+        if (states[latest].status === "sent") pollTestStatus(latest);
+    }
+}
+
 function initTelegramSection() {
     // Страницы разделов панели грузят этот модуль все вместе — без TG-секции
     // выходим сразу, не дёргая settings-API впустую.
@@ -380,7 +544,10 @@ function initTelegramSection() {
         control.addEventListener("change", () => void saveSettings());
     });
     document.querySelectorAll("#telegram-panel input[type='radio']").forEach((radio) => {
-        radio.addEventListener("change", () => void saveSettings());
+        radio.addEventListener("change", () => {
+            if (radio.name === "tg-offline-behavior") applyOfflineTest();
+            void saveSettings();
+        });
     });
 
     document.querySelectorAll("[data-tg-connect]").forEach((btn) => {
@@ -388,6 +555,9 @@ function initTelegramSection() {
     });
     document.querySelectorAll("[data-tg-disconnect]").forEach((btn) => {
         btn.addEventListener("click", () => void disconnectChat(btn.dataset.tgDisconnect));
+    });
+    document.querySelectorAll("[data-tg-test]").forEach((btn) => {
+        btn.addEventListener("click", () => void sendTestEvent(btn.dataset.tgTest, btn));
     });
 
     const saveTemplatesBtn = byId("tg-save-templates-btn");

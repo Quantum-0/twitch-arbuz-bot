@@ -33,6 +33,13 @@ from services.stream_notifications import (
     stream_offline_values,
 )
 from services.telegram_gateway import TelegramGateway
+from services.telegram_test_events import (
+    TEST_KEEP_MESSAGE,
+    TEST_ONLINE_REQUIRED_MESSAGE,
+    TEST_UNAVAILABLE_MESSAGE,
+    TestEventError,
+    TestEventKind,
+)
 from tests.unit.fixtures.fake_redis import FakeRedis
 from utils.observability import spawn_logged_task
 
@@ -958,3 +965,182 @@ async def test_deferred_delete_without_message_id_no_delete_call(fake_container)
     await process_deferred_stream_offline(USER_ID)
 
     assert service._telegram._mqtt.published == []
+
+
+# ── Тестовые события из панели (services/telegram_test_events.py) ─────────
+# Текст и кнопки собирают те же функции, что настоящие уведомления; отличия — в данных
+# и в том, чего тест не делает (БД, планировщик). Оркестрация — test_telegram_test_events.py.
+
+TEST_END_TEXT = "Стрим Название стрима завершён.\nДлительность: 2ч 15м."
+
+
+class OkMQTT(FakeMQTT):
+    """FakeMQTT, у которого брокер принимает команды (publish → True)."""
+
+    async def publish(self, topic, payload, *, qos: int = 0):
+        await super().publish(topic, payload, qos=qos)
+        return True
+
+
+def make_test_setup(tg, *, twitch=None, mqtt=None):
+    """Сервис + пользователь с настройками ``tg``; стрим по умолчанию офлайн."""
+    user = make_user(tg)
+    service, session = make_service(user, twitch=twitch or FakeTwitch(streams={}), mqtt=mqtt or OkMQTT())
+    return service, session, user
+
+
+async def test_test_event_online_uses_saved_template_and_buttons_without_db_writes():
+    """Пост — по сохранённым настройкам; мастер-тумблер не обязателен; БД и планировщик не трогаются."""
+    mqtt = OkMQTT()
+    tg = make_tg(
+        stream_chat_id="100",
+        stream_notification_enabled=False,
+        stream_message_template="▶️ {streamer}: {title} / {category} / {login}",
+        stream_buttons="Смотреть | {link}\nДонат | https://boosty.to/q",
+        stream_link_preview_enabled=False,
+    )
+    live = FakeTwitch(streams={})
+    service, session, user = make_test_setup(tg, twitch=live, mqtt=mqtt)
+    live.streams = {user: SimpleNamespace(title="Живой стрим", game_name="Just Chatting")}
+
+    await service.send_test_event(user, tg, TestEventKind.STREAM_ONLINE)
+
+    assert mqtt.published == [
+        (
+            "telegram/send_message",
+            {
+                "request_id": "tg_test:stream_online:7",
+                "chat_id": "100",
+                "message_text": "▶️ quantum075: Живой стрим / Just Chatting / quantum075",
+                "disable_web_page_preview": True,
+                "inline_buttons": [
+                    {"text": "Смотреть", "url": "https://twitch.tv/quantum075"},
+                    {"text": "Донат", "url": "https://boosty.to/q"},
+                ],
+            },
+        )
+    ]
+    assert session.statements == []  # ни last_stream_meta, ни message_id
+
+
+async def test_test_event_offline_stream_takes_last_stream_meta():
+    service, _, user = make_test_setup(make_tg(stream_chat_id="100", last_stream_meta=META))
+
+    await service.send_test_event(user, user.telegram, TestEventKind.STREAM_ONLINE)
+
+    payload = service._telegram._mqtt.published[0][1]
+    assert (
+        payload["message_text"]
+        == "🔴 quantum075 начинает стрим!\nВечерний стрим\nJust Chatting\n\nhttps://twitch.tv/quantum075"
+    )
+
+
+async def test_test_event_without_stream_data_uses_placeholders():
+    service, _, user = make_test_setup(make_tg(stream_chat_id="100"))
+
+    await service.send_test_event(user, user.telegram, TestEventKind.STREAM_ONLINE)
+
+    payload = service._telegram._mqtt.published[0][1]
+    assert (
+        payload["message_text"]
+        == "🔴 quantum075 начинает стрим!\nНазвание стрима\nНазвание категории\n\nhttps://twitch.tv/quantum075"
+    )
+
+
+async def test_test_event_offline_message_uses_offline_template_and_sample_length():
+    tg = make_tg(
+        stream_chat_id="100",
+        stream_offline_behavior="message",
+        stream_offline_message_template="{title} — {length} ({category}) [{login}]",
+        stream_offline_buttons="",
+        stream_link_preview_enabled=False,
+    )
+    service, session, user = make_test_setup(tg)
+
+    await service.send_test_event(user, tg, TestEventKind.STREAM_OFFLINE)
+
+    assert service._telegram._mqtt.published == [
+        (
+            "telegram/send_message",
+            {
+                "request_id": "tg_test:stream_offline:7",
+                "chat_id": "100",
+                "message_text": "Название стрима — 2ч 15м (Название категории) [quantum075]",
+                "disable_web_page_preview": True,
+            },
+        )
+    ]
+    assert session.statements == []
+
+
+async def test_test_event_offline_edit_replaces_test_start_post():
+    """edit действует на тестовый пост о начале — не на ``last_stream_message_id`` настоящего."""
+    tg = make_tg(stream_chat_id="100", stream_offline_behavior="edit", last_stream_message_id="55")
+    service, _, user = make_test_setup(tg)
+
+    await service.send_test_event(user, tg, TestEventKind.STREAM_OFFLINE, online_message_id="900")
+
+    assert service._telegram._mqtt.published == [
+        (
+            "telegram/edit_message",
+            {
+                "request_id": "tg_test:stream_offline:7",
+                "chat_id": "100",
+                "message_id": "900",
+                "message_text": TEST_END_TEXT,
+                "fallback_message_text": TEST_END_TEXT,
+                "inline_buttons": [CHANNEL_BUTTON],
+            },
+        )
+    ]
+
+
+async def test_test_event_offline_delete_removes_test_start_post():
+    tg = make_tg(stream_chat_id="100", stream_offline_behavior="delete", last_stream_message_id="55")
+    service, _, user = make_test_setup(tg)
+
+    await service.send_test_event(user, tg, TestEventKind.STREAM_OFFLINE, online_message_id="900")
+
+    assert service._telegram._mqtt.published == [
+        ("telegram/delete_message", {"request_id": "tg_test:stream_offline:7", "chat_id": "100", "message_id": "900"})
+    ]
+
+
+@pytest.mark.parametrize("behavior", ["delete", "edit"])
+async def test_test_event_offline_without_test_start_post_is_refused(behavior):
+    service, _, user = make_test_setup(make_tg(stream_chat_id="100", stream_offline_behavior=behavior))
+
+    with pytest.raises(TestEventError) as caught:
+        await service.send_test_event(user, user.telegram, TestEventKind.STREAM_OFFLINE)
+
+    assert caught.value.message == TEST_ONLINE_REQUIRED_MESSAGE
+    assert service._telegram._mqtt.published == []
+
+
+async def test_test_event_offline_keep_is_refused():
+    service, _, user = make_test_setup(make_tg(stream_chat_id="100", stream_offline_behavior="keep"))
+
+    with pytest.raises(TestEventError) as caught:
+        await service.send_test_event(user, user.telegram, TestEventKind.STREAM_OFFLINE)
+
+    assert caught.value.message == TEST_KEEP_MESSAGE
+    assert service._telegram._mqtt.published == []
+
+
+async def test_test_event_without_chat_is_refused():
+    service, _, user = make_test_setup(make_tg(stream_chat_id=None))
+
+    with pytest.raises(TestEventError):
+        await service.send_test_event(user, user.telegram, TestEventKind.STREAM_ONLINE)
+
+    assert service._telegram._mqtt.published == []
+
+
+async def test_test_event_publish_failure_is_unavailable():
+    service, _, user = make_test_setup(make_tg(stream_chat_id="100"), mqtt=FakeMQTT())  # publish → None
+
+    with pytest.raises(TestEventError) as caught:
+        await service.send_test_event(user, user.telegram, TestEventKind.STREAM_ONLINE)
+
+    assert caught.value.status_code == 502
+    assert caught.value.message == TEST_UNAVAILABLE_MESSAGE

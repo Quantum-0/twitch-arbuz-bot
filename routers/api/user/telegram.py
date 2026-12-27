@@ -1,4 +1,4 @@
-"""API-роутер для Telegram-интеграции: получение/обновление настроек, генерация deep-link."""
+"""API-роутер для Telegram-интеграции: настройки, deep-link, история клипов, тестовые события."""
 
 import logging
 from typing import Annotated
@@ -12,8 +12,9 @@ from starlette.responses import JSONResponse
 
 from config import settings
 from container import Container
-from database.models import ClipDelivery, User
+from database.models import ClipDelivery, TelegramSettings, User
 from dependencies import get_db
+from routers.helpers import enforce_rate_limit
 from routers.security_helpers import user_auth
 from schemas.enums import ClipDeliveryKind
 from schemas.telegram import (
@@ -22,11 +23,24 @@ from schemas.telegram import (
     TelegramConnectSchema,
     TelegramSettingsSchema,
     TelegramSettingsUpdateSchema,
+    TestEventStateSchema,
+    TestEventStatesSchema,
 )
+from services.cache import Cache
 from services.clips_messages import thumbnail_url
+from services.clips_poller import ClipsPollerService
 from services.mqtt import MQTTClient
 from services.stream_buttons import StreamButtonsError, parse_stream_buttons
+from services.stream_notifications import StreamNotificationsService
 from services.telegram_integration import reset_scope_fields
+from services.telegram_test_events import (
+    TEST_RATE_LIMIT,
+    TEST_RATE_WINDOW_SECONDS,
+    TestEventError,
+    TestEventKind,
+    dispatch_test_event,
+    read_state,
+)
 from twitch.client.twitch import Twitch
 from utils.telegram import TG_CLIPS_BETA_USERS, ensure_telegram_settings, get_telegram_settings
 
@@ -226,6 +240,101 @@ async def list_clip_deliveries(
         ],
         next_cursor=rows[-1].id if has_more and rows else None,
     )
+
+
+# Каким чатом пользуется тестовое событие и как чат назван в ошибке «не подключён».
+_TEST_EVENT_CHATS = {
+    TestEventKind.STREAM_ONLINE: ("stream_chat_id", "уведомлений о стриме"),
+    TestEventKind.STREAM_OFFLINE: ("stream_chat_id", "уведомлений о стриме"),
+    TestEventKind.CLIP: ("clips_chat_id", "клипов"),
+}
+
+
+def _test_event_sent_message(kind: TestEventKind, tg: TelegramSettings) -> str:
+    """Тост после публикации: что сейчас произойдёт в чате."""
+    if kind == TestEventKind.CLIP:
+        if (tg.clips_delivery or "link") == "video":
+            return "Клип отправлен в чат: видео загружается дольше ссылки, до минуты."
+        return "Пост с клипом отправлен в чат."
+    if kind == TestEventKind.STREAM_ONLINE:
+        return "Пост о начале стрима отправлен в чат."
+    behavior = tg.stream_offline_behavior or "keep"
+    if behavior == "edit":
+        return "Тестовый пост о начале заменён текстом об окончании — как при настоящем окончании стрима."
+    if behavior == "delete":
+        return "Тестовый пост о начале удалён — как при настоящем окончании стрима."
+    return "Сообщение об окончании отправлено в чат."
+
+
+@router.get("/test_event", response_model=None)
+@inject
+async def get_test_event_states(
+    cache: Annotated[Cache, Depends(Provide[Container.cache])],
+    user: Annotated[User, Security(user_auth)],
+) -> TestEventStatesSchema | JSONResponse:
+    """Состояния тестовых событий — строка статуса под кнопками «Проверить в Telegram»."""
+    clips_allowed = user.login_name in TG_CLIPS_BETA_USERS
+
+    async def state(kind: TestEventKind) -> TestEventStateSchema:
+        # Состояние клипа — только бета: остальным и кнопки нет.
+        if kind is TestEventKind.CLIP and not clips_allowed:
+            return TestEventStateSchema(status="none")
+        stored = await read_state(cache, user.id, kind)
+        return TestEventStateSchema(**stored.to_dict()) if stored is not None else TestEventStateSchema(status="none")
+
+    return TestEventStatesSchema(
+        stream_online=await state(TestEventKind.STREAM_ONLINE),
+        stream_offline=await state(TestEventKind.STREAM_OFFLINE),
+        clip=await state(TestEventKind.CLIP),
+    )
+
+
+@router.post("/test_event/{kind}")
+@inject
+async def send_test_event(
+    kind: TestEventKind,
+    cache: Annotated[Cache, Depends(Provide[Container.cache])],
+    stream_notifications: Annotated[StreamNotificationsService, Depends(Provide[Container.stream_notifications])],
+    clips_poller: Annotated[ClipsPollerService, Depends(Provide[Container.clips_poller])],
+    user: Annotated[User, Security(user_auth)],
+) -> JSONResponse:
+    """Отправить тестовое событие в чат стримера (кнопки «Проверить в Telegram»).
+
+    Событие проходит настоящий пайплайн уведомлений, но ничего не меняет в БД и не
+    трогает планировщик: результат доставки панель читает из ``GET /test_event``.
+    Достаточно привязанного чата — мастер-тумблер включать не нужно; клип — только бета.
+    Лимит — ``TEST_RATE_LIMIT`` в минуту на вид события.
+    """
+    if kind is TestEventKind.CLIP and user.login_name not in TG_CLIPS_BETA_USERS:
+        return JSONResponse(
+            {"title": "Недоступно", "message": "Автозагрузка клипов пока доступна не всем. Следите за новостями!"},
+            403,
+        )
+
+    tg = get_telegram_settings(user)
+    chat_field, chat_label = _TEST_EVENT_CHATS[kind]
+    if not getattr(tg, chat_field):
+        return JSONResponse(
+            {"title": "Чат не подключён", "message": f"Сначала подключите чат для {chat_label}."},
+            400,
+        )
+
+    if not await enforce_rate_limit(
+        cache, f"tg_test:{user.id}:{kind.value}", limit=TEST_RATE_LIMIT, window_s=TEST_RATE_WINDOW_SECONDS
+    ):
+        return JSONResponse(
+            {"title": "Слишком часто", "message": "Тестовые события можно отправлять не чаще 5 раз в минуту."},
+            429,
+        )
+
+    try:
+        await dispatch_test_event(
+            kind, user, tg, stream_notifications=stream_notifications, clips_poller=clips_poller, cache=cache
+        )
+    except TestEventError as exc:
+        return JSONResponse({"title": "Ошибка", "message": exc.message}, exc.status_code)
+
+    return JSONResponse({"title": "Отправлено", "message": _test_event_sent_message(kind, tg)}, 200)
 
 
 @router.post("/connect")

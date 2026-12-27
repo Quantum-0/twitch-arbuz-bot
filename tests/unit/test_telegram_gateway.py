@@ -139,6 +139,18 @@ async def test_delete_message(mqtt):
     assert payload["message_id"] == "777"
 
 
+async def test_delete_message_keeps_request_id_when_given(mqtt):
+    """Тестовые события панели ждут результат удаления — request_id задают они, а не UUID."""
+    gateway = TelegramGateway(mqtt)
+
+    await gateway.delete_message("42", "777", request_id="tg_test:stream_offline:42")
+
+    assert mqtt.published[0][:2] == (
+        "telegram/delete_message",
+        {"request_id": "tg_test:stream_offline:42", "chat_id": "42", "message_id": "777"},
+    )
+
+
 async def test_edit_message_payload_and_button_semantics(mqtt):
     """У редактирования кнопки значат: None — не трогать (ключа нет), [] — убрать (ключ с пустым
     списком), список — поставить. У send_message пустой список ключа не даёт — тут наоборот."""

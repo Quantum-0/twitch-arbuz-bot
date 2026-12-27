@@ -85,6 +85,31 @@ class TelegramConnectSchema(BaseModel):
     chat_type: Literal["channel", "group", "private"]
 
 
+class TestEventStateSchema(BaseModel):
+    """Состояние доставки тестового события (кнопки «Проверить в Telegram», docs/telegram.md).
+
+    ``none`` — событие ещё не отправляли или состояние истеклось; ``sent`` — команда
+    ушла, результата TG-сервиса ещё нет; ``success`` / ``failed`` — итог доставки,
+    ``error`` — причина неудачи. ``message_link`` — ссылка на пост, если чат публичный.
+    ``chat_id`` — чат, куда ушло событие (тест «окончание» действует на пост только в нём).
+    """
+
+    status: Literal["none", "sent", "success", "failed"]
+    message_id: str | None = None
+    message_link: str | None = None
+    error: str | None = None
+    at: datetime | None = None
+    chat_id: str | None = None
+
+
+class TestEventStatesSchema(BaseModel):
+    """Состояния всех тестовых событий пользователя — по одному на кнопку панели."""
+
+    stream_online: TestEventStateSchema
+    stream_offline: TestEventStateSchema
+    clip: TestEventStateSchema
+
+
 # ── Контракты MQTT-сообщений (основной → TG-сервис) ────────────────────────
 # Переиспользуются для API ручек (debug) и MQTT payload парсинга.
 

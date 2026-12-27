@@ -1,17 +1,27 @@
 # ruff: noqa: S101, ARG001, ARG002
 """Юнит-тесты ClipsPollerService: поиск нового, курсоры, доставка через журнал."""
 
+import logging
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from sqlalchemy.dialects import postgresql
 
 from schemas.enums import ClipDeliveryStatus
 from schemas.telegram import SendMessageRequest, SendVideoRequest
-from services.clips_poller import _CURSOR_LAG, _FIRST_RUN_LOOKBACK, ClipsPollerService
+from services.clips_poller import _CURSOR_LAG, _FIRST_RUN_LOOKBACK, ClipsPollerService, TwitchClipsError
 from services.telegram_gateway import TelegramGateway
+from services.telegram_test_events import (
+    TEST_REAUTH_MESSAGE,
+    TEST_TWITCH_UNAVAILABLE_MESSAGE,
+    TEST_UNAVAILABLE_MESSAGE,
+    TestEventError,
+)
+from services.twitch_token_service import TwitchTokenExpiredError
 
 NOW = datetime(2026, 12, 17, 12, 0, 0)
 CLIP_URL = "https://clips.twitch.tv/CleverClip"
@@ -307,19 +317,23 @@ async def test_highlights_first_run_writes_cursor(monkeypatch: pytest.MonkeyPatc
 
 
 class FakeResponse:
-    def __init__(self, page: dict[str, Any]) -> None:
+    def __init__(self, page: dict[str, Any], *, status_code: int = 200, text: str = "") -> None:
         self._page = page
-        self.is_success = True
-        self.status_code = 200
+        self.status_code = status_code
+        self.is_success = status_code < 400
+        self.text = text
 
     def json(self) -> dict[str, Any]:
         return self._page
 
 
 class FakeVideosClient:
-    """httpx-заглушка: отдаёт страницы Get Videos по порядку, помнит запросы."""
+    """httpx-заглушка: отдаёт страницы Get Videos по порядку, помнит запросы.
 
-    responses: list[dict[str, Any]] = []
+    ``responses`` — очередь: словарь-страница (успешный ответ) или готовый ``FakeResponse``
+    (в том числе с ошибочным статусом)."""
+
+    responses: list[dict[str, Any] | FakeResponse] = []
 
     def __init__(self) -> None:
         self.requests: list[dict[str, Any]] = []
@@ -332,8 +346,8 @@ class FakeVideosClient:
 
     async def get(self, url: str, params: dict[str, str] | None = None, **_kwargs: Any) -> FakeResponse:
         self.requests.append({"url": url, "params": dict(params or {})})
-        page = type(self).responses.pop(0)
-        return FakeResponse(page)
+        item = type(self).responses.pop(0)
+        return item if isinstance(item, FakeResponse) else FakeResponse(item)
 
 
 @pytest.mark.asyncio
@@ -590,3 +604,364 @@ async def test_periodic_poll_survives_expiry_error() -> None:
     service = build_service(ledger=BrokenLedger(), session=NoUsersSession())
 
     await service.run_periodic_poll()  # ошибка закрытия сроков не роняет джобу
+
+
+# ── Тестовый клип из панели (services/telegram_test_events.py) ────────────
+
+
+def build_test_service(mqtt: FakeMQTT | None = None) -> ClipsPollerService:
+    """Сервис с токен-сервисом (у build_service его нет): остальное — как в настоящем поллере."""
+    service = build_service(mqtt=mqtt or FakeMQTT())
+    service._token_service = SimpleNamespace(get_valid_access_token=_async_dict("token"))
+    return service
+
+
+def patch_fetch(service: ClipsPollerService, *pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """_fetch_clips отдаёт страницы по порядку и помнит параметры вызовов."""
+    queue = list(pages)
+    calls: list[dict[str, Any]] = []
+
+    async def fake_fetch(access_token: str, broadcaster_id: str, started_at: datetime | None, **kwargs: Any):
+        calls.append(
+            {"access_token": access_token, "broadcaster_id": broadcaster_id, "started_at": started_at, **kwargs}
+        )
+        return queue.pop(0) if queue else []
+
+    service._fetch_clips = fake_fetch  # type: ignore[method-assign]
+    return calls
+
+
+NEWEST_META = {
+    "creator_login": "viewer",
+    "game_name": "Just Chatting",
+    "duration": 30,
+    "video_id": "555",
+    "vod_offset": 480,
+}
+
+
+@pytest.mark.asyncio
+async def test_test_clip_sends_newest_week_clip_as_link_bypassing_ledger() -> None:
+    """Свежий клип за неделю, настоящим пайплайном — но мимо журнала и без дедупа: каждый клик даёт пост."""
+    service = build_test_service()
+    calls = patch_fetch(service, [clip("older", -timedelta(days=2)), clip("newest", -timedelta(hours=3))])
+    service._meta_resolver = SimpleNamespace(resolve_clips=_async_dict({"newest": NEWEST_META}))
+
+    await service.send_test_clip(build_user("Streamer"), build_tg())
+
+    assert len(calls) == 1
+    assert calls[0]["access_token"] == "token"
+    assert calls[0]["broadcaster_id"] == "12345"
+    assert calls[0]["started_at"] is not None
+    assert calls[0]["strict"] is True  # ошибочный статус Twitch — не «клипов нет»
+    ((topic, request, qos),) = service._telegram._mqtt.published
+    assert (topic, qos) == ("telegram/send_message", 1)
+    assert request.request_id == "tg_test:clip:7"
+    assert request.chat_id == "-100500"
+    assert request.idempotent is False
+    assert request.parse_mode == "HTML"
+    assert request.message_text.startswith('🎬 <a href="https://clips.twitch.tv/newest">Клип newest</a>')
+    assert [button.text for button in request.inline_buttons] == ["Клип", "Канал", "Момент в VOD"]
+    assert service._ledger.recorded == []  # строки в журнале нет — поллер и история тест не увидят
+
+
+@pytest.mark.asyncio
+async def test_test_clip_falls_back_to_top_clip_of_all_time() -> None:
+    """За неделю клипов нет — берём самый просматриваемый за всё время: без окна Get Clips
+    сортирует по просмотрам, поэтому первый результат — и одной страницей, без листания."""
+    service = build_test_service()
+    calls = patch_fetch(service, [], [clip("top", -timedelta(days=400)), clip("newer", -timedelta(days=30))])
+
+    await service.send_test_clip(build_user(), build_tg())
+
+    assert calls[0]["started_at"] is not None  # сначала — окно за неделю
+    assert calls[1]["started_at"] is None
+    assert calls[1]["first"] == 1
+    assert calls[1]["max_pages"] == 1
+    assert calls[1]["strict"] is True
+    request = service._telegram._mqtt.published[0][1]
+    assert request.message_text.startswith('🎬 <a href="https://clips.twitch.tv/top">Клип top</a>')
+
+
+def network_error_logged(caplog: pytest.LogCaptureFixture) -> bool:
+    """В логе есть warning из clips_poller с трейсеком сетевой ошибки Twitch."""
+    return any(
+        record.name == "services.clips_poller"
+        and record.levelno == logging.WARNING
+        and record.exc_info is not None
+        and isinstance(record.exc_info[1], httpx.HTTPError)
+        for record in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_test_clip_twitch_network_error_is_502(caplog: pytest.LogCaptureFixture) -> None:
+    """Таймаут Twitch не глушится джобой (её try снаружи здесь нет): панели — понятный 502.
+    Исключение при этом гасится, поэтому трейсбек обязан уйти в лог (правило логирования)."""
+    caplog.set_level(logging.WARNING, logger="services.clips_poller")
+    service = build_test_service()
+
+    async def twitch_down(*_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+        raise httpx.ConnectTimeout("twitch down")
+
+    service._fetch_clips = twitch_down  # type: ignore[method-assign]
+
+    with pytest.raises(TestEventError) as caught:
+        await service.send_test_clip(build_user(), build_tg())
+
+    assert caught.value.status_code == 502
+    assert caught.value.message == TEST_TWITCH_UNAVAILABLE_MESSAGE
+    assert service._telegram._mqtt.published == []
+    assert network_error_logged(caplog)
+
+
+@pytest.mark.asyncio
+async def test_test_clip_token_service_network_error_is_502(caplog: pytest.LogCaptureFixture) -> None:
+    """После ретраев токен-сервис пробрасывает сетевую ошибку Twitch как есть; трейсбек — в лог."""
+    caplog.set_level(logging.WARNING, logger="services.clips_poller")
+    service = build_test_service()
+    service._token_service = SimpleNamespace(
+        get_valid_access_token=AsyncMock(side_effect=httpx.ReadTimeout("twitch down"))
+    )
+
+    with pytest.raises(TestEventError) as caught:
+        await service.send_test_clip(build_user(), build_tg())
+
+    assert caught.value.status_code == 502
+    assert caught.value.message == TEST_TWITCH_UNAVAILABLE_MESSAGE
+    assert service._telegram._mqtt.published == []
+    assert network_error_logged(caplog)
+
+
+@pytest.mark.asyncio
+async def test_test_clip_without_clips_is_refused() -> None:
+    service = build_test_service()
+    patch_fetch(service, [], [])
+
+    with pytest.raises(TestEventError) as caught:
+        await service.send_test_clip(build_user(), build_tg())
+
+    assert caught.value.status_code == 400
+    assert "нет ни одного клипа" in caught.value.message
+    assert service._telegram._mqtt.published == []
+
+
+@pytest.mark.asyncio
+async def test_test_clip_video_mode_resolves_url_and_publishes_video() -> None:
+    service = build_test_service()
+    patch_fetch(service, [clip("newest", -timedelta(hours=1))])
+    resolved: list[tuple[Any, ...]] = []
+
+    async def fake_resolve(access_token: str, broadcaster_id: str, row: Any, orientation: str) -> str:
+        resolved.append((access_token, broadcaster_id, row.twitch_id, row.thumbnail_url, orientation))
+        return "https://clips-media-assets2.twitch.tv/newest-offset-0.mp4"
+
+    service._resolve_video_url = fake_resolve  # type: ignore[method-assign]
+    tg = build_tg(clips_delivery="video", clips_orientation="portrait")
+
+    await service.send_test_clip(build_user(), tg)
+
+    assert resolved == [("token", "12345", "newest", clip("newest", -timedelta(hours=1))["thumbnail_url"], "portrait")]
+    ((topic, request, qos),) = service._telegram._mqtt.published
+    assert (topic, qos) == ("telegram/send_video", 1)
+    assert isinstance(request, SendVideoRequest)
+    assert request.request_id == "tg_test:clip:7"
+    assert request.video_url == "https://clips-media-assets2.twitch.tv/newest-offset-0.mp4"
+    assert request.source_url == "https://clips.twitch.tv/newest"
+    assert request.idempotent is False
+    assert request.caption.startswith('🎬 <a href="https://clips.twitch.tv/newest">')
+
+
+@pytest.mark.asyncio
+async def test_test_clip_video_mode_without_url_sends_link() -> None:
+    service = build_test_service()
+    patch_fetch(service, [clip("newest", -timedelta(hours=1))])
+    service._resolve_video_url = _async_dict(None)  # type: ignore[method-assign]
+
+    await service.send_test_clip(build_user(), build_tg(clips_delivery="video"))
+
+    topic, request, _ = service._telegram._mqtt.published[0]
+    assert topic == "telegram/send_message"
+    assert isinstance(request, SendMessageRequest)
+
+
+@pytest.mark.asyncio
+async def test_test_clip_expired_token_is_a_user_error() -> None:
+    service = build_test_service()
+    service._token_service = SimpleNamespace(
+        get_valid_access_token=AsyncMock(side_effect=TwitchTokenExpiredError("no_access_token", "нет токена"))
+    )
+
+    with pytest.raises(TestEventError) as caught:
+        await service.send_test_clip(build_user(), build_tg())
+
+    assert caught.value.status_code == 400
+    assert "переавторизуйтесь" in caught.value.message
+    assert service._telegram._mqtt.published == []
+
+
+@pytest.mark.asyncio
+async def test_test_clip_publish_failure_is_unavailable() -> None:
+    service = build_test_service(FakeMQTT(ok=False))
+    patch_fetch(service, [clip("newest", -timedelta(hours=1))])
+
+    with pytest.raises(TestEventError) as caught:
+        await service.send_test_clip(build_user(), build_tg())
+
+    assert caught.value.status_code == 502
+    assert caught.value.message == TEST_UNAVAILABLE_MESSAGE
+
+
+@pytest.mark.asyncio
+async def test_fetch_clips_without_started_at_omits_window_param(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Без started_at Twitch отдаёт топ клипов за всё время — окно в запросе не нужно."""
+    FakeVideosClient.responses = [{"data": [clip("top", -timedelta(days=400))], "pagination": {}}]
+    holder: dict[str, FakeVideosClient] = {}
+
+    def make_client() -> FakeVideosClient:
+        holder["client"] = FakeVideosClient()
+        return holder["client"]
+
+    monkeypatch.setattr("services.clips_poller.twitch_http_client", make_client)
+
+    result = await ClipsPollerService._fetch_clips("token", "12345", None, first=1, max_pages=1)
+
+    assert [item["id"] for item in result] == ["top"]
+    assert holder["client"].requests[0]["params"] == {"broadcaster_id": "12345", "first": "1"}
+
+
+def patch_http(monkeypatch: pytest.MonkeyPatch, pages: list[dict[str, Any] | FakeResponse]) -> FakeVideosClient:
+    """twitch_http_client → клиент, отдающий страницы по порядку. Возвращает клиент (его ``requests``)."""
+    client = FakeVideosClient()
+    FakeVideosClient.responses = list(pages)  # очередь страниц — классовая, читается в get()
+    monkeypatch.setattr("services.clips_poller.twitch_http_client", lambda *_args, **_kwargs: client)
+    return client
+
+
+@pytest.mark.asyncio
+async def test_fetch_clips_single_page_limit_stops_even_with_cursor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Регрессия ревью TWI-47: при first=1 страница всегда «полная», и без лимита страниц запрос
+    уходил в пагинацию — до 10 запросов по одному клипу вместо одного."""
+    client = patch_http(
+        monkeypatch,
+        [
+            {"data": [clip("top", -timedelta(days=400))], "pagination": {"cursor": "next"}},
+            {"data": [clip("second", -timedelta(days=300))], "pagination": {"cursor": "more"}},
+        ],
+    )
+
+    result = await ClipsPollerService._fetch_clips("token", "12345", None, first=1, max_pages=1)
+
+    assert [item["id"] for item in result] == ["top"]
+    assert len(client.requests) == 1
+    assert "after" not in client.requests[0]["params"]
+
+
+@pytest.mark.asyncio
+async def test_fetch_clips_paginates_by_cursor_within_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Пагинация по курсору работает: вторая страница уходит с ``after`` и возвращается в результат."""
+    client = patch_http(
+        monkeypatch,
+        [
+            {"data": [clip("first", -timedelta(days=1))], "pagination": {"cursor": "next"}},
+            {"data": [clip("second", -timedelta(days=2))], "pagination": {}},
+        ],
+    )
+
+    result = await ClipsPollerService._fetch_clips("token", "12345", None, first=1)
+
+    assert [item["id"] for item in result] == ["first", "second"]
+    assert [req["params"].get("after") for req in client.requests] == [None, "next"]
+
+
+@pytest.mark.asyncio
+async def test_fetch_clips_keeps_window_param_for_poller(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Реальный путь не изменился: окно и размер страницы — как до рефакторинга."""
+    FakeVideosClient.responses = [{"data": [], "pagination": {}}]
+    holder: dict[str, FakeVideosClient] = {}
+
+    def make_client() -> FakeVideosClient:
+        holder["client"] = FakeVideosClient()
+        return holder["client"]
+
+    monkeypatch.setattr("services.clips_poller.twitch_http_client", make_client)
+
+    await ClipsPollerService._fetch_clips("token", "12345", NOW)
+
+    assert holder["client"].requests[0]["params"] == {
+        "broadcaster_id": "12345",
+        "first": "100",
+        "started_at": "2026-12-17T12:00:00Z",
+    }
+
+
+def twitch_error(status_code: int) -> FakeResponse:
+    """Ответ Helix с ошибочным статусом (тело — как у Twitch: error/status/message)."""
+    return FakeResponse(
+        {"error": "err", "status": status_code, "message": "err"},
+        status_code=status_code,
+        text=f'{{"error":"err","status":{status_code},"message":"err"}}',
+    )
+
+
+@pytest.mark.asyncio
+async def test_fetch_clips_error_status_is_empty_for_poller_but_raises_in_strict_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Регрессия ревью TWI-47: ошибочный статус Get Clips джоба читает как «за страницу ничего
+    нет» (строка повторится на следующем опросе), а тестовому клипу нельзя подсовывать «пусто»
+    вместо ошибки — строгий режим бросает исключение со статусом Twitch."""
+    patch_http(monkeypatch, [twitch_error(429), twitch_error(429)])
+
+    assert await ClipsPollerService._fetch_clips("token", "12345", NOW) == []
+
+    with pytest.raises(TwitchClipsError) as caught:
+        await ClipsPollerService._fetch_clips("token", "12345", NOW, strict=True)
+
+    assert caught.value.status_code == 429
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status_code", "expected_status", "expected_message"),
+    [
+        (429, 502, TEST_TWITCH_UNAVAILABLE_MESSAGE),
+        (500, 502, TEST_TWITCH_UNAVAILABLE_MESSAGE),
+        (401, 400, TEST_REAUTH_MESSAGE),
+        (403, 400, TEST_REAUTH_MESSAGE),
+    ],
+)
+async def test_test_clip_twitch_error_status_is_not_read_as_no_clips(
+    monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
+    expected_status: int,
+    expected_message: str,
+) -> None:
+    """Регрессия ревью TWI-47: ошибочный статус Get Clips превращался в 400 «На канале нет ни
+    одного клипа». За неделю пусто, fallback (топ за всё время) упал: 429/5xx — 502 «Twitch не
+    отвечает», 401/403 — просьба переавторизоваться; публикации нет."""
+    client = patch_http(monkeypatch, [{"data": [], "pagination": {}}, twitch_error(status_code)])
+    service = build_test_service()
+
+    with pytest.raises(TestEventError) as caught:
+        await service.send_test_clip(build_user(), build_tg())
+
+    assert caught.value.status_code == expected_status
+    assert caught.value.message == expected_message
+    assert len(client.requests) == 2  # окно за неделю, затем fallback — на нём и остановились
+    assert service._telegram._mqtt.published == []
+
+
+@pytest.mark.asyncio
+async def test_test_clip_twitch_error_on_week_window_does_not_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ошибка на первом запросе не запускает fallback: второй запрос лишь задержал бы ответ
+    «Twitch не отвечает»."""
+    client = patch_http(monkeypatch, [twitch_error(503)])
+    service = build_test_service()
+
+    with pytest.raises(TestEventError) as caught:
+        await service.send_test_clip(build_user(), build_tg())
+
+    assert caught.value.status_code == 502
+    assert len(client.requests) == 1
+    assert service._telegram._mqtt.published == []

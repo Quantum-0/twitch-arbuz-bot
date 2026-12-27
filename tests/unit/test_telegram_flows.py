@@ -13,6 +13,7 @@ import pytest
 import sqlalchemy as sa
 
 from database.models import TelegramSettings, User
+from services.cache import Cache
 from services.stream_notifications import StreamNotificationsService
 from services.telegram_gateway import TelegramGateway
 from services.telegram_integration import (
@@ -24,6 +25,8 @@ from services.telegram_integration import (
     handle_telegram_result,
     reconcile_stream_subscriptions,
 )
+from services.telegram_test_events import STATUS_FAILED, STATUS_SENT, TestEventKind, read_state, write_state
+from tests.unit.fixtures.fake_redis import FakeRedis
 
 
 class SessionCtx:
@@ -212,6 +215,69 @@ async def test_result_failure_log_hides_button_url(db_session, test_user, caplog
     messages = [record.getMessage() for record in caplog.records]
     assert any("stream_online" in message and "<url>" in message for message in messages)
     assert all("secret1" not in message for message in messages)
+
+
+async def test_result_test_event_goes_to_state_not_to_stream_message_id(db_session, test_user):
+    """Результат тестового поста — в состояние для панели; ``last_stream_message_id`` настоящего не трогается.
+    Чат, записанный при отправке, результат сохраняет: по нему тест «окончание» сверяет пост."""
+    await add_tg_settings(db_session, test_user.id, last_stream_message_id="real-1")
+    cache = Cache(redis=FakeRedis())
+    await write_state(cache, test_user.id, TestEventKind.STREAM_ONLINE, status=STATUS_SENT, chat_id="-100")
+
+    payload = {
+        "request_id": f"tg_test:stream_online:{test_user.id}",
+        "success": True,
+        "message_id": "test-9",
+        "message_link": "https://t.me/c/1/9",
+    }
+    await handle_telegram_result(payload, lambda: SessionCtx(db_session), cache)
+
+    state = await read_state(cache, test_user.id, TestEventKind.STREAM_ONLINE)
+    assert state is not None
+    assert (state.status, state.message_id, state.message_link, state.chat_id) == (
+        "success",
+        "test-9",
+        "https://t.me/c/1/9",
+        "-100",
+    )
+    tg = await fetch_tg(db_session, test_user.id)
+    assert tg.last_stream_message_id == "real-1"
+    assert tg.last_stream_offline_message_id is None
+
+
+async def test_result_test_event_failure_keeps_sanitized_error(db_session, test_user, caplog):
+    """Причина неудачи уходит в панель и в лог без адресов — как у настоящих событий."""
+    await add_tg_settings(db_session, test_user.id)
+    cache = Cache(redis=FakeRedis())
+    payload = {
+        "request_id": f"tg_test:stream_offline:{test_user.id}",
+        "success": False,
+        "error": 'Bad Request: inline keyboard button URL "https://donate.example/u?token=secret1" is invalid',
+    }
+
+    with caplog.at_level("WARNING", logger="services.telegram_integration"):
+        await handle_telegram_result(payload, lambda: SessionCtx(db_session), cache)
+
+    state = await read_state(cache, test_user.id, TestEventKind.STREAM_OFFLINE)
+    assert state is not None
+    assert state.status == STATUS_FAILED
+    error = state.error or ""
+    assert "<url>" in error
+    assert "secret1" not in error
+    assert all("secret1" not in record.getMessage() for record in caplog.records)
+    assert any("не доставлено" in record.getMessage() for record in caplog.records)
+
+
+async def test_result_test_event_without_cache_changes_nothing(db_session, test_user):
+    """Вызов без ``cache`` (состояние вести некуда) по-прежнему работает: только лог."""
+    await add_tg_settings(db_session, test_user.id)
+    payload = {"request_id": f"tg_test:clip:{test_user.id}", "success": True, "message_id": "m"}
+
+    await handle_telegram_result(payload, lambda: SessionCtx(db_session))
+
+    tg = await fetch_tg(db_session, test_user.id)
+    assert tg.last_stream_message_id is None
+    assert tg.last_stream_offline_message_id is None
 
 
 async def test_result_clip_delivery_applied_to_ledger(db_session, test_user):

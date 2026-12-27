@@ -12,11 +12,25 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
+from redis.exceptions import RedisError
 from sqlalchemy import select
 
 import routers.api.user.telegram as tg_routes
 from database.models import TelegramSettings
 from main import app
+from services.cache import Cache
+from services.telegram_test_events import (
+    STATUS_FAILED,
+    STATUS_SENT,
+    STATUS_SUCCESS,
+    TEST_RATE_LIMIT,
+    TEST_UNAVAILABLE_MESSAGE,
+    TestEventError,
+    TestEventKind,
+    read_state,
+    write_state,
+)
+from tests.unit.fixtures.fake_redis import FakeRedis
 
 
 def _make_override(fake):
@@ -557,3 +571,314 @@ class TestDisconnectScope:
         assert tg.stickers_enabled is False
         mqtt_fake.publish.assert_awaited_once_with("telegram/leave_chat", {"chat_id": "-100777"})
         twitch_fake.unsubscribe_stream_online.assert_not_awaited()
+
+
+class TestTestEvent:
+    """Кнопки «Проверить в Telegram»: POST отправляет событие, GET отдаёт его состояние панели."""
+
+    @pytest.fixture
+    def services(self):
+        return SimpleNamespace(
+            stream_notifications=SimpleNamespace(send_test_event=AsyncMock()),
+            clips_poller=SimpleNamespace(send_test_clip=AsyncMock()),
+        )
+
+    @pytest.fixture
+    def cache(self):
+        return Cache(redis=FakeRedis())
+
+    @staticmethod
+    def overrides(route, services, cache):
+        return provide_overrides(
+            route,
+            {
+                "cache": cache,
+                "stream_notifications": services.stream_notifications,
+                "clips_poller": services.clips_poller,
+            },
+        )
+
+    @staticmethod
+    async def become_beta(db_session, test_user):
+        test_user.login_name = "quantum075"
+        await db_session.commit()
+
+    async def test_unknown_kind_is_422(self, client, user_auth_mock):
+        resp = await client.post("/api/user/telegram/test_event/bogus")
+
+        assert resp.status_code == 422
+
+    async def test_without_chat_400(self, client, user_auth_mock, services, cache):
+        with self.overrides(tg_routes.send_test_event, services, cache):
+            resp = await client.post("/api/user/telegram/test_event/stream_online")
+
+        assert resp.status_code == 400
+        assert resp.json()["title"] == "Чат не подключён"
+        services.stream_notifications.send_test_event.assert_not_awaited()
+
+    async def test_stream_online_ok_without_master_toggle(
+        self, client, user_auth_mock, db_session, test_user, services, cache
+    ):
+        await make_tg_settings(db_session, test_user, stream_chat_id="-100123", stream_notification_enabled=False)
+
+        with self.overrides(tg_routes.send_test_event, services, cache):
+            resp = await client.post("/api/user/telegram/test_event/stream_online")
+
+        assert resp.status_code == 200
+        assert resp.json() == {"title": "Отправлено", "message": "Пост о начале стрима отправлен в чат."}
+        services.stream_notifications.send_test_event.assert_awaited_once()
+        call = services.stream_notifications.send_test_event.await_args
+        assert call.args[0] is test_user
+        assert call.args[1] is test_user.telegram
+        assert call.args[2] is TestEventKind.STREAM_ONLINE
+        assert call.kwargs["online_message_id"] is None
+        # Состояние «отправлено» — его же панель прочтёт GET-ом.
+        with provide_overrides(tg_routes.get_test_event_states, {"cache": cache}):
+            body = (await client.get("/api/user/telegram/test_event")).json()
+        assert body["stream_online"]["status"] == STATUS_SENT
+        # Настоящие колонки не тронуты.
+        tg = await get_tg(db_session, test_user)
+        assert tg.last_stream_message_id is None
+        assert tg.last_stream_meta is None
+
+    async def test_offline_keep_400(self, client, user_auth_mock, db_session, test_user, services, cache):
+        await make_tg_settings(db_session, test_user, stream_chat_id="-100123", stream_offline_behavior="keep")
+
+        with self.overrides(tg_routes.send_test_event, services, cache):
+            resp = await client.post("/api/user/telegram/test_event/stream_offline")
+
+        assert resp.status_code == 400
+        assert "Ничего не делать" in resp.json()["message"]
+        services.stream_notifications.send_test_event.assert_not_awaited()
+
+    async def test_offline_edit_without_start_post_400(
+        self, client, user_auth_mock, db_session, test_user, services, cache
+    ):
+        await make_tg_settings(db_session, test_user, stream_chat_id="-100123", stream_offline_behavior="edit")
+
+        with self.overrides(tg_routes.send_test_event, services, cache):
+            resp = await client.post("/api/user/telegram/test_event/stream_offline")
+
+        assert resp.status_code == 400
+        assert "Сначала отправьте тестовое начало" in resp.json()["message"]
+        services.stream_notifications.send_test_event.assert_not_awaited()
+
+    async def test_offline_edit_with_start_post_ok(
+        self, client, user_auth_mock, db_session, test_user, services, cache
+    ):
+        await write_state(
+            cache, test_user.id, TestEventKind.STREAM_ONLINE, status=STATUS_SUCCESS, message_id="m-1", chat_id="-100123"
+        )
+        await make_tg_settings(db_session, test_user, stream_chat_id="-100123", stream_offline_behavior="edit")
+
+        with self.overrides(tg_routes.send_test_event, services, cache):
+            resp = await client.post("/api/user/telegram/test_event/stream_offline")
+
+        assert resp.status_code == 200
+        assert "заменён текстом об окончании" in resp.json()["message"]
+        assert services.stream_notifications.send_test_event.await_args.kwargs["online_message_id"] == "m-1"
+
+    async def test_offline_delete_message(self, client, user_auth_mock, db_session, test_user, services, cache):
+        await write_state(
+            cache, test_user.id, TestEventKind.STREAM_ONLINE, status=STATUS_SUCCESS, message_id="m-1", chat_id="-100123"
+        )
+        await make_tg_settings(db_session, test_user, stream_chat_id="-100123", stream_offline_behavior="delete")
+
+        with self.overrides(tg_routes.send_test_event, services, cache):
+            resp = await client.post("/api/user/telegram/test_event/stream_offline")
+
+        assert resp.status_code == 200
+        assert "удалён" in resp.json()["message"]
+
+    async def test_offline_after_chat_rebind_400(self, client, user_auth_mock, db_session, test_user, services, cache):
+        """Чат переподключили после тестового поста о начале: message_id старого чата в новом — чужое."""
+        await write_state(
+            cache, test_user.id, TestEventKind.STREAM_ONLINE, status=STATUS_SUCCESS, message_id="m-1", chat_id="-100OLD"
+        )
+        await make_tg_settings(db_session, test_user, stream_chat_id="-100123", stream_offline_behavior="delete")
+
+        with self.overrides(tg_routes.send_test_event, services, cache):
+            resp = await client.post("/api/user/telegram/test_event/stream_offline")
+
+        assert resp.status_code == 400
+        assert "Сначала отправьте тестовое начало" in resp.json()["message"]
+        services.stream_notifications.send_test_event.assert_not_awaited()
+
+    async def test_second_click_while_in_flight_429(
+        self, client, user_auth_mock, db_session, test_user, services, cache
+    ):
+        await make_tg_settings(db_session, test_user, stream_chat_id="-100123")
+
+        with self.overrides(tg_routes.send_test_event, services, cache):
+            first = await client.post("/api/user/telegram/test_event/stream_online")
+            second = await client.post("/api/user/telegram/test_event/stream_online")
+
+        assert first.status_code == 200
+        assert second.status_code == 429
+        assert "ещё доставляется" in second.json()["message"]
+        services.stream_notifications.send_test_event.assert_awaited_once()
+
+    async def test_rate_limit_429(self, client, user_auth_mock, db_session, test_user, services, cache):
+        """Лимит — 5 в минуту на вид события; чтобы не мешало «в полёте», фейк сервиса сразу закрывает доставку."""
+        await make_tg_settings(db_session, test_user, stream_chat_id="-100123")
+
+        async def delivered(user, tg, kind, *, online_message_id=None):
+            await write_state(cache, user.id, kind, status=STATUS_SUCCESS, message_id="1")
+
+        services.stream_notifications.send_test_event.side_effect = delivered
+        with self.overrides(tg_routes.send_test_event, services, cache):
+            responses = [
+                await client.post("/api/user/telegram/test_event/stream_online") for _ in range(TEST_RATE_LIMIT)
+            ]
+            sixth = await client.post("/api/user/telegram/test_event/stream_online")
+
+        assert {resp.status_code for resp in responses} == {200}
+        assert sixth.status_code == 429
+        assert "не чаще 5 раз в минуту" in sixth.json()["message"]
+        assert services.stream_notifications.send_test_event.await_count == TEST_RATE_LIMIT
+
+    @pytest.mark.parametrize(
+        ("raised", "expected_status"),
+        [
+            (TestEventError("На канале нет ни одного клипа — отправить нечего."), 400),
+            (TestEventError("TG-сервис недоступен", status_code=502), 502),
+        ],
+    )
+    async def test_service_error_maps_to_its_status(
+        self, client, user_auth_mock, db_session, test_user, services, cache, raised, expected_status
+    ):
+        await make_tg_settings(db_session, test_user, stream_chat_id="-100123")
+        services.stream_notifications.send_test_event.side_effect = raised
+
+        with self.overrides(tg_routes.send_test_event, services, cache):
+            resp = await client.post("/api/user/telegram/test_event/stream_online")
+
+        assert resp.status_code == expected_status
+        assert resp.json() == {"title": "Ошибка", "message": raised.message}
+        # Причина осталась в состоянии — панель покажет её в строке статуса.
+        state = await read_state(cache, test_user.id, TestEventKind.STREAM_ONLINE)
+        assert state is not None
+        assert (state.status, state.error) == (STATUS_FAILED, raised.message)
+
+    async def test_unexpected_pipeline_error_is_502_not_500(
+        self, client, user_auth_mock, db_session, test_user, services, cache
+    ):
+        """Сбой мимо тестовых веток (сеть Twitch, MQTT): панель получает понятный 502, а состояние —
+        ``failed``, а не «в полёте» (иначе повторный клик минуту получает 429)."""
+        await make_tg_settings(db_session, test_user, stream_chat_id="-100123")
+        services.stream_notifications.send_test_event.side_effect = RuntimeError("httpx.ConnectTimeout")
+
+        with self.overrides(tg_routes.send_test_event, services, cache):
+            resp = await client.post("/api/user/telegram/test_event/stream_online")
+
+        assert resp.status_code == 502
+        assert resp.json() == {"title": "Ошибка", "message": TEST_UNAVAILABLE_MESSAGE}
+        state = await read_state(cache, test_user.id, TestEventKind.STREAM_ONLINE)
+        assert state is not None
+        assert (state.status, state.error, state.chat_id) == (STATUS_FAILED, TEST_UNAVAILABLE_MESSAGE, "-100123")
+
+    async def test_redis_down_503(self, client, user_auth_mock, db_session, test_user, services):
+        """Лимит fail-closed: без Redis кнопка не работает, а не шлёт без ограничения."""
+        await make_tg_settings(db_session, test_user, stream_chat_id="-100123")
+        broken_cache = SimpleNamespace(check_rate_limit=AsyncMock(side_effect=RedisError("down")))
+
+        with self.overrides(tg_routes.send_test_event, services, broken_cache):
+            resp = await client.post("/api/user/telegram/test_event/stream_online")
+
+        assert resp.status_code == 503
+        services.stream_notifications.send_test_event.assert_not_awaited()
+
+    async def test_clip_beta_gate_403(self, client, user_auth_mock, db_session, test_user, services, cache):
+        await make_tg_settings(db_session, test_user, clips_chat_id="-100123")
+
+        with self.overrides(tg_routes.send_test_event, services, cache):
+            resp = await client.post("/api/user/telegram/test_event/clip")
+
+        assert resp.status_code == 403
+        services.clips_poller.send_test_clip.assert_not_awaited()
+
+    async def test_clip_without_chat_400_for_beta(self, client, user_auth_mock, db_session, test_user, services, cache):
+        await self.become_beta(db_session, test_user)
+
+        with self.overrides(tg_routes.send_test_event, services, cache):
+            resp = await client.post("/api/user/telegram/test_event/clip")
+
+        assert resp.status_code == 400
+        assert "для клипов" in resp.json()["message"]
+
+    @pytest.mark.parametrize(
+        ("delivery", "expected_fragment"),
+        [("link", "Пост с клипом отправлен в чат."), ("video", "до минуты")],
+    )
+    async def test_clip_ok_for_beta(
+        self, client, user_auth_mock, db_session, test_user, services, cache, delivery, expected_fragment
+    ):
+        await self.become_beta(db_session, test_user)
+        await make_tg_settings(
+            db_session, test_user, clips_chat_id="-100123", clips_delivery=delivery, clips_enabled=False
+        )
+
+        with self.overrides(tg_routes.send_test_event, services, cache):
+            resp = await client.post("/api/user/telegram/test_event/clip")
+
+        assert resp.status_code == 200
+        assert expected_fragment in resp.json()["message"]
+        services.clips_poller.send_test_clip.assert_awaited_once()
+        assert services.clips_poller.send_test_clip.await_args.args[0] is test_user
+        services.stream_notifications.send_test_event.assert_not_awaited()
+
+    async def test_states_all_none_by_default(self, client, user_auth_mock, services, cache):
+        with provide_overrides(tg_routes.get_test_event_states, {"cache": cache}):
+            resp = await client.get("/api/user/telegram/test_event")
+
+        assert resp.status_code == 200
+        assert resp.json() == {
+            kind.value: {
+                "status": "none",
+                "message_id": None,
+                "message_link": None,
+                "error": None,
+                "at": None,
+                "chat_id": None,
+            }
+            for kind in TestEventKind
+        }
+
+    async def test_states_restore_stored_result(self, client, user_auth_mock, db_session, test_user, services, cache):
+        await self.become_beta(db_session, test_user)
+        await write_state(
+            cache,
+            test_user.id,
+            TestEventKind.CLIP,
+            status=STATUS_SUCCESS,
+            message_id="9",
+            message_link="https://t.me/c/1/9",
+            chat_id="-100123",
+        )
+        await write_state(
+            cache, test_user.id, TestEventKind.STREAM_OFFLINE, status=STATUS_FAILED, error="chat not found"
+        )
+
+        with provide_overrides(tg_routes.get_test_event_states, {"cache": cache}):
+            body = (await client.get("/api/user/telegram/test_event")).json()
+
+        assert body["clip"] == {
+            "status": "success",
+            "message_id": "9",
+            "message_link": "https://t.me/c/1/9",
+            "error": None,
+            "at": body["clip"]["at"],
+            "chat_id": "-100123",
+        }
+        assert body["clip"]["at"] is not None
+        assert body["stream_offline"]["status"] == "failed"
+        assert body["stream_offline"]["error"] == "chat not found"
+        assert body["stream_online"]["status"] == "none"
+
+    async def test_states_hide_clip_for_non_beta(self, client, user_auth_mock, db_session, test_user, services, cache):
+        await write_state(cache, test_user.id, TestEventKind.CLIP, status=STATUS_SUCCESS, message_id="9")
+
+        with provide_overrides(tg_routes.get_test_event_states, {"cache": cache}):
+            body = (await client.get("/api/user/telegram/test_event")).json()
+
+        assert body["clip"]["status"] == "none"

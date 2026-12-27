@@ -41,6 +41,14 @@ from schemas.twitch import StreamOfflineSchema, StreamOnlineSchema
 from services.cache import Cache
 from services.stream_buttons import DEFAULT_STREAM_OFFLINE_BUTTONS, build_stream_buttons
 from services.telegram_gateway import TelegramGateway
+from services.telegram_test_events import (
+    TEST_KEEP_MESSAGE,
+    TEST_ONLINE_REQUIRED_MESSAGE,
+    TEST_UNAVAILABLE_MESSAGE,
+    TestEventError,
+    TestEventKind,
+    request_id_for,
+)
 from twitch.client.twitch import Twitch
 from utils.observability import spawn_logged_task
 
@@ -70,6 +78,12 @@ _DEFERRED_OFFLINE_RETRY_MINUTES = 2
 # обращение по индексу или атрибуту ({title[a]}, {title.upper()}), неверная спецификация.
 # Это ошибка шаблона: текст уходит дефолтный, а не теряется вместе с постом.
 _TEMPLATE_FORMAT_ERRORS = (AttributeError, IndexError, KeyError, TypeError, ValueError)
+
+# Значения тестового события из панели, когда данных стрима нет (не в эфире и last_stream_meta
+# пуста) — те же строки, что подставляет предпросмотр кнопок в панели (panel-telegram.js).
+_TEST_STREAM_TITLE = "Название стрима"
+_TEST_STREAM_CATEGORY = "Название категории"
+_TEST_STREAM_LENGTH = "2ч 15м"
 
 
 def _task_wrapper(func):
@@ -618,6 +632,99 @@ class StreamNotificationsService:
                 disable_web_page_preview=preview_off,
                 inline_buttons=buttons or None,
             )
+
+    # ── Тестовые события из панели (services/telegram_test_events.py) ────────
+
+    async def send_test_event(
+        self, user: User, tg: TelegramSettings, kind: TestEventKind, *, online_message_id: str | None = None
+    ) -> None:
+        """Отправить тестовое начало/окончание стрима в чат стримера.
+
+        Текст и кнопки собирают те же функции, что настоящие уведомления, по сохранённым
+        настройкам. Различие — в данных и в том, чего тест не делает: не пишет
+        ``last_stream_meta`` / ``last_stream_message_id`` и не трогает планировщик;
+        ``request_id`` тестовый, результат не попадает в ``telegram_settings``.
+
+        ``online_message_id`` — message_id тестового поста о начале: тестовое окончание в
+        режимах ``edit`` / ``delete`` действует на него, как настоящее — на настоящий пост.
+        """
+        chat_id = tg.stream_chat_id
+        if not chat_id:
+            raise TestEventError("Чат для уведомлений о стриме не подключён.")
+
+        login = user.login_name
+        stream_url = f"https://twitch.tv/{login}"
+        title, category = await self._test_stream_meta(user, tg)
+        preview_off = not tg.stream_link_preview_enabled
+        request_id = request_id_for(kind, user.id)
+
+        if kind == TestEventKind.STREAM_ONLINE:
+            text = render_stream_online_message(tg, login, title, category, stream_url, login=login)
+            buttons = build_stream_buttons(
+                tg.stream_buttons,
+                {"streamer": login, "login": login, "title": title, "category": category, "link": stream_url},
+            )
+            inline_buttons = [InlineButton(text=button.text, url=button.url) for button in buttons]
+            ok = await self._telegram.send_message(
+                chat_id,
+                text,
+                request_id=request_id,
+                disable_web_page_preview=preview_off,
+                inline_buttons=inline_buttons or None,
+            )
+        else:
+            values = {
+                "streamer": login,
+                "login": login,
+                "link": stream_url,
+                "title": title,
+                "category": category,
+                "length": _TEST_STREAM_LENGTH,
+            }
+            text = render_stream_offline_message(tg, values)
+            buttons = build_stream_buttons(tg.stream_offline_buttons, values, default=DEFAULT_STREAM_OFFLINE_BUTTONS)
+            inline_buttons = [InlineButton(text=button.text, url=button.url) for button in buttons]
+            behavior = tg.stream_offline_behavior or "keep"
+            if behavior == "keep":
+                raise TestEventError(TEST_KEEP_MESSAGE)
+            if behavior in ("delete", "edit"):
+                if not online_message_id:
+                    raise TestEventError(TEST_ONLINE_REQUIRED_MESSAGE)
+                if behavior == "delete":
+                    ok = await self._telegram.delete_message(chat_id, online_message_id, request_id=request_id)
+                else:
+                    # Кнопки передаём всегда списком, пустой — убрать кнопки поста о начале (как в настоящем edit).
+                    ok = await self._telegram.edit_message(
+                        chat_id,
+                        online_message_id,
+                        text,
+                        request_id=request_id,
+                        fallback_message_text=text,
+                        disable_web_page_preview=preview_off,
+                        inline_buttons=inline_buttons,
+                    )
+            else:
+                ok = await self._telegram.send_message(
+                    chat_id,
+                    text,
+                    request_id=request_id,
+                    disable_web_page_preview=preview_off,
+                    inline_buttons=inline_buttons or None,
+                )
+
+        logger.info("Тестовое событие в Telegram: kind=%s user_id=%s published=%s", kind.value, user.id, ok)
+        if not ok:
+            raise TestEventError(TEST_UNAVAILABLE_MESSAGE, status_code=502)
+
+    async def _test_stream_meta(self, user: User, tg: TelegramSettings) -> tuple[str, str]:
+        """Название и категория для тестового события: текущий стрим, иначе последний
+        (``last_stream_meta``), иначе плейсхолдеры."""
+        title, category = await self._fetch_stream_meta(user)
+        if not title and not category:
+            meta = parse_stream_meta(tg.last_stream_meta)
+            if meta is not None:
+                title, category = meta.title, meta.category
+        return title or _TEST_STREAM_TITLE, category or _TEST_STREAM_CATEGORY
 
 
 async def process_deferred_stream_offline(user_id: int, attempt: int = 1, offline_at: str | None = None) -> None:

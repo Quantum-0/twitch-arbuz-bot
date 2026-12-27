@@ -808,6 +808,218 @@ async def test_telegram_status_card_polls_once(front_page: Page, front_server_ur
     assert len([c for c in calls if c.path == "/api/user/check/telegram"]) == 1
 
 
+# ── /panel/telegram: тестовые события («Проверить в Telegram») ──────────────
+
+TEST_DELIVERED = {
+    "status": "success",
+    "message_id": "5",
+    "message_link": "https://t.me/c/100/5",
+    "error": None,
+    "at": "2026-12-27T22:00:00.500000+00:00",
+}
+TEST_STATES = "/api/user/telegram/test_event"
+TEST_ONLINE_POST = "/api/user/telegram/test_event/stream_online"
+
+
+def _test_states(**kinds: dict) -> dict:
+    return {**api_mocks.TEST_EVENT_STATES, **kinds}
+
+
+async def _wait_status(page: Page, status_id: str, fragment: str) -> None:
+    await page.wait_for_function(
+        "([id, text]) => document.getElementById(id).textContent.includes(text)",
+        arg=[status_id, fragment],
+        timeout=10_000,
+    )
+
+
+async def test_telegram_test_online_saves_form_first_then_waits_for_delivery(
+    front_page: Page, front_server_url: str
+) -> None:
+    """Клик по тесту: сначала форма сохраняется (шаблоны и кнопки — молча, без тоста «Сохранено»),
+    затем уходит событие, и строка статуса опросом ждёт результат доставки."""
+    page = front_page
+    states = _test_states()  # до клика события ещё не было; результат «придёт» после отправки
+    overrides = {
+        ("POST", TEST_ONLINE_POST): (200, {"title": "Отправлено", "message": "Пост о начале стрима отправлен в чат."}),
+        ("GET", TEST_STATES): (200, states),
+    }
+    calls = await _open(page, front_server_url, "/panel/telegram", overrides)
+    await _wait_stream_buttons(page)
+    assert await page.locator("#tg-stream-test-row").is_visible()
+    assert (await page.locator("#tg-test-status-stream").text_content() or "") == ""
+
+    await page.locator("#tg-stream-buttons").fill("Смотреть | {link}\nПоддержать | https://boosty.to/q")
+    await page.locator("[data-tg-test='stream_online']").click()
+    await page.wait_for_function("document.getElementById('tg-test-status-stream').textContent.includes('Отправляем')")
+    # Кнопка снова активна, когда обработчик закончил: событие отправлено, первый опрос ушёл, ответа ещё нет.
+    await page.wait_for_function("document.querySelector('[data-tg-test=\"stream_online\"]').disabled === false")
+    assert "Отправляем" in (await page.locator("#tg-test-status-stream").text_content() or "")
+    states["stream_online"] = TEST_DELIVERED
+    await _wait_status(page, "tg-test-status-stream", "Доставлено")
+
+    order = [(c.method, c.path) for c in calls]
+    saves = [i for i, call in enumerate(order) if call == ("POST", "/api/user/telegram/settings")]
+    sent = order.index(("POST", TEST_ONLINE_POST))
+    assert saves, "форма сохраняется перед тестовым событием"
+    assert saves[-1] < sent, "сначала сохранение формы, затем тестовое событие"
+    save = next(c for c in calls if c.method == "POST" and c.path == "/api/user/telegram/settings")
+    assert json.loads(save.body or "{}")["stream_buttons"] == "Смотреть | {link}\nПоддержать | https://boosty.to/q"
+
+    status = page.locator("#tg-test-status-stream")
+    assert "ok" in ((await status.get_attribute("class")) or "")
+    assert await status.locator("a").get_attribute("href") == TEST_DELIVERED["message_link"]
+    toasts = await page.locator(".notification .notification-body").all_text_contents()
+    assert len(toasts) == 1, f"сохранение перед тестом — тихое; тост один, про отправку: {toasts}"
+    assert "Пост о начале стрима отправлен" in toasts[0]
+
+
+async def test_telegram_test_offline_button_follows_behavior(front_page: Page, front_server_url: str) -> None:
+    """При «Ничего не делать» теста окончания нет; при edit/delete — кнопка и подсказка, на что она действует."""
+    page = front_page
+    await _open(page, front_server_url, "/panel/telegram")
+    button = page.locator("#tg-test-offline-btn")
+    hint = page.locator("#tg-test-offline-hint")
+
+    assert await button.is_hidden()
+    assert "Ничего не делать" in (await hint.text_content() or "")
+
+    await page.locator("input[name='tg-offline-behavior'][value='edit']").check()
+    await page.wait_for_timeout(200)
+    assert await button.is_visible()
+    assert "заменит текст тестового поста" in (await hint.text_content() or "")
+
+    await page.locator("input[name='tg-offline-behavior'][value='delete']").check()
+    await page.wait_for_timeout(200)
+    assert await button.is_visible()
+    assert "удалит тестовый пост" in (await hint.text_content() or "")
+
+    await page.locator("input[name='tg-offline-behavior'][value='keep']").check()
+    await page.wait_for_timeout(200)
+    assert await button.is_hidden()
+
+
+async def test_telegram_test_offline_delete_result_has_no_post_link(front_page: Page, front_server_url: str) -> None:
+    """Итог теста «окончание» при поведении «Удалить» — пост исчез, ссылки на пост нет."""
+    page = front_page
+    settings = {**api_mocks.TELEGRAM_SETTINGS, "stream_offline_behavior": "delete"}
+    states = _test_states(stream_offline={**TEST_DELIVERED, "message_id": None, "message_link": None})
+    await _open(
+        page,
+        front_server_url,
+        "/panel/telegram",
+        {("GET", "/api/user/telegram/settings"): (200, settings), ("GET", TEST_STATES): (200, states)},
+    )
+
+    await _wait_status(page, "tg-test-status-stream", "тестовый пост о начале удалён")
+    assert await page.locator("#tg-test-status-stream a").count() == 0
+
+
+async def test_telegram_test_clip_sends_without_saving_form(front_page: Page, front_server_url: str) -> None:
+    """Клип: настройки клипов автосохраняются, форму перед тестом не сохраняем; итог — в строке клипов."""
+    page = front_page
+    states = _test_states(clip=TEST_DELIVERED)
+    overrides = {
+        ("GET", "/api/user/telegram/settings"): (200, {**api_mocks.TELEGRAM_SETTINGS, "clips_chat_id": 300}),
+        ("POST", "/api/user/telegram/test_event/clip"): (
+            200,
+            {"title": "Отправлено", "message": "Пост с клипом отправлен в чат."},
+        ),
+        ("GET", TEST_STATES): (200, states),
+    }
+    calls = await _open(page, front_server_url, "/panel/telegram", overrides)
+
+    assert await page.locator("#tg-clips-test-row").is_visible()
+    await page.locator("[data-tg-test='clip']").click()
+    await _wait_status(page, "tg-test-status-clip", "клип уже в чате")
+
+    assert ("POST", "/api/user/telegram/test_event/clip") in [(c.method, c.path) for c in calls]
+    assert _tg_posts(calls) == []
+    assert await page.locator("#tg-test-status-clip a").get_attribute("href") == TEST_DELIVERED["message_link"]
+
+
+async def test_telegram_test_failure_shows_reason(front_page: Page, front_server_url: str) -> None:
+    """API отказал: причина — в тосте и в строке статуса; событие не считается доставленным."""
+    page = front_page
+    reason = "На канале нет ни одного клипа — отправить нечего. Создайте клип и повторите."
+    expect_console_error(page, "400")
+    states = _test_states(
+        stream_online={"status": "failed", "error": reason, "message_id": None, "message_link": None, "at": None}
+    )
+    overrides = {
+        ("POST", TEST_ONLINE_POST): (400, {"title": "Ошибка", "message": reason}),
+        ("GET", TEST_STATES): (200, states),
+    }
+    await _open(page, front_server_url, "/panel/telegram", overrides)
+
+    await page.locator("[data-tg-test='stream_online']").click()
+    await page.wait_for_selector(".notification.error")
+    assert reason in (await page.locator(".notification.error .notification-body").text_content() or "")
+    await _wait_status(page, "tg-test-status-stream", "Не доставлено")
+    status = page.locator("#tg-test-status-stream")
+    assert reason in (await status.text_content() or "")
+    assert "error" in ((await status.get_attribute("class")) or "")
+
+
+async def test_telegram_test_server_error_after_publish_still_waits_for_result(
+    front_page: Page, front_server_url: str
+) -> None:
+    """Сервер упал уже после публикации (500): событие ушло и состояние «в полёте» — панель
+    продолжает опрос и показывает итог, а не оставляет «Отправляем…» до перезагрузки."""
+    page = front_page
+    expect_console_error(page, "500")
+    states = _test_states()  # при загрузке события ещё не было: опрос сам не запустится
+    overrides = {
+        ("POST", TEST_ONLINE_POST): (500, {"title": "Простите, но всё сломалося", "message": "Необработанная ошибка."}),
+        ("GET", TEST_STATES): (200, states),
+    }
+    calls = await _open(page, front_server_url, "/panel/telegram", overrides)
+    # Восстановление статуса при загрузке уже прочитало «нет события» — только теперь событие «уходит».
+    await page.wait_for_function("document.getElementById('tg-test-status-stream').textContent === ''")
+    await page.wait_for_timeout(300)
+    assert ("GET", TEST_STATES) in [(c.method, c.path) for c in calls]
+    states["stream_online"] = {"status": "sent", "message_id": None, "message_link": None, "error": None, "at": None}
+
+    await page.locator("[data-tg-test='stream_online']").click()
+    await page.wait_for_selector(".notification.error")
+    assert "всё сломалося" in (await page.locator(".notification.error .notification-header").text_content() or "")
+    await _wait_status(page, "tg-test-status-stream", "Отправляем")
+
+    reason = "Bad Request: message to edit not found"
+    states["stream_online"] = {
+        "status": "failed",
+        "error": reason,
+        "message_id": None,
+        "message_link": None,
+        "at": None,
+    }
+    await _wait_status(page, "tg-test-status-stream", "Не доставлено")
+    assert reason in (await page.locator("#tg-test-status-stream").text_content() or "")
+
+
+async def test_telegram_test_rows_hidden_without_chat(front_page: Page, front_server_url: str) -> None:
+    """Без подключённого чата тесты нечего отправлять — ряда с кнопками нет."""
+    page = front_page
+    settings = {**api_mocks.TELEGRAM_SETTINGS, "stream_chat_id": None, "clips_chat_id": None}
+    await _open(page, front_server_url, "/panel/telegram", {("GET", "/api/user/telegram/settings"): (200, settings)})
+
+    assert await page.locator("#tg-stream-test-row").is_hidden()
+    assert await page.locator("#tg-clips-test-row").is_hidden()
+
+
+async def test_telegram_test_restores_latest_result_on_load(front_page: Page, front_server_url: str) -> None:
+    """После перезагрузки в строке — последний из отправлявшихся итогов раздела (по времени записи)."""
+    page = front_page
+    states = _test_states(
+        stream_online=TEST_DELIVERED,
+        stream_offline={**TEST_DELIVERED, "message_link": "https://t.me/c/100/6", "at": "2026-12-27T22:05:00+00:00"},
+    )
+    await _open(page, front_server_url, "/panel/telegram", {("GET", TEST_STATES): (200, states)})
+
+    await _wait_status(page, "tg-test-status-stream", "текст об окончании уже в чате")
+    assert await page.locator("#tg-test-status-stream a").get_attribute("href") == "https://t.me/c/100/6"
+
+
 # ── /panel/overlays ─────────────────────────────────────────────────────────
 
 

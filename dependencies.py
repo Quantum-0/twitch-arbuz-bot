@@ -45,7 +45,7 @@ def _subscribe_mqtt_routes(mqtt, chat_bot, eventsub, slovotron) -> None:
     mqtt.subscribe(MQTTTopic.SLOVOTRON, slovotron.handle_webhook)
 
 
-def _subscribe_telegram_mqtt(mqtt, db_session_factory) -> None:
+def _subscribe_telegram_mqtt(mqtt, db_session_factory, cache) -> None:
     # Telegram chat_connected — от TG-микросервиса при добавлении бота в чат.
     from services.telegram_integration import (
         handle_chat_connected,
@@ -64,7 +64,8 @@ def _subscribe_telegram_mqtt(mqtt, db_session_factory) -> None:
     mqtt.subscribe(MQTTTopic.TELEGRAM_CHAT_DISCONNECTED, _on_chat_disconnected)
 
     async def _on_telegram_result(payload: dict) -> None:
-        await handle_telegram_result(payload, db_session_factory())
+        # Cache — для состояния тестовых событий панели; остальным результатам не нужен.
+        await handle_telegram_result(payload, db_session_factory(), cache)
 
     mqtt.subscribe(MQTTTopic.TELEGRAM_RESULT, _on_telegram_result)
 
@@ -343,7 +344,7 @@ async def lifespan(app: "FastAPI | None" = None):
     eventsub = container.eventsub_dispatcher()
 
     _subscribe_mqtt_routes(mqtt, chat_bot, eventsub, slovotron)
-    _subscribe_telegram_mqtt(mqtt, container.db_session_factory)
+    _subscribe_telegram_mqtt(mqtt, container.db_session_factory, cache)
 
     if app is not None:
         app.container = container  # type: ignore[attr-defined]

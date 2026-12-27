@@ -89,6 +89,21 @@ TELEGRAM_SETTINGS: dict[str, Any] = {
     "stickers_mode": "photo",
 }
 
+# GET /api/user/telegram/test_event: состояния тестовых событий («Проверить в Telegram»);
+# none — событие ещё не отправляли.
+TEST_EVENT_NONE: dict[str, Any] = {
+    "status": "none",
+    "message_id": None,
+    "message_link": None,
+    "error": None,
+    "at": None,
+}
+TEST_EVENT_STATES: dict[str, Any] = {
+    "stream_online": TEST_EVENT_NONE,
+    "stream_offline": TEST_EVENT_NONE,
+    "clip": TEST_EVENT_NONE,
+}
+
 
 # GET /api/user/telegram/clips: история доставок клипов в Telegram
 # (формат ClipDeliverySchema; даты — naive UTC ISO). По строке на каждый статус;
@@ -282,6 +297,7 @@ EXACT_RESPONSES: dict[tuple[str, str], dict[str, Any]] = {
 GET_RESPONSES: dict[str, Any] = {
     "/api/user/search": USER_SEARCH,
     "/api/user/telegram/settings": TELEGRAM_SETTINGS,
+    "/api/user/telegram/test_event": TEST_EVENT_STATES,
     "/api/user/rewards": REWARDS,
     "/api/user/memealerts/reward": {"cost": 5000},
     "/api/user/staff-badges": {"server_alerts": 0, "pending_references": 0},

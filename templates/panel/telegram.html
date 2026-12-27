@@ -184,6 +184,21 @@
                 </small>
                 <button id="tg-save-templates-btn" class="tg-save-template-btn" type="button">Сохранить шаблоны и кнопки</button>
             </div>
+            <div class="toggle-label tg-column" id="tg-stream-test-row" hidden>
+                <span>Проверить, как выглядит в Telegram</span>
+                <div class="tg-test-buttons">
+                    <button type="button" class="tg-test-btn" data-tg-test="stream_online">Тест: начало стрима</button>
+                    <button type="button" class="tg-test-btn" id="tg-test-offline-btn" data-tg-test="stream_offline">
+                        Тест: окончание стрима
+                    </button>
+                </div>
+                <div class="tg-test-status" id="tg-test-status-stream" aria-live="polite"></div>
+                <small class="overlay-copy-hint" id="tg-test-offline-hint"></small>
+                <small class="overlay-copy-hint">
+                    Отправляет в подключённый чат настоящее сообщение по шаблонам и кнопкам выше — перед этим
+                    несохранённые правки сохраняются. Тестовые посты не влияют на настоящие уведомления.
+                </small>
+            </div>
         </div>
 
         <hr class="tg-divider">
@@ -249,6 +264,17 @@
             <div class="toggle-label">
                 <span>Что уже отправлено и с каким результатом — в истории загрузки.</span>
                 <a href="/clips-history" class="balance-history-link" id="tg-clips-history-link">История загрузки →</a>
+            </div>
+            <div class="toggle-label tg-column" id="tg-clips-test-row" hidden>
+                <span>Проверить, как выглядит в Telegram</span>
+                <div class="tg-test-buttons">
+                    <button type="button" class="tg-test-btn" data-tg-test="clip">Тест: клип</button>
+                </div>
+                <div class="tg-test-status" id="tg-test-status-clip" aria-live="polite"></div>
+                <small class="overlay-copy-hint">
+                    Отправит в чат последний клип канала тем же способом, что и автозагрузка: ссылкой или
+                    видео — по настройке выше. В историю загрузки тестовый клип не попадает.
+                </small>
             </div>
         </div>
         <hr class="tg-divider">

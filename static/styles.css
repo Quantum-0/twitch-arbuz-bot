@@ -2767,6 +2767,29 @@ html[data-theme="dark"] .tg-button-pill {
     margin: 10px 0 0 0;
     max-width: 200px;
 }
+/* Тестовые события («Проверить в Telegram»): кнопки и строка итога доставки. */
+.tg-test-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+.tg-test-btn {
+    margin: 0;
+}
+.tg-test-status {
+    margin-top: 6px;
+    font-size: 13px;
+    color: var(--color-text-muted);
+}
+.tg-test-status:empty {
+    display: none;
+}
+.tg-test-status.ok {
+    color: var(--color-primary);
+}
+.tg-test-status.error {
+    color: var(--color-danger);
+}
 
 /* ── Витрина компонентов /ui-demo ─────────────────────────────────────────── */
 

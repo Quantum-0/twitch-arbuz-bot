@@ -9,7 +9,10 @@
   (``last_stream_message_id``) для последующего удаления при подтверждённом
   окончании (offline-``delete``); для offline-сообщений (``stream_offline:{user_id}``)
   — в ``last_stream_offline_message_id`` (в целевой модели записывается, но не
-  читается; см. docs/telegram.md).
+  читается; см. docs/telegram.md). Распознавание — по префиксу request_id, поэтому
+  новые команды не должны начинаться с ``stream_online`` / ``stream_offline``:
+  результат тестовых событий панели идёт с префиксом ``tg_test:`` и пишется только
+  в их состояние в Redis (``services/telegram_test_events.py``).
 - ``reconcile_stream_subscriptions`` — периодическая сверка (APScheduler):
   если у юзера включены уведомления, но EventSub-подписок нет, пытается
   пересоздать; при неудаче — снимает галочку ``stream_notification_enabled``.
@@ -24,7 +27,15 @@ import sqlalchemy as sa
 
 from database.models import TelegramSettings, User
 from schemas.telegram import SendResult
+from services.cache import Cache
 from services.clips_ledger import ClipsLedgerService, delivery_id_from_request_id
+from services.telegram_test_events import (
+    STATUS_FAILED,
+    STATUS_SUCCESS,
+    parse_test_request_id,
+    read_state,
+    write_state,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -223,7 +234,40 @@ _STREAM_ONLINE_PREFIX = "stream_online"
 _STREAM_OFFLINE_PREFIX = "stream_offline"
 
 
-async def handle_telegram_result(payload: dict[str, Any], db_session_factory) -> None:
+async def _apply_test_event_result(result: SendResult, cache: Cache | None) -> None:
+    """Результат тестового события панели — в его состояние в Redis (панель показывает итог).
+
+    Без ``Cache`` результат только логируется. БД не трогается: ``message_id`` тестового
+    поста не должен попасть в ``last_stream_message_id``.
+    """
+    test_event = parse_test_request_id(result.request_id)
+    if test_event is None:
+        return
+    kind, user_id = test_event
+    error = _error_without_urls(result.error)
+    # Чат, куда ушло событие, записан при отправке — результат его не знает, а тесту «окончание»
+    # (edit/delete) он нужен: действовать можно только на пост в том же чате.
+    previous = await read_state(cache, user_id, kind)
+    await write_state(
+        cache,
+        user_id,
+        kind,
+        status=STATUS_SUCCESS if result.success else STATUS_FAILED,
+        message_id=result.message_id,
+        message_link=result.message_link,
+        error=error,
+        chat_id=previous.chat_id if previous is not None else None,
+    )
+    if not result.success:
+        logger.warning(
+            "telegram/result: тестовое событие не доставлено: kind=%s user_id=%s error=%s",
+            kind.value,
+            user_id,
+            error,
+        )
+
+
+async def handle_telegram_result(payload: dict[str, Any], db_session_factory, cache: Cache | None = None) -> None:
     """Обработать результат отправки сообщения от TG-сервиса.
 
     Для stream.online уведомлений (request_id = ``stream_online:{user_id}``)
@@ -236,12 +280,18 @@ async def handle_telegram_result(payload: dict[str, Any], db_session_factory) ->
 
     Для клипов и ярких моментов (request_id = ``clip:{id строки}``) результат
     применяется к журналу доставок — ``ClipsLedgerService.apply_result``.
-    Прочие неудачи (стикеры и т.п.) только логируются.
+
+    Для тестовых событий панели (``tg_test:{kind}:{user_id}``) — в их состояние в
+    Redis (``_apply_test_event_result``). Прочие неудачи (стикеры и т.п.) только логируются.
     """
     try:
         result = SendResult(**payload)
     except Exception:
         logger.warning("telegram/result: невалидный payload: %s", payload)
+        return
+
+    if parse_test_request_id(result.request_id) is not None:
+        await _apply_test_event_result(result, cache)
         return
 
     if delivery_id_from_request_id(result.request_id) is not None:

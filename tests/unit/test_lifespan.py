@@ -425,8 +425,9 @@ class TestLifespanJobs:
     async def test_telegram_result_handler_delegates(self, fake_container, monkeypatch):
         sent = {}
 
-        async def fake_handle(payload, factory):  # noqa: ARG001
+        async def fake_handle(payload, factory, cache):  # noqa: ARG001
             sent["payload"] = payload
+            sent["cache"] = cache
 
         monkeypatch.setattr("services.telegram_integration.handle_telegram_result", fake_handle)
         await run_lifespan()
@@ -435,3 +436,5 @@ class TestLifespanJobs:
         await handlers[MQTTTopic.TELEGRAM_RESULT]({"request_id": "x"})
 
         assert sent["payload"] == {"request_id": "x"}
+        # Cache нужен результату тестовых событий панели — состояние ведётся в Redis.
+        assert sent["cache"] is fake_container.cache_svc

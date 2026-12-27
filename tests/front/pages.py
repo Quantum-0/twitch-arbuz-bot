@@ -541,6 +541,8 @@ PAGE_MARKERS: dict[str, tuple[str, ...]] = {
         "tg-choice-row",
         "tg-clips-orientation",
         "tg-clips-history-link",
+        "tg-stream-test-row",
+        "tg-clips-test-row",
     ),
     "/panel/overlays": ("overlay-card", "q0ui-slider", "q0ui-point-picker", "overlay-link", "panel/tts"),
     "/panel/overlays-water": (

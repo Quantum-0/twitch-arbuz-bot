@@ -98,8 +98,10 @@ class TelegramGateway:
         }
         return await self._publish("telegram/send_document", payload)
 
-    async def delete_message(self, chat_id: str, message_id: str) -> bool:
-        payload = {"request_id": str(uuid4()), "chat_id": chat_id, "message_id": message_id}
+    async def delete_message(self, chat_id: str, message_id: str, *, request_id: str | None = None) -> bool:
+        """Удалить сообщение. ``request_id`` нужен, когда результат удаления ждут
+        (тестовые события панели); без него — как раньше, одноразовый UUID."""
+        payload = {"request_id": request_id or str(uuid4()), "chat_id": chat_id, "message_id": message_id}
         return await self._publish("telegram/delete_message", payload)
 
     async def edit_message(
