@@ -1,0 +1,50 @@
+# Контекст сборки образа (Dockerfile, COPY . .). В образ попадает только то, что
+# отслеживает git: секреты, история репозитория и локальные артефакты — нет.
+# Держим в согласовании с .gitignore: новое локальное исключение — и туда, и сюда.
+# Шаблоны привязаны к корню контекста, вложенные каталоги накрывает только **/.
+#
+# .env в образ не попадает: приложение читает его из своего рабочего каталога
+# (config.py: env_file=".env"; alembic/env.py: load_dotenv()), поэтому compose
+# монтирует файл в контейнер read-only (docker-compose.yml, volumes).
+
+# Секреты: настроечный файл приложения и его копии, токены бота, ключи, сертификаты
+.env
+.env.*
+*.env
+*.pem
+*.key
+
+# История репозитория и локальное окружение
+.git
+.venv
+venv
+.idea
+.vscode
+.run
+.zcode
+**/.DS_Store
+
+# Кэши интерпретатора и инструментов
+**/__pycache__
+**/*.pyc
+**/*.pyo
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+
+# Отчёты тестов
+htmlcov
+allure-report
+allure-results
+report.xml
+.pycrunch-config.yaml
+
+# Локальные артефакты исследований
+temp
+
+# Веса rembg: compose монтирует их в /root/.u2net, в /app они не нужны
+models
+
+# Пустой каталог для bind-mount статистики диска (compose)
+host-metrics

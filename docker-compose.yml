@@ -11,6 +11,11 @@ services:
       - "host.docker.internal:host-gateway"
     volumes:
       - ./models:/root/.u2net
+      # Приложение читает настройки из .env в своём рабочем каталоге (config.py:
+      # env_file=".env"; alembic/env.py: load_dotenv()). В образ файл не попадает
+      # (.dockerignore), поэтому монтируется read-only; env_file выше, как и раньше,
+      # передаёт те же значения переменными окружения.
+      - ./.env:/app/.env:ro
       # Мониторинг диска (страница «Сервер»): statvfs пустой директории на
       # корневом разделе хоста. CPU/RAM/load берутся из собственного /proc
       # контейнера (в Docker они хостовые), сеть — счётчики veth. Полный
