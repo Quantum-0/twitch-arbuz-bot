@@ -85,7 +85,7 @@ async def test_ai_sticker_overlay_reconnects_after_browser_gives_up(
     await helpers.fire_sse_error(page, 0, helpers.SSE_CLOSED)
     await page.wait_for_function("window.__esAll.length === 2", timeout=10_000)
 
-    assert await page.evaluate("window.__esAll[0].readyState") == helpers.SSE_CLOSED  # старое закрыто, а не брошено
+    assert await helpers.sse_closed(page) == [True, False]  # старое закрыто, а не брошено
     assert await helpers.sse_urls(page) == [url] * 2
 
     # После переподключения — догоняющий опрос: стикер, сгенерированный в окно разрыва, показан.
@@ -173,12 +173,15 @@ async def test_tts_overlay_scene_reactivation_leaves_one_connection(
     с его отложенным переподключением — иначе соединений становилось бы больше."""
     page, _speech_bodies = tts
 
-    # Ошибка запланировала переподключение через 2 с; сцену включили раньше.
-    await helpers.fire_sse_error(page, 0, helpers.SSE_CLOSED)
-    await page.evaluate("window.__sceneActive.forEach(cb => cb(true))")
+    # Ошибка запланировала переподключение через 2 с; сцену включили в тот же тик — до таймера.
+    await page.evaluate(
+        "() => { const es = window.__esAll[0]; es.readyState = EventSource.CLOSED; es.onerror(); "
+        "window.__sceneActive.forEach(cb => cb(true)); }"
+    )
     await page.wait_for_function("window.__esAll.length === 2")
     await page.wait_for_timeout(2_600)
 
+    assert await helpers.sse_closed(page) == [True, False]
     assert await helpers.sse_urls(page) == [f"{front_server_url}sse/42/tts"] * 2
 
 
@@ -216,7 +219,7 @@ async def test_halloween_overlay_reconnects_and_reacts_after_reconnect(halloween
     await helpers.fire_sse_error(halloween, first, helpers.SSE_CLOSED)
     await halloween.wait_for_function(f"{BACKEND_LAST} !== {first}", timeout=10_000)
 
-    assert await halloween.evaluate(f"window.__esAll[{first}].readyState") == helpers.SSE_CLOSED
+    assert await halloween.evaluate(f"window.__esAll[{first}].closed === true")
     last = await halloween.evaluate(BACKEND_LAST)
     assert await halloween.evaluate(f"window.__esAll[{last}].url") == url
 

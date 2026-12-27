@@ -5,14 +5,18 @@ FROM node:20-alpine AS js-builder
 
 WORKDIR /app
 
-RUN npm install -g javascript-obfuscator
+# Версия закреплена: страницы оверлеев зовут глобал connectEventSource из sse-reconnect.js,
+# и смена поведения обфускатора увиделась бы только на проде. Версию поднимают вместе
+# со smoke-проверкой в конце стадии.
+RUN npm install -g javascript-obfuscator@5.12.3
 
 COPY static/js ./static/js
+COPY docker/js-obfuscation-smoke.js ./
 
 # water.js — симуляция жидкости на горячем цикле: control-flow-flattening и
 # dead-code-injection превращают её в слайд-шоу. Секретов в файле нет — отдаём как есть.
 # sse-reconnect.js объявляет глобал connectEventSource для скриптов страниц оверлеев —
-# этими флагами он сохраняется; renameGlobals включать нельзя.
+# что он пережил обфускацию, проверяет smoke-проверка в конце стадии.
 RUN mkdir -p static_dist/js && \
     for f in static/js/*.js; do \
         if [ "$(basename "$f")" = "water.js" ]; then continue; fi; \
@@ -24,7 +28,8 @@ RUN mkdir -p static_dist/js && \
           --string-array true \
           --string-array-encoding base64 ; \
     done && \
-    cp static/js/water.js static_dist/js/water.js
+    cp static/js/water.js static_dist/js/water.js && \
+    node js-obfuscation-smoke.js static_dist/js
 
 ########################################
 # Stage 2 — Python runtime

@@ -118,7 +118,7 @@ async def test_water_overlay_reconnects_after_browser_gives_up(overlay: Page) ->
     await overlay.evaluate("(() => { const es = window.__es; es.readyState = EventSource.CLOSED; es.onerror(); })()")
     await overlay.wait_for_function(f"window.__esAll.length === {first + 1}", timeout=10_000)
 
-    assert await overlay.evaluate("window.__esAll[0].readyState") == 2  # старое закрыто, а не брошено
+    assert await overlay.evaluate("window.__esAll[0].closed === true")  # старое закрыто, а не брошено
     assert await overlay.evaluate("window.__es.url") == await overlay.evaluate("window.__esAll[0].url")
 
     await _redeem(overlay, REWARD_ID)

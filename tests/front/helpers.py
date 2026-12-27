@@ -63,7 +63,10 @@ def expect_console_error(page: Page, marker: str) -> None:
 
 # Фиктивный EventSource (init-скрипт Playwright): сеть не нужна, события соединения
 # вызываем вручную. Все созданные соединения — в window.__esAll по порядку создания,
-# последнее — в window.__es; readyState — как у настоящего.
+# последнее — в window.__es. readyState — как у настоящего; closed — close() вызывала
+# страница, его и проверяем (readyState ставит и само событие error).
+# window.__esFailNext — следующий конструктор бросит исключение, как браузер на
+# некорректном адресе.
 FAKE_EVENT_SOURCE = """
 (() => {
     window.__esAll = [];
@@ -72,12 +75,20 @@ FAKE_EVENT_SOURCE = """
         static OPEN = 1;
         static CLOSED = 2;
         constructor(url) {
+            if (window.__esFailNext) {
+                window.__esFailNext = false;
+                throw new DOMException('Некорректный адрес', 'SyntaxError');
+            }
             this.url = url;
             this.readyState = 0;
+            this.closed = false;
             window.__es = this;
             window.__esAll.push(this);
         }
-        close() { this.readyState = 2; }
+        close() {
+            this.readyState = 2;
+            this.closed = true;
+        }
     };
 })();
 """
@@ -99,3 +110,8 @@ async def fire_sse_error(page: Page, index: int, ready_state: int) -> None:
 async def sse_urls(page: Page) -> list[str]:
     """URL всех созданных фиктивных соединений, по порядку создания."""
     return await page.evaluate("window.__esAll.map(es => es.url)")
+
+
+async def sse_closed(page: Page) -> list[bool]:
+    """Какие из созданных соединений страница закрыла через close(), по порядку создания."""
+    return await page.evaluate("window.__esAll.map(es => es.closed === true)")

@@ -29,9 +29,26 @@ function connectEventSource(url, handlers) {
   let timer = 0; // отложенное переподключение
   let closed = false; // close() вызван — больше не подключаемся
 
+  // Отложенная попытка: пауза растёт с каждой ошибкой до потолка, на open сбрасывается.
+  function scheduleReconnect() {
+    const delay = connectEventSource.delays[Math.min(step, connectEventSource.delays.length - 1)];
+    timer = setTimeout(connect, delay * 1000);
+    step = Math.min(step + 1, connectEventSource.delays.length - 1);
+    return delay;
+  }
+
   function connect() {
     if (closed) return;
-    const es = new EventSource(url);
+    let es;
+    try {
+      es = new EventSource(url);
+    } catch (err) {
+      // Некорректный адрес (схема, синтаксис) браузер отвергает синхронно: без обработки
+      // исключение оборвало бы переподключения и осталось бы без лога. Только имя ошибки:
+      // в адресе может быть ключ доступа.
+      console.error(`[sse-reconnect] соединение не открыто (${err && err.name ? err.name : "Error"}), повтор через ${scheduleReconnect()} с`);
+      return;
+    }
     current = es;
 
     es.onopen = () => {
@@ -51,11 +68,8 @@ function connectEventSource(url, handlers) {
       es.close();
       // Повторная ошибка того же соединения уже ничего не запланирует.
       current = null;
-      const delay = connectEventSource.delays[Math.min(step, connectEventSource.delays.length - 1)];
       // Адрес в лог не пишем: в ссылке канала может быть ключ доступа.
-      console.warn(`[sse-reconnect] соединение закрыто браузером, повтор через ${delay} с`);
-      timer = setTimeout(connect, delay * 1000);
-      step = Math.min(step + 1, connectEventSource.delays.length - 1);
+      console.warn(`[sse-reconnect] соединение закрыто браузером, повтор через ${scheduleReconnect()} с`);
     };
   }
 
@@ -70,8 +84,8 @@ function connectEventSource(url, handlers) {
   };
 }
 
-// Явно в window: скрипт подключается до скриптов страницы, которые зовут глобал
-// (прод-сборка обфусцирует этот файл отдельно от них).
+// Явно в window: страницы оверлеев зовут глобал по имени, а прод-сборка обфусцирует
+// этот файл отдельно от них — имя не должно зависеть от настроек обфускатора.
 window.connectEventSource = connectEventSource;
 
 // Пауза перед переподключением, секунды: каждая следующая ошибка ждёт дольше,

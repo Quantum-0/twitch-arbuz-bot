@@ -95,7 +95,7 @@ async def test_recreates_connection_with_growing_pause_after_http_error(sse_modu
         assert delay - 0.005 <= elapsed_s < delay + SLOWDOWN_S, f"ошибка {i + 1}: пауза {elapsed_s} с вместо {delay} с"
 
     assert await helpers.sse_urls(sse_module) == ["/sse/42/test"] * 6
-    assert await sse_module.evaluate("window.__esAll.slice(0, 5).every(es => es.readyState === EventSource.CLOSED)")
+    assert await helpers.sse_closed(sse_module) == [True] * 5 + [False]  # мёртвые закрыты, действующее — нет
 
 
 async def test_resets_pause_after_connection_opens(sse_module: Page) -> None:
@@ -151,9 +151,25 @@ async def test_close_stops_reconnects_and_callbacks(sse_module: Page) -> None:
     await helpers.fire_sse_error(sse_module, 0, helpers.SSE_CLOSED)
     await sse_module.wait_for_timeout(300)
 
-    assert await sse_module.evaluate("window.__esAll[0].readyState") == helpers.SSE_CLOSED
+    assert await helpers.sse_closed(sse_module) == [True]
     assert await helpers.sse_urls(sse_module) == ["/sse/42/test"]
     assert await sse_module.evaluate("window.__log") == []
+
+
+async def test_keeps_retrying_when_constructor_throws(sse_module: Page) -> None:
+    """Некорректный адрес браузер отвергает синхронно: попытка логируется (без адреса —
+    в ссылке может быть ключ), и лесенка продолжается со следующего шага."""
+    await sse_module.evaluate(CONNECT, DELAYS)
+    # Маркер — ASCII-часть сообщения: /blank и скрипты мини-сервер отдаёт без charset,
+    # и кириллица в консоли теста читается в другой кодировке.
+    helpers.expect_console_error(sse_module, "[sse-reconnect]")
+
+    # Переподключение после первой ошибки упадёт в конструкторе.
+    await sse_module.evaluate("window.__esFailNext = true")
+    elapsed_s = await sse_module.evaluate(CLOSE_AND_WAIT_NEXT, 0)
+
+    assert DELAYS[0] + DELAYS[1] - 0.01 <= elapsed_s < DELAYS[0] + DELAYS[1] + SLOWDOWN_S
+    assert await helpers.sse_urls(sse_module) == ["/sse/42/test"] * 2
 
 
 async def test_close_cancels_pending_reconnect(sse_module: Page) -> None:
