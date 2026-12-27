@@ -12,6 +12,8 @@ Disallow: /auth/riot*
 Disallow: /riot.txt
 # Панель управления: доступна только после входа, анониму — редирект на главную.
 Disallow: /panel
+# Админ-страницы (/admin, /admin/boosters): сессия + Basic-auth, только владелец.
+Disallow: /admin
 # /pants/collection без логина — редирект (на свою коллекцию или главную). «$» ограничивает
 # правило точным адресом: страницы /pants/collection/<логин> остаются открыты для индексации.
 Disallow: /pants/collection$

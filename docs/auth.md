@@ -87,6 +87,10 @@
 - `staff_auth` — модераторы/админ: `utils/staff.py:is_staff` (тот же список
   логинов, что у модерации референсов). Видны «Сервер», «Модерация», бейджи.
 - `admin_auth` — HTTP Basic, только админ (`ADMIN_LOGIN = quantum075`).
+- Страницы `/admin` и `/admin/boosters` — тройной гейт в роуте: `user_auth` + `admin_auth` +
+  логин владельца (`ADMIN_LOGIN`). Ручки `/api/admin/*` — `admin_auth`; часть из них дополнительно
+  требует сессию (`user_auth`), ручки реестра бустеров — только `admin_auth`
+  (docs/redis.md, docs/boosty.md).
 
 ## Защита веб-слоя и принятые риски
 

@@ -8,6 +8,7 @@ from database.database import AsyncSessionLocal
 from services.achievements import AchievementsService
 from services.ai import OpenAIClient
 from services.bans import BanService
+from services.boosty import BoostyService
 from services.cache import Cache
 from services.clips_ledger import ClipsLedgerService
 from services.clips_poller import ClipsPollerService
@@ -134,6 +135,11 @@ class Container(containers.DeclarativeContainer):
     )
     pants = providers.Singleton(
         PantsService,
+        db_session_factory=db_session_factory,
+    )
+    # Ручной реестр бустеров Boosty (docs/boosty.md).
+    boosty = providers.Singleton(
+        BoostyService,
         db_session_factory=db_session_factory,
     )
     server_metrics = providers.Singleton(

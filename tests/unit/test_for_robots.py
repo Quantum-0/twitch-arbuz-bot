@@ -54,6 +54,8 @@ class TestDisallowedPatterns:
         # Редиректы: панель целиком, /pants/collection — только точный адрес
         assert "/panel" in patterns
         assert "/pants/collection$" in patterns
+        # Админ-страницы целиком
+        assert "/admin" in patterns
         assert all(pattern.startswith("/") for pattern in patterns)
 
     def test_missing_file_returns_empty(self, monkeypatch, tmp_path):
@@ -78,6 +80,11 @@ class TestIsDisallowed:
     def test_wildcard(self):
         assert is_disallowed("/auth/riot/callback", ["/auth/riot*"])
         assert not is_disallowed("/auth/steam", ["/auth/riot*"])
+
+    def test_admin_pages_are_closed_as_a_prefix(self):
+        """/admin закрывает и страницу реестра бустеров: админ-страницы только у владельца."""
+        assert is_disallowed("/admin", ["/admin"])
+        assert is_disallowed("/admin/boosters", ["/admin"])
 
     def test_any_pattern_blocks(self):
         assert is_disallowed("/pants/collection", ["/api/", "/pants/collection$"])
@@ -173,6 +180,11 @@ class TestSitemap:
         assert not any(loc.startswith("http://test/panel") for loc in locs)
         assert "http://test/pants/collection" not in locs
 
+    async def test_admin_pages_excluded(self, client):
+        """Админ-страницы — Basic-auth, только владелец: в sitemap их нет, поискам там нечего делать."""
+        locs = parse_locs((await client.get("/sitemap.xml")).text)
+        assert not any(loc.startswith("http://test/admin") for loc in locs)
+
     async def test_disallowed_paths_excluded(self, client):
         locs = parse_locs((await client.get("/sitemap.xml")).text)
         assert not any("/api/" in loc for loc in locs)
@@ -249,3 +261,7 @@ class TestRobotsTxt:
         text = (await client.get("/robots.txt")).text
         assert "Disallow: /panel\n" in text
         assert "Disallow: /pants/collection$\n" in text
+
+    async def test_admin_pages_are_disallowed(self, client):
+        text = (await client.get("/robots.txt")).text
+        assert "Disallow: /admin\n" in text

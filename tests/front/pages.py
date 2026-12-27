@@ -429,7 +429,11 @@ def _pants_collection_404(base_url: str) -> dict[str, Any]:
 
 
 def _admin(base_url: str) -> dict[str, Any]:
-    """Админ-панель: строки «Сброс кэша Redis» рендерятся из реестра групп."""
+    """Админ-панель и её разделы: строки «Сброс кэша Redis» рендерятся из реестра групп.
+
+    Раздел бустеров (/admin/boosters) получает только ``user``: строки реестра
+    приходят из /api/admin/boosters в static/js/admin_boosters.js.
+    """
     return {
         "request": MockRequest(base_url),
         "user": make_user(login_name="quantum075"),
@@ -472,6 +476,8 @@ PAGES: tuple[PageSpec, ...] = (
     PageSpec("/clips-history", "clips_history.html", _user_only),
     PageSpec("/bans", "bans.html", _user_only),
     PageSpec("/admin", "admin.html", _admin),
+    # Реестр бустеров Boosty (docs/boosty.md): каркас, данные — из /api/admin/boosters.
+    PageSpec("/admin/boosters", "admin_boosters.html", _admin),
     PageSpec("/about", "about.html", _user_only),
     PageSpec("/faq", "faq.html", _faq),
     PageSpec("/kinda_roadmap", "roadmap.html", _roadmap),
@@ -558,6 +564,31 @@ PAGE_MARKERS: dict[str, tuple[str, ...]] = {
         "Маркеры EventSub",
         "cacheCount-state_all",
         "js/admin.js",
+        # разделы админки
+        "/admin/boosters",
+    ),
+    "/admin/boosters": (
+        "Бустеры Boosty",
+        'href="/admin"',
+        # форма добавления/правки
+        "boosterForm",
+        "boosterLogin",
+        "boosterName",
+        "boosterSubscribed",
+        "boosterWater",
+        "boosterNote",
+        "boosterSubmit",
+        # таблица и её инструменты
+        "boostersSearch",
+        "boostersOnlySubscribed",
+        "boostersTableBody",
+        "Пользователь",
+        "Ник на Boosty",
+        "Бандл «Вода»",
+        "q0ui-switch",
+        "ui/index.js",
+        "js/admin_boosters.js",
+        "user-suggest.js",
     ),
     "/faq": ("FAQPage", "faq-toc", "Как подключить команды на Твиче", "Розыгрыш трусов"),
     "/kinda_roadmap": ("Рефакторинг панели",),

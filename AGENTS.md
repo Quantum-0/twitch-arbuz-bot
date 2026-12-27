@@ -56,6 +56,7 @@
 | `achievements.md` | ачивки: реестр, ленивое вычисление, правило заморозки, бэклог идей |
 | `extension.md` | Twitch-расширение «визуальная новелла» |
 | `consent.md` | ФЗ-152: согласия, cookie-баннер, Boosty |
+| `boosty.md` | Boosty: реестр бустеров (таблица, флаги), `/admin/boosters`, платные функции, сверка с кабинетом |
 | `monitoring.md` | статистика /stats, live-метрики /flowviz, метрики хоста /server |
 | `infrastructure.md` | прод vds-msk: Jaeger, бэкапы, MQTT-брокер и его сертификат, разовые CLI-скрипты |
 | `memealerts-api.md` | внешняя документация API Memealerts («API v1» там — версия REST Memealerts, не старая интеграция v1) |

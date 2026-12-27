@@ -14,6 +14,7 @@ from pydantic import AnyHttpUrl, SecretStr, ValidationError
 from config import (
     AISettings,
     AppSettings,
+    BoostySettings,
     DatabaseSettings,
     MemealertsSettings,
     MonitoringSettings,
@@ -45,6 +46,7 @@ SETTINGS_CLASSES = (
     RiotSettings,
     SlovotronSettings,
     MonitoringSettings,
+    BoostySettings,
 )
 
 # Обязательные поля AppSettings, не относящиеся к проверкам, — любыми значениями.
@@ -145,3 +147,12 @@ def test_url_defaults_are_url_objects(cls, field_name):
 def test_session_cookie_secure_flag_is_off_by_default():
     """Локально по http cookie с Secure не сохранится; на проде включается env-ом."""
     assert make_app_settings(base_url="https://example.test").session_cookie_https_only is False
+
+
+def test_boosty_subscribe_url_comes_from_environment(monkeypatch):
+    """Адрес страницы подписки Boosty — из env (BOOSTY_SUBSCRIBE_URL): в шаблонах хардкода больше нет."""
+    assert BoostySettings(_env_file=None).subscribe_url == "https://boosty.to/quantum0"
+
+    monkeypatch.setenv("BOOSTY_SUBSCRIBE_URL", "https://boosty.to/example/subscriptions")
+
+    assert BoostySettings(_env_file=None).subscribe_url == "https://boosty.to/example/subscriptions"

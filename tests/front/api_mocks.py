@@ -220,6 +220,53 @@ CACHE_RESET_RESPONSE: dict[str, Any] = {
     "total": 1271,
 }
 
+# Аватар в моках: хост twitch-картинок в браузерных тестах гасится заглушкой (STUBBED_HOSTS).
+_AVATAR = "https://static-cdn.jtvnw.net/jtv_user_pictures/mock-profile_image-70x70.png"
+
+# GET /api/admin/boosters: реестр бустеров Boosty (формат AdminBoosterSchema, docs/boosty.md).
+# Строку адресует user_id (первичный ключ); порядок сервера — свежие изменения сверху;
+# даты — naive UTC ISO.
+BOOSTERS: list[dict[str, Any]] = [
+    {
+        "user_id": 3,
+        "user": {"login": "mock_streamer", "twitch_id": "123456", "avatar_url": _AVATAR},
+        "boosty_name": "MockOnBoosty",
+        "is_subscribed": True,
+        "water_bundle": False,
+        "note": "оплачен до 26.01.2027",
+        "created_at": "2026-11-02T10:00:00",
+        "updated_at": "2026-12-20T18:30:00",
+    },
+    {
+        "user_id": 2,
+        "user": {"login": "second_channel", "twitch_id": "777", "avatar_url": _AVATAR},
+        "boosty_name": None,
+        "is_subscribed": False,
+        "water_bundle": True,
+        "note": None,
+        "created_at": "2026-11-10T12:00:00",
+        "updated_at": "2026-12-05T09:15:00",
+    },
+    {
+        "user_id": 1,
+        "user": {"login": "third_channel", "twitch_id": "555", "avatar_url": _AVATAR},
+        "boosty_name": "Third",
+        "is_subscribed": False,
+        "water_bundle": False,
+        "note": "писал в личку",
+        "created_at": "2026-10-01T08:00:00",
+        "updated_at": "2026-11-28T22:00:00",
+    },
+]
+# Отметка «после правки»: время в строке таблицы меняется после тумблера.
+BOOSTER_UPDATED_AT = "2026-12-26T12:00:00"
+
+# GET /api/user/search?context=generic: подсказки логина в форме бустера (UserSearchResponseSchema).
+USER_SEARCH: dict[str, Any] = {
+    "users": [{"login": "mock_streamer", "twitch_id": "123456", "avatar_url": _AVATAR, "source": "user"}],
+    "chatters": [],
+}
+
 # Ручки с одним фиксированным ответом независимо от параметров: (метод, путь) → тело.
 EXACT_RESPONSES: dict[tuple[str, str], dict[str, Any]] = {
     ("GET", "/api/admin/flowviz"): FLOWVIZ_RESPONSE,
@@ -229,6 +276,16 @@ EXACT_RESPONSES: dict[tuple[str, str], dict[str, Any]] = {
     ("POST", "/api/admin/riot/key"): RIOT_KEY_STATUS,
     ("DELETE", "/api/admin/riot/key"): RIOT_KEY_STATUS,
     ("GET", "/api/user/telegram/clips"): CLIPS_HISTORY,
+}
+
+# GET-ручки с одним фиксированным ответом независимо от параметров: путь → тело.
+GET_RESPONSES: dict[str, Any] = {
+    "/api/user/search": USER_SEARCH,
+    "/api/user/telegram/settings": TELEGRAM_SETTINGS,
+    "/api/user/rewards": REWARDS,
+    "/api/user/memealerts/reward": {"cost": 5000},
+    "/api/user/staff-badges": {"server_alerts": 0, "pending_references": 0},
+    "/api/user/streamers": [],
 }
 
 
@@ -335,27 +392,56 @@ def _pants_response(path: str) -> tuple[int, Any] | None:
     return None
 
 
-def default_for(method: str, path: str) -> tuple[int, dict[str, Any] | list[Any]]:
+def _booster_response(method: str, path: str, body: Any) -> tuple[int, Any] | None:
+    """Мок реестра бустеров (/admin/boosters): список, добавление, правка и удаление строки по id.
+
+    Правка «сохраняется» в рамках ответа — строка возвращается с полями из тела запроса;
+    состояние мок не хранит: после перезагрузки список снова исходный.
+    """
+    fields = body if isinstance(body, dict) else {}
+    if path == "/api/admin/boosters":
+        if method == "GET":
+            return 200, BOOSTERS
+        return 200, {
+            "user_id": 99,
+            "user": {"login": str(fields.get("twitch_login", "")), "twitch_id": "0", "avatar_url": _AVATAR},
+            "boosty_name": fields.get("boosty_name"),
+            "is_subscribed": bool(fields.get("is_subscribed")),
+            "water_bundle": bool(fields.get("water_bundle")),
+            "note": fields.get("note"),
+            "created_at": BOOSTER_UPDATED_AT,
+            "updated_at": BOOSTER_UPDATED_AT,
+        }
+    if path.startswith("/api/admin/boosters/"):
+        row = next(
+            (booster for booster in BOOSTERS if path == f"/api/admin/boosters/{booster['user_id']}"),
+            None,
+        )
+        if row is None:
+            return 404, {"detail": "Booster not found"}
+        if method == "DELETE":
+            return 200, {"result": True}
+        return 200, {**row, **fields, "updated_at": BOOSTER_UPDATED_AT}
+    return None
+
+
+def default_for(method: str, path: str, body: Any = None) -> tuple[int, dict[str, Any] | list[Any]]:
     """Дефолтный мок-ответ для запроса. Неизвестные ручки — тоже мок, чтобы
-    дев-сервер не падал и фронт не ходил дальше нас."""
+    дев-сервер не падал и фронт не ходил дальше нас. ``body`` — разобранный JSON
+    тела (нужен мокам, отражающим правку в ответе)."""
     exact = EXACT_RESPONSES.get((method, path))
     if exact is not None:
         return 200, exact
+    boosters = _booster_response(method, path, body)
+    if boosters is not None:
+        return boosters
     if method == "GET":
         pants = _pants_response(path)
         if pants is not None:
             return pants
         if path in CHECK_RESPONSES:
             return 200, CHECK_RESPONSES[path]
-        if path == "/api/user/telegram/settings":
-            return 200, TELEGRAM_SETTINGS
-        if path == "/api/user/rewards":
-            return 200, REWARDS
-        if path == "/api/user/memealerts/reward":
-            return 200, {"cost": 5000}
-        if path == "/api/user/staff-badges":
-            return 200, {"server_alerts": 0, "pending_references": 0}
-        if path == "/api/user/streamers":
-            return 200, []
+        if path in GET_RESPONSES:
+            return 200, GET_RESPONSES[path]
         return 200, {"result": True, "problems": [], "warnings": []}
     return 200, OK_MESSAGE

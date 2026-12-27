@@ -94,11 +94,14 @@ class FrontHandler(BaseHTTPRequestHandler):
     # ── внутреннее ────────────────────────────────────────────────────────────
 
     def _handle_api(self) -> None:
-        length = int(self.headers.get("Content-Length") or 0)
-        if length:
-            self.rfile.read(length)  # тело не важно — отвечаем моком
-        status, body = api_mocks.default_for(self.command, urlsplit(self.path).path)
-        self._send_json(status, body)
+        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        try:
+            # Тело нужно мокам, которые отражают правку в ответе (реестр бустеров)
+            body: object = json.loads(raw) if raw else None
+        except ValueError:
+            body = None
+        status, reply = api_mocks.default_for(self.command, urlsplit(self.path).path, body)
+        self._send_json(status, reply)
 
     def _serve_page(self, path: str) -> None:
         try:

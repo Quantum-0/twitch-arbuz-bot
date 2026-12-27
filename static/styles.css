@@ -1345,6 +1345,9 @@ section h3 {
 }
 
 /* Админ-панель (/admin) */
+.admin-sections {
+    margin: 0;
+}
 .admin-row {
     display: flex;
     gap: 10px;

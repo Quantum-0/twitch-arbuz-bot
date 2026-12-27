@@ -20,7 +20,9 @@
   Не показывается минимум 35 дней после закрытия/перехода
   (`User.boosty_dismissed_at`). Переходы на Boosty считаются в `User.boosty_clicks`
   (грубая оценка факта подписки — API Boosty нет). Данные отдаются в шаблон через
-  `window.__userBoostyDismissed`.
+  `window.__userBoostyDismissed`. Ссылка на Boosty — из конфига (`BOOSTY_SUBSCRIBE_URL`,
+  глобал `boosty_subscribe_url`), не из шаблона. Кто реально платит — отдельный ручной
+  реестр, `docs/boosty.md`.
 - **API consent/boosty:** `routers/api/user/consent.py`, подключён в
   `routers/api/user_api.py`, префикс `/api/user/consent` (`/cookie-consent`,
   `/boosty/dismiss`, `/boosty/click`), `user_auth`.

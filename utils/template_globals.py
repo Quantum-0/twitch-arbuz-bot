@@ -30,6 +30,11 @@ def water_enabled_for(user) -> bool:
     return is_water_enabled(getattr(user, "login_name", None))
 
 
+def boosty_subscribe_url() -> str:
+    """Адрес страницы подписки на Boosty (``BOOSTY_SUBSCRIBE_URL``, docs/boosty.md)."""
+    return settings.boosty.subscribe_url
+
+
 def register_template_globals(templates) -> None:
     """Регистрирует общие Jinja2-глобалы для экземпляра Jinja2Templates."""
     templates.env.globals["static_url"] = static_url
@@ -37,5 +42,6 @@ def register_template_globals(templates) -> None:
     # Проверка штатного доступа в шаблонах (видимость пунктов меню).
     templates.env.globals["is_staff"] = is_staff
     templates.env.globals["water_enabled_for"] = water_enabled_for
+    templates.env.globals["boosty_subscribe_url"] = boosty_subscribe_url
     # Schema.org JSON-LD: страницы собирают граф в шаблоне и печатают через `| tojson`.
     templates.env.globals["jsonld"] = jsonld

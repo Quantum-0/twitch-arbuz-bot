@@ -16,6 +16,14 @@ class APICall(NamedTuple):
     query: str = ""  # строка после «?» без самого знака
 
 
+def _json_body(text: str | None) -> object | None:
+    """Разобранное тело запроса — мокам, отражающим правку в ответе (реестр бустеров)."""
+    try:
+        return json.loads(text) if text else None
+    except ValueError:
+        return None
+
+
 async def mock_api(page: Page, server_url: str, overrides: dict | None = None) -> list[APICall]:
     """Перехватывает все /api-запросы локального сервера и отвечает моками.
 
@@ -34,7 +42,7 @@ async def mock_api(page: Page, server_url: str, overrides: dict | None = None) -
         parsed = urlparse(req.url)
         calls.append(APICall(req.method, parsed.path, req.post_data, parsed.query))
         status, body = (overrides or {}).get((req.method, parsed.path)) or api_mocks.default_for(
-            req.method, parsed.path
+            req.method, parsed.path, _json_body(req.post_data)
         )
         await route.fulfill(status=status, content_type="application/json", body=json.dumps(body, ensure_ascii=False))
 

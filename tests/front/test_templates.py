@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from config import settings
 from tests.front import pages
 
 TEMPLATES_DIR = Path("templates")
@@ -50,6 +51,24 @@ def test_water_card_is_rendered_only_for_overlay_owner() -> None:
 
     assert owner.count("overlay-card") > regular.count("overlay-card")
     assert "reward-refresh-btn" in owner
+
+
+def test_boosty_links_come_from_config(monkeypatch) -> None:
+    """Адрес подписки Boosty — из конфига (BOOSTY_SUBSCRIBE_URL, глобал boosty_subscribe_url):
+    в шаблонах хардкода нет, смена адреса меняет все ссылки разом."""
+    for name in ("base.html", "about.html"):
+        assert "boosty.to/" not in (TEMPLATES_DIR / name).read_text(encoding="utf-8"), name
+
+    monkeypatch.setattr(settings.boosty, "subscribe_url", "https://boosty.to/example")
+    link = 'href="https://boosty.to/example"'
+
+    # /about: футер base.html + кнопка промо-блока + строка в конце страницы
+    assert pages.render_page("/about", "http://mock.local/").count(link) == 3
+    # base.html: футер — всем, кнопка Boosty-модала — тем, кому предлагают поддержку
+    base = pages.TEMPLATES_ENV.get_template("base.html")
+    request = pages.MockRequest("http://mock.local/")
+    assert base.render(request=request, user=pages.make_user()).count(link) == 1
+    assert base.render(request=request, user=pages.make_user(boosty_offer_eligible=True)).count(link) == 2
 
 
 def _json_ld_blocks(html: str) -> list[dict]:

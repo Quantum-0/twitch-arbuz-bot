@@ -20,7 +20,7 @@ from config import settings
 from container import Container
 from database.models import CharacterInfo, GeneratedImage, User, UserLike
 from dependencies import get_db
-from routers.security_helpers import admin_auth, staff_auth, user_auth, user_auth_optional
+from routers.security_helpers import ADMIN_LOGIN, admin_auth, staff_auth, user_auth, user_auth_optional
 from routers.web.overlays import get_temp_commands
 from schemas.enums import ChatterRole, TTSTrigger
 from schemas.profile import ProfileLinksView, ProfileSettingsView, ProfileView
@@ -995,6 +995,30 @@ async def admin_page(
 
 
 @router.get(
+    "/admin/boosters",
+    response_class=HTMLResponse,
+)
+async def admin_boosters_page(
+    request: Request,
+    user: Annotated[Any, Security(user_auth)],
+    _: Annotated[None, Security(admin_auth)],
+):
+    """Реестр бустеров Boosty (docs/boosty.md): тот же тройной гейт, что у /admin.
+
+    Страница — только каркас; строки приходят из /api/admin/boosters в static/js/admin_boosters.js.
+    """
+    if user.login_name != ADMIN_LOGIN:
+        raise HTTPException(status_code=403, detail="No access to admin panel")
+    return templates.TemplateResponse(
+        "admin_boosters.html",
+        {
+            "request": request,
+            "user": user,
+        },
+    )
+
+
+@router.get(
     "/stats",
     response_class=HTMLResponse,
 )
@@ -1421,6 +1445,11 @@ async def roadmap_page(
                     "date": "Декабрь 2026",
                     "text": "Окончание стрима в Telegram: пост о начале можно отредактировать вместо "
                     "отдельного сообщения, в тексте об окончании — название и длительность стрима.",
+                },
+                {
+                    "date": "Декабрь 2026",
+                    "text": "Реестр бустеров Boosty: таблица поддерживающих пользователей с флагами "
+                    "«Подписан» и «Бандл „Вода“», страница /admin/boosters.",
                 },
             ],
             "todos": [

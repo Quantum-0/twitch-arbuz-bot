@@ -19,6 +19,10 @@ from dependencies import get_db
 from routers.security_helpers import admin_auth, staff_auth, user_auth
 from schemas.api import (
     AdminBalanceResponseSchema,
+    AdminBoosterCreateSchema,
+    AdminBoosterSchema,
+    AdminBoosterUpdateSchema,
+    AdminBoosterUserSchema,
     AdminCacheGroupSchema,
     AdminCacheResetRequestSchema,
     AdminCacheResetResponseSchema,
@@ -27,11 +31,13 @@ from schemas.api import (
     AdminDepositRequestSchema,
     AdminDepositResponseSchema,
     AdminRiotKeyRequestSchema,
+    BoolResponseSchema,
     FlowVizResponseSchema,
     HealthcheckResponseSchema,
 )
 from schemas.enums import BalanceOperationAction, BalanceOperationType
 from services import cache_reset
+from services.boosty import BoosterAlreadyExistsError, BoosterUserNotFoundError, BoosterView, BoostyService
 from services.healthcheck import run_healthchecks
 from services.live_metrics import live_metrics
 from services.mqtt import MQTTClient
@@ -289,6 +295,85 @@ async def delete_riot_key(
         logger.exception("Riot: не удалось удалить ручной ключ")
         raise HTTPException(status_code=503, detail="Не удалось удалить ключ: Redis недоступен.") from None
     return _riot_key_payload(await riot.key_status())
+
+
+# --- Реестр бустеров Boosty (страница /admin/boosters, docs/boosty.md) ---
+
+
+def _to_booster(view: BoosterView) -> AdminBoosterSchema:
+    return AdminBoosterSchema(
+        user_id=view.user_id,
+        user=AdminBoosterUserSchema(
+            login=view.user.login, twitch_id=view.user.twitch_id, avatar_url=view.user.avatar_url
+        ),
+        boosty_name=view.boosty_name,
+        is_subscribed=view.is_subscribed,
+        water_bundle=view.water_bundle,
+        note=view.note,
+        created_at=view.created_at,
+        updated_at=view.updated_at,
+    )
+
+
+@router.get("/boosters")
+@inject
+async def list_boosters(
+    boosty: Annotated[BoostyService, Depends(Provide[Container.boosty])],
+    _: Annotated[None, Security(admin_auth)],
+) -> list[AdminBoosterSchema]:
+    """Реестр бустеров Boosty — свежие изменения сверху (таблица /admin/boosters)."""
+    return [_to_booster(view) for view in await boosty.list()]
+
+
+@router.post("/boosters")
+@inject
+async def create_booster(
+    boosty: Annotated[BoostyService, Depends(Provide[Container.boosty])],
+    _: Annotated[None, Security(admin_auth)],
+    data: AdminBoosterCreateSchema,
+) -> AdminBoosterSchema:
+    """Добавить пользователя сайта в реестр: нет такого логина — 404, строка уже есть — 409."""
+    try:
+        view = await boosty.create(
+            data.twitch_login,
+            boosty_name=data.boosty_name,
+            is_subscribed=data.is_subscribed,
+            water_bundle=data.water_bundle,
+            note=data.note,
+        )
+    except BoosterUserNotFoundError:
+        raise HTTPException(status_code=404, detail="Пользователь сайта с таким логином не найден") from None
+    except BoosterAlreadyExistsError:
+        raise HTTPException(status_code=409, detail="Пользователь уже есть в реестре") from None
+    return _to_booster(view)
+
+
+@router.post("/boosters/{user_id}")
+@inject
+async def update_booster(
+    user_id: int,
+    boosty: Annotated[BoostyService, Depends(Provide[Container.boosty])],
+    _: Annotated[None, Security(admin_auth)],
+    data: AdminBoosterUpdateSchema,
+) -> AdminBoosterSchema:
+    """Правка переданных полей: тумблер шлёт один флаг, ``null`` у ника и комментария очищает поле."""
+    view = await boosty.update(user_id, data.model_dump(exclude_unset=True))
+    if view is None:
+        raise HTTPException(status_code=404, detail="Booster not found")
+    return _to_booster(view)
+
+
+@router.delete("/boosters/{user_id}")
+@inject
+async def delete_booster(
+    user_id: int,
+    boosty: Annotated[BoostyService, Depends(Provide[Container.boosty])],
+    _: Annotated[None, Security(admin_auth)],
+) -> BoolResponseSchema:
+    """Удалить строку реестра — пользователь перестаёт быть бустером."""
+    if not await boosty.delete(user_id):
+        raise HTTPException(status_code=404, detail="Booster not found")
+    return BoolResponseSchema(result=True)
 
 
 @router.get("/healthcheck")

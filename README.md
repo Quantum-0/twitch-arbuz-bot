@@ -53,6 +53,9 @@ MQTT/EMQX, APScheduler, Jinja2 + Vanilla JS. Менеджер зависимос
   [docs/extension.md](docs/extension.md).
 - **Согласия (ФЗ-152)** — юрдокументы, cookie-баннер, гейтинг Яндекс.Метрики —
   [docs/consent.md](docs/consent.md).
+- **Boosty** — ручной реестр тех, кто поддерживает сервис на Boosty (API у Boosty нет):
+  ник на Boosty, независимые флаги «Подписан» и «Бандл „Вода“», страница `/admin/boosters`
+  с тумблерами, поиском и сверкой по кабинету — [docs/boosty.md](docs/boosty.md).
 - **Мониторинг** — статистика сервиса `/stats`, карта потоков `/flowviz`,
   метрики хоста `/server` — [docs/monitoring.md](docs/monitoring.md).
 - **Redis** — какие ключи для чего и сколько живут, сброс кэша и стейта по группам

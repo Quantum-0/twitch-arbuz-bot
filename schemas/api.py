@@ -4,7 +4,7 @@ from enum import StrEnum
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from schemas.enums import (
     AIReferenceUsagePolicy,
@@ -471,6 +471,60 @@ class AdminRiotKeyRequestSchema(BaseModel):
     """
 
     api_key: str = Field(..., min_length=1, max_length=200)
+
+
+class AdminBoosterUserSchema(BaseModel):
+    """Пользователь сайта в строке реестра бустеров."""
+
+    login: str
+    twitch_id: str
+    avatar_url: str
+
+
+class AdminBoosterSchema(BaseModel):
+    """Строка реестра бустеров Boosty (docs/boosty.md): ответ /api/admin/boosters."""
+
+    # Первичный ключ строки — сам пользователь сайта: им же адресуются правка и удаление.
+    user_id: int
+    user: AdminBoosterUserSchema
+    boosty_name: str | None = Field(None, description="Ник на Boosty — для сверки с кабинетом")
+    # Флаги независимы; за что отвечает каждый — docs/boosty.md.
+    is_subscribed: bool = Field(False, description="«Подписан»: полное расширение LurkMate и автозагрузка клипов")
+    water_bundle: bool = Field(False, description="«Бандл „Вода“»: оверлей «Вода»")
+    note: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class AdminBoosterCreateSchema(BaseModel):
+    """Тело POST /api/admin/boosters — добавить пользователя сайта в реестр."""
+
+    twitch_login: str = Field(..., min_length=1, max_length=64)
+    boosty_name: str | None = Field(None, max_length=64)
+    is_subscribed: bool = False
+    water_bundle: bool = False
+    note: str | None = Field(None, max_length=1000)
+
+    @field_validator("twitch_login")
+    @classmethod
+    def _login_is_not_blank(cls, value: str) -> str:
+        if not value.strip().lstrip("@"):
+            raise ValueError("twitch_login is blank")
+        return value
+
+
+class AdminBoosterUpdateSchema(BaseModel):
+    """Тело POST /api/admin/boosters/{user_id} — правка: меняются только переданные поля.
+
+    «Поле не передано» и «передан null» различаются по ``model_fields_set``:
+    ``null`` у ника и комментария очищает поле. Флаги не nullable — ``null`` для
+    них даёт 422, а не попытку записать NULL в NOT NULL-колонку.
+    """
+
+    boosty_name: str | None = Field(None, max_length=64)
+    is_subscribed: bool = False
+    water_bundle: bool = False
+    note: str | None = Field(None, max_length=1000)
 
 
 class HealthcheckServiceSchema(BaseModel):

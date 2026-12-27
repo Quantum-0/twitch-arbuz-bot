@@ -140,6 +140,12 @@ class User(Base):
         back_populates="user",
         cascade="all, delete",
     )
+    boosty: Mapped["BoostySupporter | None"] = relationship(
+        "BoostySupporter",
+        uselist=False,
+        back_populates="user",
+        cascade="all, delete",
+    )
     likes_given: Mapped[list["UserLike"]] = relationship(
         "UserLike",
         foreign_keys="UserLike.from_user_id",
@@ -1116,6 +1122,51 @@ class RiotAccount(Base):
         if self.game_name and self.tag_line:
             return f"{self.game_name}#{self.tag_line}"
         return self.game_name or self.tag_line or self.puuid
+
+
+class BoostySupporter(Base):
+    """Бустер — пользователь сайта, который платит на Boosty (docs/boosty.md).
+
+    Ручной реестр: API у Boosty нет, статус платящего вносит владелец на
+    ``/admin/boosters``. Строка есть — бустер, строки нет — не бустер. У
+    пользователя без строки (все, кто зарегистрирован до появления реестра)
+    связь ``User.boosty`` равна ``None``, оплаченные флаги — выключены.
+    ``user_id`` — пользователь сайта, он же первичный ключ (1:1, ``User.boosty``).
+    Почту не храним: человек сопоставляется с кабинетом Boosty по нику
+    ``boosty_name``.
+    Флаги независимы: ``is_subscribed`` («Подписан» — полное расширение LurkMate
+    и автозагрузка клипов) и ``water_bundle`` («Бандл „Вода“» — оверлей «Вода»).
+    ``updated_at`` меняется при каждом UPDATE и задаёт порядок таблицы (свежие
+    сверху). Строка не создаётся хуком ``after_insert`` пользователя — только
+    вручную.
+    """
+
+    __tablename__ = "boosty_supporters"
+
+    # Один пользователь сайта — одна строка реестра: первичный ключ — сам пользователь.
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("twitch_bot_users.id", ondelete="CASCADE"), primary_key=True
+    )
+
+    boosty_name: Mapped[str | None] = mapped_column(String(64), nullable=True, default=None)
+    is_subscribed: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
+    water_bundle: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+
+    # naive-UTC: now() at time zone 'utc' не зависит от TimeZone сессии БД
+    # (прямой func.now() писал бы локальное время сервера).
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=text("(now() at time zone 'utc')"), nullable=False
+    )
+    # onupdate — каждое UPDATE через SQLAlchemy (ORM и Core) ставит отметку заново.
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        server_default=text("(now() at time zone 'utc')"),
+        onupdate=text("(now() at time zone 'utc')"),
+        nullable=False,
+    )
+
+    user: Mapped["User"] = relationship("User", back_populates="boosty")
 
 
 @event.listens_for(User, "after_insert")

@@ -1,0 +1,153 @@
+{% extends "base.html" %}
+
+{% block title %}Бустеры Boosty — Quantum0's Bot{% endblock %}
+{% block description %}Реестр пользователей, поддерживающих сервис на Boosty: флаги «Подписан» и «Бандл „Вода“».{% endblock %}
+
+{% block styles %}
+.boosters-page { padding-bottom: 72px; }
+.boosters-back { margin: 0 0 6px; font-size: 0.9em; }
+.boosters-intro { color: var(--color-text-muted); margin: 0 0 18px; line-height: 1.5; }
+
+/* Форма: добавление и правка строки реестра */
+.booster-form {
+    background: var(--color-bg-secondary); border-radius: 10px; padding: 16px 18px;
+    display: flex; flex-direction: column; gap: 12px;
+}
+.booster-form.editing { outline: 2px solid var(--color-primary); }
+.booster-form h2 { margin: 0; }
+.booster-form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 16px; }
+@media (max-width: 720px) { .booster-form-grid { grid-template-columns: 1fr; } }
+.booster-field { display: flex; flex-direction: column; gap: 4px; font-size: 0.9em; color: var(--color-text-muted); }
+.booster-field--wide { grid-column: 1 / -1; }
+.booster-field input, .booster-field textarea {
+    padding: 8px 10px; border-radius: 8px;
+    border: 1px solid var(--color-border);
+    background: var(--color-bg); color: var(--color-text);
+    font: inherit; width: 100%; box-sizing: border-box;
+}
+.booster-field textarea { resize: vertical; min-height: 56px; }
+/* Обёртка логина: якорь для дропдауна подсказок user-suggest */
+.booster-suggest { position: relative; display: block; }
+.booster-flags { display: flex; flex-direction: column; gap: 8px; }
+.booster-flag { display: flex; align-items: center; gap: 10px; color: var(--color-text); cursor: pointer; user-select: none; }
+.booster-form-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.booster-form-hint { margin: 0; font-size: 0.85em; color: var(--color-warning); }
+/* Глобальный button центрирует: кнопки страницы — в строку */
+.boosters-page button {
+    display: inline-block; margin: 0;
+    padding: 8px 16px; border: none; border-radius: 6px;
+    background-color: var(--color-primary); color: white;
+    font: inherit; cursor: pointer;
+}
+.boosters-page button:disabled { cursor: wait; opacity: 0.6; }
+.boosters-page button.secondary { background-color: #607d8b; }
+.boosters-page button.danger { background-color: var(--color-danger); }
+.boosters-page button.small { padding: 5px 10px; font-size: 0.88em; }
+
+/* Таблица реестра */
+.boosters-toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 22px 0 12px; }
+.boosters-toolbar input[type=text] {
+    flex: 1 1 220px;
+    padding: 8px 10px; border-radius: 8px;
+    border: 1px solid var(--color-border);
+    background: var(--color-bg); color: var(--color-text);
+    font: inherit;
+}
+.boosters-toolbar label { display: flex; align-items: center; gap: 6px; cursor: pointer; white-space: nowrap; }
+.boosters-count { color: var(--color-text-muted); font-size: 0.9em; white-space: nowrap; }
+.boosters-table-wrap { overflow-x: auto; }
+.boosters-table { width: 100%; border-collapse: collapse; background: var(--color-bg-secondary); border-radius: 10px; overflow: hidden; }
+.boosters-table th, .boosters-table td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--color-border); font-size: 0.92em; vertical-align: middle; }
+.boosters-table th { color: var(--color-text-muted); font-weight: 600; white-space: nowrap; }
+.boosters-table tr:last-child td { border-bottom: none; }
+.boosters-user { display: flex; align-items: center; gap: 8px; }
+.boosters-avatar { width: 28px; height: 28px; border-radius: 50%; object-fit: cover; flex: none; }
+.boosters-note { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 160px; max-width: 320px; }
+.boosters-updated { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.boosters-actions { white-space: nowrap; }
+.boosters-actions button + button { margin-left: 6px; }
+.boosters-muted { color: var(--color-text-muted); }
+.boosters-empty { padding: 30px; text-align: center; color: var(--color-text-muted); background: var(--color-bg-secondary); border-radius: 10px; }
+.boosters-empty.boosters-error { color: var(--color-danger); }
+{% endblock %}
+
+{% block content %}
+<div class="boosters-page">
+    <p class="boosters-back"><a href="/admin">← Админ-панель</a></p>
+    <h1>Бустеры Boosty</h1>
+    <p class="boosters-intro">
+        Кто поддерживает сервис на Boosty. У Boosty нет API, поэтому реестр ведётся вручную: строки нет —
+        значит, пользователь не бустер. «Подписан» — подписка (полное расширение LurkMate, автозагрузка
+        клипов в Telegram), «Бандл „Вода“» — оверлей «Вода»; флаги независимы. Сверяйте реестр с кабинетом
+        Boosty раз в месяц: «месяц» подписки у Boosty длится 30 дней.
+    </p>
+
+    <form class="booster-form" id="boosterForm" autocomplete="off">
+        <h2 id="boosterFormTitle">Добавить бустера</h2>
+        <div class="booster-form-grid">
+            <label class="booster-field" id="boosterLoginField">
+                <span>Пользователь сайта (логин Twitch)</span>
+                <span class="booster-suggest">
+                    <input type="text" id="boosterLogin" placeholder="Начните вводить — подскажем" maxlength="64" autocomplete="off">
+                </span>
+            </label>
+            <label class="booster-field">
+                <span>Ник на Boosty</span>
+                <input type="text" id="boosterName" maxlength="64" placeholder="Как в кабинете Boosty">
+            </label>
+            <div class="booster-field">
+                <span>Что оплачено</span>
+                <div class="booster-flags">
+                    <div class="booster-flag">
+                        <q0ui-switch id="boosterSubscribed" name="is_subscribed" aria-label="Подписан"></q0ui-switch>
+                        <span>Подписан</span>
+                    </div>
+                    <div class="booster-flag">
+                        <q0ui-switch id="boosterWater" name="water_bundle" aria-label="Бандл «Вода»"></q0ui-switch>
+                        <span>Бандл «Вода»</span>
+                    </div>
+                </div>
+            </div>
+            <label class="booster-field booster-field--wide">
+                <span>Комментарий</span>
+                <textarea id="boosterNote" rows="2" maxlength="1000" placeholder="Например: оплачен до 26.01.2027"></textarea>
+            </label>
+        </div>
+        <div class="booster-form-actions">
+            <button type="submit" id="boosterSubmit">Добавить</button>
+            <button type="button" id="boosterCancel" class="secondary" hidden>Отмена</button>
+            <p class="booster-form-hint" id="boosterLoginHint" hidden></p>
+        </div>
+    </form>
+
+    <div class="boosters-toolbar">
+        <input type="text" id="boostersSearch" placeholder="Поиск: логин или ник на Boosty" autocomplete="off">
+        <label><input type="checkbox" id="boostersOnlySubscribed"> Только «Подписан»</label>
+        <span class="boosters-count" id="boostersCount"></span>
+    </div>
+
+    <div class="boosters-table-wrap">
+        <table class="boosters-table" id="boostersTable" hidden>
+            <thead>
+            <tr>
+                <th>Пользователь</th>
+                <th>Ник на Boosty</th>
+                <th>Подписан</th>
+                <th>Бандл «Вода»</th>
+                <th>Комментарий</th>
+                <th>Обновлено</th>
+                <th></th>
+            </tr>
+            </thead>
+            <tbody id="boostersTableBody"></tbody>
+        </table>
+    </div>
+    <div class="boosters-empty" id="boostersState">Загрузка…</div>
+</div>
+{% endblock %}
+
+{% block body_scripts %}
+<script src="{{ static_url('js/user-suggest.js') }}"></script>
+<script type="module" src="{{ static_url('js/ui/index.js') }}"></script>
+<script type="module" src="{{ static_url('js/admin_boosters.js') }}"></script>
+{% endblock %}

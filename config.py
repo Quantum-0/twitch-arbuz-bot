@@ -295,6 +295,16 @@ class MonitoringSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="SERVER_", env_file=".env", extra="ignore")
 
 
+class BoostySettings(BaseSettings):
+    """Boosty: адреса страниц для ссылок «Поддержать» и платных функций (docs/boosty.md)."""
+
+    # Страница подписки. Тот же адрес по умолчанию ведёт на страницу автора;
+    # если адрес подписки другой — задаётся в env. Шаблоны получают его через
+    # глобал boosty_subscribe_url (utils/template_globals.py).
+    subscribe_url: str = "https://boosty.to/quantum0"
+    model_config = SettingsConfigDict(env_prefix="BOOSTY_", env_file=".env", extra="ignore")
+
+
 class Settings(BaseSettings):
     twitch: TwitchSettings = Field(default_factory=TwitchSettings)
     app: AppSettings = Field(default_factory=AppSettings)
@@ -310,6 +320,7 @@ class Settings(BaseSettings):
     riot: RiotSettings = Field(default_factory=RiotSettings)
     slovotron: SlovotronSettings = Field(default_factory=SlovotronSettings)
     monitoring: MonitoringSettings = Field(default_factory=MonitoringSettings)
+    boosty: BoostySettings = Field(default_factory=BoostySettings)
     model_config = SettingsConfigDict(env_prefix="", env_file=".env", extra="ignore")
 
 
