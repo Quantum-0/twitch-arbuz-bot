@@ -29,6 +29,7 @@ from services.image_resizer import ImageResizer
 from services.memes_v2 import MemealertsOAuthService, MemealertsV2Service
 from services.moderation import ModerationService
 from services.mqtt import MQTTClient
+from services.overlay_images import StarImageService
 from services.pants import PantsService
 from services.redis_state_manager import RedisStateManager, init_redis
 from services.riot import RiotService
@@ -69,6 +70,7 @@ class Container(containers.DeclarativeContainer):
             "routers.api.user.memealerts",
             "routers.api.user.likes",
             "routers.api.user.overlay",
+            "routers.api.user.overlay_images",
             "routers.api.user.eventsub",
             "routers.api.user.rewards",
             "routers.api.user.search",
@@ -179,6 +181,13 @@ class Container(containers.DeclarativeContainer):
     s3 = providers.Singleton(
         FileStorage,
         session=boto_session,
+    )
+    # Свои картинки оверлея «Звёздочка» (docs/overlays.md): платная функция бустеров.
+    star_images = providers.Singleton(
+        StarImageService,
+        db_session_factory=db_session_factory,
+        s3=s3,
+        boosty=boosty,
     )
 
     image_resizer = providers.Factory(ImageResizer)

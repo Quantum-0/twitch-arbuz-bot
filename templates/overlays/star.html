@@ -21,6 +21,9 @@
 <canvas id="canvas"></canvas>
 <script>
     const CHANNEL_ID = {{ channel_id }};
+    // Фигура на ниточке: "star" | "ball" | "heart" или uuid своей картинки канала
+    // (сервер уже проверил владельца и флаг «Подписан», docs/overlays.md).
+    const IMAGE = "{{ image }}";
     const POSITION = {{ position }};
     const SIZE = {{ size }};
     const COLOR = "{{ color }}";

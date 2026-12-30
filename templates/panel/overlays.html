@@ -44,6 +44,93 @@
         </div>
         <button class="overlay-toggle-settings" type="button">Настройки</button>
         <div class="overlay-settings">
+            <div class="overlay-control overlay-radio-panel">
+              <div class="target-behaviour-title">Фигура на ниточке</div>
+              <fieldset class="overlay-radio-options tiles star-figure-options">
+                <label class="overlay-radio-option star-figure-option" for="star-figure-star">
+                    <input type="radio" id="star-figure-star" data-param="image" name="star-figure" value="star" checked>
+                    <span class="star-figure-tile">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="12,1.5 15.1,8.4 22.5,9.2 17,14.3 18.5,21.7 12,18 5.5,21.7 7,14.3 1.5,9.2 8.9,8.4"/></svg>
+                        Звёздочка
+                    </span>
+                </label>
+                <label class="overlay-radio-option star-figure-option" for="star-figure-ball">
+                    <input type="radio" id="star-figure-ball" data-param="image" name="star-figure" value="ball">
+                    <span class="star-figure-tile">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/></svg>
+                        Шарик
+                    </span>
+                </label>
+                <label class="overlay-radio-option star-figure-option" for="star-figure-heart">
+                    <input type="radio" id="star-figure-heart" data-param="image" name="star-figure" value="heart">
+                    <span class="star-figure-tile">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21.5C8.6 19 2.2 14.2 2.2 8.9 2.2 5.6 4.7 3.2 7.7 3.2c1.8 0 3.3 1 4.3 2.6 1-1.6 2.5-2.6 4.3-2.6 3 0 5.5 2.4 5.5 5.7 0 5.3-6.4 10.1-9.8 12.6z"/></svg>
+                        Сердечко
+                    </span>
+                </label>
+              </fieldset>
+            </div>
+            {% if star_images_enabled or star_images %}
+            {# Своя картинка — платная функция бустеров (docs/overlays.md): галерея свёрнута и показывает только выбранную. #}
+            <div class="star-gallery" data-limit="{{ star_images_limit }}" data-upload-limit-bytes="5242880">
+                <button class="star-gallery-toggle" type="button" aria-expanded="false">
+                    <span class="star-gallery-title">Своя картинка</span>
+                    <span class="star-gallery-current star-gallery-current--empty" aria-hidden="true">
+                        <span class="star-gallery-placeholder">не выбрана</span>
+                    </span>
+                    <svg class="star-gallery-chevron" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor"
+                         stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6l5 5 5-5"/></svg>
+                </button>
+                <div class="star-gallery-body" hidden>
+                    {% if star_images_enabled %}
+                    <p class="star-gallery-hint">PNG, JPEG, WebP или GIF до 5 МБ. Картинка уменьшится до 256×256, анимированная останется анимированной.</p>
+                    {% else %}
+                    <p class="star-gallery-hint">Подписка Boosty закончилась — свои картинки не показываются на оверлее. Их можно удалить, а после продления подписки они снова заработают.</p>
+                    {% endif %}
+                    <div class="star-gallery-grid">
+                        {% for image_id in star_images %}
+                        <div class="star-gallery-item" data-image-id="{{ image_id }}">
+                            {% if star_images_enabled %}
+                            <input class="star-gallery-radio" type="radio" data-param="image" name="star-figure" value="{{ image_id }}"
+                                   id="star-image-{{ loop.index }}" aria-label="Своя картинка {{ loop.index }}">
+                            <label class="star-gallery-tile" for="star-image-{{ loop.index }}">
+                                <img src="/files/star-images/{{ image_id }}" alt="" loading="lazy">
+                            {% else %}
+                            {# Без «Подписан» файл не отдаётся (404) — превью не запрашиваем, плитка-заглушка. #}
+                            <label class="star-gallery-tile unavailable" aria-label="Картинка недоступна без подписки">
+                                <span class="star-gallery-unavailable" aria-hidden="true">
+                                    <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor"
+                                         stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                                        <rect x="3" y="4" width="18" height="16" rx="2"/>
+                                        <path d="M3 15l5-5 4 4 3-3 6 6"/>
+                                        <circle cx="8.5" cy="9" r="1.2"/>
+                                        <path d="M3 3l18 18"/>
+                                    </svg>
+                                </span>
+                            {% endif %}
+                            </label>
+                            <button class="star-gallery-delete" type="button" title="Удалить картинку" aria-label="Удалить картинку {{ loop.index }}">
+                                <svg viewBox="0 0 16 16" width="10" height="10" aria-hidden="true" fill="none" stroke="currentColor"
+                                     stroke-width="2" stroke-linecap="round"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/></svg>
+                            </button>
+                        </div>
+                        {% endfor %}
+                        {% if star_images_enabled %}
+                        <label class="star-gallery-tile star-gallery-upload" title="Загрузить картинку">
+                            <input class="star-gallery-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+                            <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" fill="none" stroke="currentColor"
+                                 stroke-width="2" stroke-linecap="round"><path d="M12 4v16M4 12h16"/></svg>
+                        </label>
+                        {% endif %}
+                    </div>
+                    <div class="star-gallery-meta">
+                        <span class="star-gallery-count">{{ star_images | length }} / {{ star_images_limit }}</span>
+                    </div>
+                </div>
+            </div>
+            {% else %}
+            <p class="star-gallery-booster-hint">Своя картинка на ниточке — только для <a class="boosty-link" href="{{ boosty_subscribe_url() }}" target="_blank" rel="noopener">подписчиков на Boosty</a>.</p>
+            {% endif %}
             <div class="overlay-control">
                 <q0ui-point-picker label="Положение и длина ниточки" x="0.5" y="0.39" line="top"
                                    data-param-x="pos" data-param-y="length"></q0ui-point-picker>

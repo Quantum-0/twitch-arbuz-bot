@@ -26,6 +26,7 @@ from routers.api.user.eventsub import router as eventsub_overlay_router
 from routers.api.user.likes import router as likes_router
 from routers.api.user.memealerts import router as memealerts_router
 from routers.api.user.overlay import router as overlay_router
+from routers.api.user.overlay_images import router as overlay_images_router
 from routers.api.user.rewards import router as rewards_router
 from routers.api.user.riot import router as riot_router
 from routers.api.user.search import router as search_router
@@ -101,6 +102,7 @@ router.include_router(achievements_router)
 router.include_router(likes_router)
 router.include_router(memealerts_router)
 router.include_router(overlay_router)
+router.include_router(overlay_images_router)
 router.include_router(eventsub_overlay_router)
 router.include_router(rewards_router)
 router.include_router(search_router)

@@ -3,12 +3,13 @@
 """Страницы модерации референсов, статистики и простые страницы (routers/web/pages.py), заглушка ``/banned``:
 кому открыты, что показывают и куда уходят те, кому закрыто."""
 
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
-from database.models import CharacterInfo
+from database.models import BoostySupporter, CharacterInfo
 from routers.web.pages import banned_page
 from schemas.enums import BanFeature, BanScope
 from services.bans import BanService
@@ -109,6 +110,50 @@ class TestBannedPage:
         assert resp.status_code == 200
         for marker in ("спам в командах", "Test (test_user)", "mod", "chat_bot"):
             assert marker in resp.text
+
+    async def _banned_eligible_user_sees_offer(self, client, test_user_cookie, test_user, db_session, *, boosty_flags):
+        """Забаненный «в теме» (аккаунт старше 3 часов, пользовался оверлеями) открывает /banned:
+        показано ли ему Boosty-предложение (``id="boostyModal"`` в разметке)."""
+        test_user.created_at = datetime.now() - timedelta(hours=4)
+        test_user.overlays_last_usage = datetime.now() - timedelta(minutes=5)
+        db_session.add(BoostySupporter(user_id=test_user.id, **boosty_flags))
+        await db_session.flush()
+        bans = BanService(db_session_factory=session_factory(db_session))
+        await bans.issue(
+            target_twitch_id=test_user.twitch_id,
+            target_login=test_user.login_name,
+            target_name="Test",
+            features=[BanFeature.SITE],
+            scope=BanScope.GLOBAL,
+            created_by_twitch_id="1",
+            created_by_login="mod",
+            created_by_role="moderator",
+            reason="спам в командах",
+        )
+
+        with provide_overrides(banned_page, {"bans_service": bans}):
+            resp = await client.get("/banned", cookies=test_user_cookie, follow_redirects=False)
+
+        assert resp.status_code == 200
+        return resp
+
+    async def test_site_banned_subscriber_is_not_offered_boosty(self, client, test_user_cookie, test_user, db_session):
+        """Страница грузит пользователя через load_user (строка реестра приходит eager) —
+        подписчику Boosty предложение не показываем (docs/consent.md)."""
+        resp = await self._banned_eligible_user_sees_offer(
+            client, test_user_cookie, test_user, db_session, boosty_flags={"is_subscribed": True}
+        )
+
+        assert 'id="boostyModal"' not in resp.text
+
+    async def test_site_banned_non_subscriber_is_offered_boosty(self, client, test_user_cookie, test_user, db_session):
+        """Контрольная: тот же пользователь без «Подписан» предложение видит — значит,
+        предыдущий тест прячет модал именно из-за флага."""
+        resp = await self._banned_eligible_user_sees_offer(
+            client, test_user_cookie, test_user, db_session, boosty_flags={"water_bundle": True}
+        )
+
+        assert 'id="boostyModal"' in resp.text
 
     async def test_ban_lookup_failure_redirects_to_panel(self, client, test_user_cookie, test_user):
         broken = SimpleNamespace(get_site_ban=AsyncMock(side_effect=RuntimeError("db down")))

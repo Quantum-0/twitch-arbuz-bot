@@ -276,6 +276,23 @@ BOOSTERS: list[dict[str, Any]] = [
 # Отметка «после правки»: время в строке таблицы меняется после тумблера.
 BOOSTER_UPDATED_AT = "2026-12-26T12:00:00"
 
+# Свои картинки оверлея «Звёздочка» (docs/overlays.md): uuid картинок мок-бустера и uuid, который
+# возвращает «загрузка». Сами файлы отдаёт мини-сервер (star_image_webp). Последняя — анимированная.
+STAR_IMAGES_API = "/api/user/overlay/star-images"
+STAR_IMAGE_IDS: list[str] = [
+    "aaaaaaaa-0000-4000-8000-000000000001",
+    "aaaaaaaa-0000-4000-8000-000000000002",
+    "aaaaaaaa-0000-4000-8000-000000000003",
+]
+STAR_IMAGE_UPLOADED_ID = "bbbbbbbb-0000-4000-8000-0000000000ff"
+
+
+def star_image_ids(count: int) -> list[str]:
+    """``count`` uuid своих картинок мок-бустера по порядку (первые три — STAR_IMAGE_IDS)."""
+    prefix = STAR_IMAGE_IDS[0][:-1]
+    return [f"{prefix}{index:012d}" for index in range(1, count + 1)]
+
+
 # GET /api/user/search?context=generic: подсказки логина в форме бустера (UserSearchResponseSchema).
 USER_SEARCH: dict[str, Any] = {
     "users": [{"login": "mock_streamer", "twitch_id": "123456", "avatar_url": _AVATAR, "source": "user"}],
@@ -441,6 +458,84 @@ def _booster_response(method: str, path: str, body: Any) -> tuple[int, Any] | No
     return None
 
 
+def _star_image_response(method: str, path: str) -> tuple[int, Any] | None:
+    """Мок своих картинок «Звёздочки»: загрузка возвращает uuid новой, удалить можно только известную."""
+    if path == STAR_IMAGES_API and method == "POST":
+        return 201, {"id": STAR_IMAGE_UPLOADED_ID}
+    if method == "DELETE" and path.startswith(f"{STAR_IMAGES_API}/"):
+        return (
+            (200, {"result": True})
+            if _is_mock_star_image(path.rsplit("/", 1)[-1])
+            else (404, {"detail": "Image not found"})
+        )
+    return None
+
+
+def _is_mock_star_image(image_id: str) -> bool:
+    """uuid из мок-каталога (STAR_IMAGE_IDS и их соседи по префиксу) или «загруженная» картинка."""
+    return image_id.startswith(STAR_IMAGE_IDS[0][:-1]) or image_id == STAR_IMAGE_UPLOADED_ID
+
+
+def star_image_webp(image_id: str) -> bytes | None:
+    """Файл своей картинки для мини-сервера: прозрачный WebP 128×128 с фигурой, форма и цвет — по uuid.
+    ``None`` — неизвестный uuid (404, как в проде после удаления)."""
+    shapes = {
+        STAR_IMAGE_IDS[0]: ("ball", (255, 64, 64, 255)),
+        STAR_IMAGE_IDS[1]: ("star", (64, 200, 96, 255)),
+        STAR_IMAGE_UPLOADED_ID: ("diamond", (170, 80, 255, 255)),
+    }
+    if image_id == STAR_IMAGE_IDS[2]:  # «гифка»: два кадра, сердце меняет цвет
+        frames = [_star_image_frame("heart", color) for color in ((80, 160, 255, 255), (255, 80, 160, 255))]
+        return _star_image_encode(frames, (300, 300))
+    if _is_mock_star_image(image_id):
+        shape, color = shapes.get(image_id, ("diamond", (200, 120, 60, 255)))
+        return _star_image_encode([_star_image_frame(shape, color)], None)
+    return None
+
+
+def _star_image_frame(shape: str, color: tuple[int, int, int, int]) -> Any:
+    from PIL import Image, ImageDraw
+
+    image = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    if shape == "ball":
+        draw.ellipse((14, 14, 114, 114), fill=color)
+        draw.ellipse((30, 30, 62, 62), fill=(255, 255, 255, 150))
+    elif shape == "star":
+        draw.polygon(_star_points(64, 64, 56, 26), fill=color)
+    elif shape == "heart":
+        draw.ellipse((14, 18, 64, 68), fill=color)
+        draw.ellipse((64, 18, 114, 68), fill=color)
+        draw.polygon([(15, 48), (113, 48), (64, 118)], fill=color)
+    else:
+        draw.polygon([(64, 8), (116, 64), (64, 120), (12, 64)], fill=color)
+    return image
+
+
+def _star_points(cx: int, cy: int, outer: int, inner: int) -> list[tuple[float, float]]:
+    import math
+
+    points = []
+    for index in range(10):
+        angle = math.radians(index * 36)  # первая вершина — вверх
+        radius = outer if index % 2 == 0 else inner
+        points.append((cx + radius * math.sin(angle), cy - radius * math.cos(angle)))
+    return points
+
+
+def _star_image_encode(frames: list[Any], durations: tuple[int, ...] | None) -> bytes:
+    from io import BytesIO
+
+    buf = BytesIO()
+    if durations is None:
+        frames[0].save(buf, "WEBP", lossless=True)
+    else:
+        frames[0].save(
+            buf, "WEBP", save_all=True, append_images=frames[1:], duration=list(durations), loop=0, lossless=True
+        )
+    return buf.getvalue()
+
+
 def default_for(method: str, path: str, body: Any = None) -> tuple[int, dict[str, Any] | list[Any]]:
     """Дефолтный мок-ответ для запроса. Неизвестные ручки — тоже мок, чтобы
     дев-сервер не падал и фронт не ходил дальше нас. ``body`` — разобранный JSON
@@ -451,6 +546,9 @@ def default_for(method: str, path: str, body: Any = None) -> tuple[int, dict[str
     boosters = _booster_response(method, path, body)
     if boosters is not None:
         return boosters
+    star_images = _star_image_response(method, path)
+    if star_images is not None:
+        return star_images
     if method == "GET":
         pants = _pants_response(path)
         if pants is not None:

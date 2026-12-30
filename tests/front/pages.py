@@ -202,7 +202,60 @@ def _panel(base_url: str) -> dict[str, Any]:
         "riot_rso_enabled": False,
         # Бейджи главной /panel (panel.html).
         "hub": {"chatbot": True, "memealerts": True, "telegram": True},
+        # Своя картинка оверлея «Звёздочка» (pages._star_images_context): мок-пользователь — не бустер.
+        "star_images_enabled": False,
+        "star_images": [],
+        "star_images_limit": 10,
     }
+
+
+def _panel_star_images(*, subscribed: bool, image_ids: list[str]) -> Callable[[str], dict[str, Any]]:
+    """/panel/overlays от имени бустера со своими картинками «Звёздочки» (docs/overlays.md):
+    флаг «Подписан» и список uuid приходят из pages._star_images_context."""
+
+    def context(base_url: str) -> dict[str, Any]:
+        return {
+            **_panel(base_url),
+            "star_images_enabled": subscribed,
+            "star_images": image_ids,
+        }
+
+    return context
+
+
+# Параметры ссылки оверлея «Звёздочка» (routers/web/overlays.py:overlay_star): имя в запросе →
+# (ключ контекста шаблона, тип). Значение ``image`` в проде уже проверено сервером.
+_STAR_QUERY_PARAMS: dict[str, tuple[str, type]] = {
+    "image": ("image", str),
+    "pos": ("position", float),
+    "size": ("size", int),
+    "color": ("color", str),
+    "length": ("length", float),
+    "break_chance": ("break_chance", float),
+}
+
+
+def _overlay_star(base_url: str, query: dict[str, str] | None = None) -> dict[str, Any]:
+    """Страница оверлея «Звёздочка» (overlays/star.html): параметры из ссылки, которую собирает
+    карточка в /panel/overlays. Параметры запроса к мини-серверу разбираются как в роуте —
+    без них дефолтная звёздочка (каркас базового шаблона не используется)."""
+    context: dict[str, Any] = {
+        "request": MockRequest(base_url),
+        "channel_id": 42,
+        "image": "star",
+        "position": 0.5,
+        "size": 16,
+        "color": "#ffd45a",
+        "length": 0.39,
+        "break_chance": 0.015,
+        "chat_control": False,
+        "channel_name": "",
+    }
+    for name, value in (query or {}).items():
+        key, caster = _STAR_QUERY_PARAMS.get(name, ("", None))
+        if caster is not None:
+            context[key] = caster(value)
+    return context
 
 
 def _tts(base_url: str) -> dict[str, Any]:
@@ -467,6 +520,9 @@ class PageSpec:
     url_path: str
     template: str
     context: Callable[[str], dict[str, Any]]
+    # Страница, чей контекст зависит от параметров запроса (как у настоящих роутов): тогда
+    # мини-сервер вместо ``context`` зовёт ``from_query`` с разобранной строкой запроса.
+    from_query: Callable[[str, dict[str, str]], dict[str, Any]] | None = None
 
 
 PAGES: tuple[PageSpec, ...] = (
@@ -478,6 +534,24 @@ PAGES: tuple[PageSpec, ...] = (
     PageSpec("/panel/memealerts", "panel/memealerts.html", _panel),
     PageSpec("/panel/telegram", "panel/telegram.html", _panel),
     PageSpec("/panel/overlays", "panel/overlays.html", _panel),
+    # Свои картинки «Звёздочки» (docs/overlays.md): бустер с тремя картинками (последняя — «гифка»)
+    # и бустер после окончания подписки — картинки только удалить.
+    PageSpec(
+        "/panel/overlays-star-images",
+        "panel/overlays.html",
+        _panel_star_images(subscribed=True, image_ids=api_mocks.STAR_IMAGE_IDS),
+    ),
+    PageSpec(
+        "/panel/overlays-star-images-lapsed",
+        "panel/overlays.html",
+        _panel_star_images(subscribed=False, image_ids=api_mocks.STAR_IMAGE_IDS[:2]),
+    ),
+    # Потолок достигнут (10 из 10): загрузка недоступна.
+    PageSpec(
+        "/panel/overlays-star-images-full",
+        "panel/overlays.html",
+        _panel_star_images(subscribed=True, image_ids=api_mocks.star_image_ids(10)),
+    ),
     # Оверлей «Вода» видит только quantum075. Три награды из серверного рендера
     # — первые три из api_mocks.REWARDS (четвёртую фронт получает только от API).
     PageSpec("/panel/overlays-water", "panel/overlays.html", _panel_overlays_water(api_mocks.REWARDS[:3])),
@@ -487,6 +561,7 @@ PAGES: tuple[PageSpec, ...] = (
     PageSpec("/panel/tts", "tts.html", _tts),
     PageSpec("/panel/ai-stickers", "ai_stickers.html", _ai_stickers),
     PageSpec("/overlay/water", "overlays/water.html", _overlay_water),
+    PageSpec("/overlay/star", "overlays/star.html", _overlay_star, from_query=_overlay_star),
     PageSpec("/overlay/ai-sticker", "overlays/imggen.html", _overlay_ai_sticker),
     PageSpec("/overlay/tts", "overlays/tts.html", _overlay_tts),
     PageSpec("/overlay/halloween", "overlays/halloween.html", _overlay_halloween),
@@ -544,7 +619,30 @@ PAGE_MARKERS: dict[str, tuple[str, ...]] = {
         "tg-stream-test-row",
         "tg-clips-test-row",
     ),
-    "/panel/overlays": ("overlay-card", "q0ui-slider", "q0ui-point-picker", "overlay-link", "panel/tts"),
+    "/panel/overlays": (
+        "overlay-card",
+        "q0ui-slider",
+        "q0ui-point-picker",
+        "overlay-link",
+        "panel/tts",
+        "star-figure-options",
+        "подписчиков на Boosty",
+    ),
+    "/panel/overlays-star-images": (
+        'value="star" checked',
+        "star-figure-heart",
+        "star-gallery-toggle",
+        "star-gallery-upload",
+        "3 / 10",
+        *[f"/files/star-images/{image_id}" for image_id in api_mocks.STAR_IMAGE_IDS],
+    ),
+    "/panel/overlays-star-images-lapsed": (
+        "Подписка Boosty закончилась",
+        "star-gallery-tile unavailable",
+        "star-gallery-delete",
+    ),
+    "/panel/overlays-star-images-full": ("10 / 10", "star-gallery-delete"),
+    "/overlay/star": ("static/js/star.js", 'const IMAGE = "star";', "static/js/heat-ws.js"),
     "/panel/overlays-water": (
         "overlay/water",
         "reward-select",
@@ -686,8 +784,9 @@ PAGE_MARKERS: dict[str, tuple[str, ...]] = {
 }
 
 
-def render_page(url_path: str, base_url: str) -> str:
-    """Рендер страницы каталога. Поднимает исключения Jinja как есть."""
+def render_page(url_path: str, base_url: str, query: dict[str, str] | None = None) -> str:
+    """Рендер страницы каталога. Поднимает исключения Jinja как есть.
+    ``query`` — параметры запроса (последнее значение каждого): уходят в ``from_query`` страницы."""
     spec = PAGES_BY_PATH[url_path]
-    context = spec.context(base_url)
+    context = spec.from_query(base_url, query or {}) if spec.from_query else spec.context(base_url)
     return TEMPLATES_ENV.get_template(spec.template).render(**context)

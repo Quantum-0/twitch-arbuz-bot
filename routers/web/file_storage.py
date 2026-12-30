@@ -7,6 +7,7 @@ from starlette.responses import Response
 
 from container import Container
 from schemas.enums import FileStorageDir
+from services.overlay_images import StarImageService
 from services.s3 import FileNotExistError, FileStorage
 from services.stickers import StickersService
 
@@ -20,6 +21,7 @@ async def get_file(
     file_id: Annotated[UUID, Path(description="Уникальный идентификатор сущности в формате UUID")],
     stickers: Annotated[StickersService, Depends(Provide[Container.stickers_service])],
     s3: Annotated[FileStorage, Depends(Provide[Container.s3])],
+    star_images: Annotated[StarImageService, Depends(Provide[Container.star_images])],
     mark_viewed: Annotated[bool, Query()] = False,
 ):
     if dir == FileStorageDir.AI_GENERATED_STICKER:
@@ -37,4 +39,13 @@ async def get_file(
         except FileNotExistError:
             raise HTTPException(404, "Object not found") from None
         return Response(content=data, media_type="image/png")
+    if dir == FileStorageDir.STAR_IMAGES:
+        # Своя картинка оверлея «Звёздочка»: файл отдаётся только пока владелец «Подписан»
+        # (основной гейт — в /overlay/star, здесь — чтобы файл не жил своей жизнью).
+        # uuid неизменяем — браузер держит файл сутки.
+        if star_image := await star_images.read(file_id):
+            return Response(
+                content=star_image, media_type="image/webp", headers={"Cache-Control": "public, max-age=86400"}
+            )
+        raise HTTPException(404, "Object not found")
     raise NotImplementedError

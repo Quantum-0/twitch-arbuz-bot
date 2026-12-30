@@ -24,6 +24,15 @@ def _json_body(text: str | None) -> object | None:
         return None
 
 
+def _body_text(request) -> str | None:  # type: ignore[no-untyped-def]
+    """Тело запроса как текст; у бинарного (multipart с файлом) ``post_data`` бросает
+    UnicodeDecodeError — такое тело в запись не попадает (байты смотрите через post_data_buffer)."""
+    try:
+        return request.post_data
+    except UnicodeDecodeError:
+        return None
+
+
 async def mock_api(page: Page, server_url: str, overrides: dict | None = None) -> list[APICall]:
     """Перехватывает все /api-запросы локального сервера и отвечает моками.
 
@@ -40,11 +49,14 @@ async def mock_api(page: Page, server_url: str, overrides: dict | None = None) -
     async def handler(route: Route) -> None:
         req = route.request
         parsed = urlparse(req.url)
-        calls.append(APICall(req.method, parsed.path, req.post_data, parsed.query))
-        status, body = (overrides or {}).get((req.method, parsed.path)) or api_mocks.default_for(
-            req.method, parsed.path, _json_body(req.post_data)
+        body = _body_text(req)
+        calls.append(APICall(req.method, parsed.path, body, parsed.query))
+        status, response = (overrides or {}).get((req.method, parsed.path)) or api_mocks.default_for(
+            req.method, parsed.path, _json_body(body)
         )
-        await route.fulfill(status=status, content_type="application/json", body=json.dumps(body, ensure_ascii=False))
+        await route.fulfill(
+            status=status, content_type="application/json", body=json.dumps(response, ensure_ascii=False)
+        )
 
     await page.route(f"{server_url.rstrip('/')}/api/**", handler)
     return calls

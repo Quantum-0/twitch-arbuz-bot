@@ -4,6 +4,7 @@
   /static/*   — статика из репозитория;
   /__front/*  — ассет-страницы тестов (tests/front/static/);
   /api/*      — мок-ответы (api_mocks);
+  /files/star-images/<uuid> — файлы своих картинок «Звёздочки» (генерирует api_mocks);
   /blank      — пустая страница (полигон для evaluate);
   прочие пути — страницы из мок-каталога tests/front/pages.py.
 
@@ -16,7 +17,7 @@ import json
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from tests.front import api_mocks, pages
 
@@ -71,6 +72,8 @@ class FrontHandler(BaseHTTPRequestHandler):
             self._send(204, "text/plain", b"")
         elif path == "/blank":
             self._send(200, "text/html", b"<!DOCTYPE html><html><body></body></html>")
+        elif path.startswith("/files/star-images/"):
+            self._serve_star_image(path.rsplit("/", 1)[-1])
         elif path.startswith("/api/"):
             status, body = api_mocks.default_for("GET", path)
             self._send_json(status, body)
@@ -104,13 +107,24 @@ class FrontHandler(BaseHTTPRequestHandler):
         self._send_json(status, reply)
 
     def _serve_page(self, path: str) -> None:
+        # Параметры запроса — страницам, чей контекст от них зависит (ссылки оверлеев).
+        query = {key: values[-1] for key, values in parse_qs(urlsplit(self.path).query).items()}
         try:
-            html = pages.render_page(path, self.server.base_url)
+            html = pages.render_page(path, self.server.base_url, query)
         except Exception:
             # Разработчику сразу видна причина (dev-сервер без бэка).
             self._send(500, "text/html; charset=utf-8", f"<pre>{traceback.format_exc()}</pre>".encode())
             return
         self._send(200, "text/html; charset=utf-8", html.encode())
+
+    def _serve_star_image(self, image_id: str) -> None:
+        """Своя картинка «Звёздочки» — как /files/star-images/{uuid} в проде (docs/overlays.md):
+        известным uuid — сгенерированный WebP, остальным 404."""
+        data = api_mocks.star_image_webp(image_id)
+        if data is None:
+            self._send(404, "text/plain", b"not found")
+            return
+        self._send(200, "image/webp", data)
 
     def _serve_file(self, base: Path, rel_path: str) -> None:
         full = (base / unquote(rel_path)).resolve()

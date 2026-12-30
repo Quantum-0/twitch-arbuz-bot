@@ -22,6 +22,9 @@ USER_RELATIONS: tuple[InstrumentedAttribute[Any], ...] = (
     User.tts,
     User.telegram,
     User.riot,
+    # Строка реестра бустеров (docs/boosty.md): шаблон base.html по флагу «Подписан»
+    # решает, показывать ли Boosty-предложение (User.boosty_offer_eligible).
+    User.boosty,
 )
 
 

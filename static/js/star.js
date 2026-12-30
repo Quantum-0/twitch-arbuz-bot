@@ -105,6 +105,90 @@ for (let i = 0; i <= segments; i++) {
 
 const starPoint = points[points.length - 1];
 
+/* ================== ФИГУРА ================== */
+
+// IMAGE — параметр ссылки оверлея (routers/web/overlays.py): "star" | "ball" | "heart"
+// или uuid своей картинки канала. Свою картинку сервер уже проверил (владелец канала,
+// флаг «Подписан») — здесь остаётся загрузить файл.
+const IS_CUSTOM_IMAGE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(IMAGE);
+
+// Кадры своей картинки ({frames, durations (мс), total}) или null, пока файл не
+// загружен / не удался — тогда рисуется встроенная фигура (дефолтная звёздочка).
+let sprite = null;
+let spriteStartedAt = 0;
+// Диагностика для front-тестов: прод-код читает только sprite (тесты ждут флаг после сбоя загрузки).
+let spriteFailed = false;
+
+async function decodeSprite(data) {
+    // Анимированный WebP декодируем целиком через ImageDecoder (WebCodecs):
+    // drawImage(<img>) рисует только первый кадр.
+    const decoder = new ImageDecoder({data, type: "image/webp"});
+    const frames = [];
+    try {
+        await decoder.tracks.ready;
+        const track = decoder.tracks.selectedTrack;
+        if (!track || !track.frameCount) throw new Error("no frames");
+        const durations = [];
+        for (let i = 0; i < track.frameCount; i++) {
+            const {image} = await decoder.decode({frameIndex: i});
+            // duration — в микросекундах; у статичного файла не задана.
+            durations.push((image.duration || 100000) / 1000);
+            try {
+                // VideoFrame закрываем сразу — кадр переносим в ImageBitmap.
+                frames.push(await createImageBitmap(image));
+            } finally {
+                image.close();
+            }
+        }
+        return {frames, durations, total: durations.reduce((sum, d) => sum + d, 0)};
+    } catch (error) {
+        frames.forEach((frame) => frame.close()); // сбой декода — готовые кадры не нужны
+        throw error;
+    } finally {
+        decoder.close();
+    }
+}
+
+// Статичный первый кадр из уже скачанных байт (второй запрос за файлом не нужен).
+async function loadStaticSprite(data) {
+    const frame = await createImageBitmap(new Blob([data], {type: "image/webp"}));
+    return {frames: [frame], durations: [0], total: 0};
+}
+
+async function loadSprite() {
+    const response = await fetch("/files/star-images/" + IMAGE);
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    const data = await response.arrayBuffer();
+    let loaded = null;
+    if (typeof ImageDecoder !== "undefined") {
+        try {
+            // Копия: декодер мог бы отсоединить буфер, а он ещё нужен статичному фолбэку.
+            loaded = await decodeSprite(data.slice(0));
+        } catch (e) {
+            // Нет WebCodecs или декод не удался — статичный первый кадр.
+        }
+    }
+    sprite = loaded || await loadStaticSprite(data);
+    spriteStartedAt = performance.now();
+}
+
+if (IS_CUSTOM_IMAGE) {
+    loadSprite().catch(() => {
+        sprite = null;
+        spriteFailed = true;
+    });
+}
+
+function spriteFrame(now) {
+    if (sprite.total === 0) return sprite.frames[0];
+    let t = (now - spriteStartedAt) % sprite.total;
+    for (let i = 0; i < sprite.durations.length; i++) {
+        t -= sprite.durations[i];
+        if (t < 0) return sprite.frames[i];
+    }
+    return sprite.frames[sprite.frames.length - 1];
+}
+
 /* ====== РАЗРЫВ НИТКИ ====== */
 
 let isBroken = false;
@@ -230,7 +314,7 @@ window.addEventListener("heat:message", (e) => {
 
     starPoint.applyForce(fx, fy);
 
-    if (!isBroken && interactionsBeforeBreak < MIN_INTERACTIONS_BEFORE_BREAK && Math.random() < (BREAK_CHANCE / 100)) {
+    if (!isBroken && interactionsBeforeBreak > MIN_INTERACTIONS_BEFORE_BREAK && Math.random() < (BREAK_CHANCE / 100)) {
         breakString();
         reportStarBreak();
     } else {
@@ -306,10 +390,32 @@ function spawnParticles(count) {
 
 /* ================== РЕНДЕР ================== */
 
-function drawStar(x, y, r) {
+// Фигура центрирована на конце нити (starPoint) и повёрнута на угол последнего
+// сегмента — качается вместе с ниточкой, а не висит всегда прямо.
+function figureAngle() {
+    const prev = points[points.length - 2];
+    // Верх фигуры — локально (0, -1), после rotate(a) он смотрит в (sin a, -cos a).
+    // Чтобы верх смотрел вдоль нити к точке подвеса (prev): a = atan2(prev.x - x, y - prev.y).
+    return Math.atan2(prev.x - starPoint.x, starPoint.y - prev.y);
+}
+
+function beginFigure(x, y, angle) {
     ctx.save();
     ctx.translate(x, y);
+    ctx.rotate(angle);
     ctx.beginPath();
+}
+
+function fillFigure() {
+    ctx.fillStyle = COLOR;
+    ctx.shadowColor = COLOR;
+    ctx.shadowBlur = 15;
+    ctx.fill();
+    ctx.restore();
+}
+
+function drawStar(x, y, r, angle) {
+    beginFigure(x, y, angle);
     for (let i = 0; i < 5; i++) {
         ctx.lineTo(
             Math.cos((18 + i * 72) * Math.PI / 180) * r,
@@ -321,11 +427,53 @@ function drawStar(x, y, r) {
         );
     }
     ctx.closePath();
-    ctx.fillStyle = COLOR;
+    fillFigure();
+}
+
+function drawBall(x, y, r, angle) {
+    beginFigure(x, y, angle);
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+    fillFigure();
+}
+
+// Сердце вписано в квадрат 2r×2r вокруг центра: две дуги сверху, кончик снизу.
+function drawHeart(x, y, r, angle) {
+    beginFigure(x, y, angle);
+    ctx.moveTo(0, r);
+    ctx.bezierCurveTo(-0.35 * r, 0.65 * r, -r, 0.25 * r, -r, -0.3 * r);
+    ctx.bezierCurveTo(-r, -0.95 * r, -0.25 * r, -1.05 * r, 0, -0.45 * r);
+    ctx.bezierCurveTo(0.25 * r, -1.05 * r, r, -0.95 * r, r, -0.3 * r);
+    ctx.bezierCurveTo(r, 0.25 * r, 0.35 * r, 0.65 * r, 0, r);
+    ctx.closePath();
+    fillFigure();
+}
+
+function drawSprite(x, y, angle, now) {
+    const frame = spriteFrame(now);
+    // Как у звезды: сторона фигуры — 2×SIZE, пропорции картинки сохраняются.
+    const scale = Math.min((SIZE * 2) / frame.width, (SIZE * 2) / frame.height);
+    const w = frame.width * scale;
+    const h = frame.height * scale;
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(angle);
     ctx.shadowColor = COLOR;
     ctx.shadowBlur = 15;
-    ctx.fill();
+    ctx.drawImage(frame, -w / 2, -h / 2, w, h);
     ctx.restore();
+}
+
+function drawFigure(now) {
+    const angle = figureAngle();
+    if (sprite) {
+        drawSprite(starPoint.x, starPoint.y, angle, now);
+    } else if (IMAGE === "ball") {
+        drawBall(starPoint.x, starPoint.y, SIZE, angle);
+    } else if (IMAGE === "heart") {
+        drawHeart(starPoint.x, starPoint.y, SIZE, angle);
+    } else {
+        drawStar(starPoint.x, starPoint.y, SIZE, angle);
+    }
 }
 
 function update() {
@@ -372,8 +520,8 @@ function update() {
     }
     ctx.stroke();
 
-    /* Звёздочка */
-    drawStar(starPoint.x, starPoint.y, SIZE);
+    /* Фигура на конце ниточки */
+    drawFigure(performance.now());
 
     for (let i = particles.length - 1; i >= 0; i--) {
         const p = particles[i];

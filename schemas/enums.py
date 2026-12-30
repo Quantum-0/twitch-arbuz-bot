@@ -10,6 +10,8 @@ class ChatbotDefaultTargetBehaviour(StrEnum):
 class FileStorageDir(StrEnum):
     AI_GENERATED_STICKER = "ai-gen-stickers"
     REFS = "refs"
+    # Свои картинки оверлея «Звёздочка» (docs/overlays.md), платная функция бустеров.
+    STAR_IMAGES = "star-images"
 
 
 class AIStickerModel(StrEnum):

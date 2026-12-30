@@ -21,8 +21,8 @@
 - **twibot-tg** (соседний репозиторий `../twibot-tg`, aiogram 3, сервер vds-ams) —
   единственный, кто ходит в Telegram Bot API; прямой доступ к Telegram из этого
   сервиса отсутствует.
-- **S3** (`services.s3.FileStorage`, aioboto3) — файлы стикеров/референсов, раздача
-  через `/files/{dir}/{file_id}`.
+- **S3** (`services.s3.FileStorage`, aioboto3) — файлы стикеров, референсов и своих картинок
+  оверлея «Звёздочка» (`services.overlay_images`), раздача через `/files/{dir}/{file_id}`.
 - **Twitch** — Helix API (клиент бота из env-токенов + per-user токены) и
   EventSub-вебхуки (`POST /api/twitch/*`).
 - **Riot Games API** (`services.riot.RiotService`, `docs/riot-service.md`) —

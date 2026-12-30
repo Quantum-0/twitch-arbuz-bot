@@ -25,6 +25,7 @@ from dependencies import get_db
 from routers.security_helpers import verify_overlay_secret
 from schemas.api import PairCardSchema, PairDeckSchema
 from services.cache import Cache
+from services.overlay_images import StarImageService
 from services.tts import TTSService, TTSServiceError
 from utils.overlay_secret import compute_legacy_overlay_secret, ensure_overlay_secret
 from utils.overlays import touch_overlay_usage
@@ -125,11 +126,35 @@ async def overlay_slovotron(
 
 _DEFAULT_STAR_COLOR = Color("#ffd45a")
 
+# Встроенные фигуры оверлея «Звёздочка» (star.js); первая — дефолтная звёздочка.
+STAR_FIGURES = ("star", "ball", "heart")
+
+
+async def resolve_star_image(star_images: StarImageService, channel_id: int, image: str) -> str:
+    """Параметр ``image`` ссылки оверлея: имя встроенной фигуры или uuid своей картинки.
+
+    Своей считается картинка владельца канала с флагом «Подписан» (docs/boosty.md):
+    чужая, удалённая или без подписки — дефолтная звёздочка, страница открывается
+    как обычно (OBS не должен получить заглушку). Не фигура и не uuid — 422, как
+    остальные типизированные параметры оверлеев.
+    """
+    if image in STAR_FIGURES:
+        return image
+    try:
+        image_id = UUID(image)
+    except ValueError:
+        raise HTTPException(422, "image must be a figure name or an image uuid") from None
+    own_image_id = await star_images.resolve(channel_id, image_id)
+    return str(own_image_id) if own_image_id else STAR_FIGURES[0]
+
 
 @router.get("/star")
+@inject
 async def overlay_star(
     request: Request,
+    star_images: Annotated[StarImageService, Depends(Provide[Container.star_images])],
     channel_id: Annotated[int, Query()],
+    image: Annotated[str, Query(description="Фигура (star, ball, heart) или uuid своей картинки")] = "star",
     pos: Annotated[float, Query()] = 0.5,
     size: Annotated[int, Query()] = 16,
     color: Annotated[Color, Query()] = _DEFAULT_STAR_COLOR,
@@ -148,6 +173,8 @@ async def overlay_star(
         {
             "request": request,
             "channel_id": channel_id,
+            # Фигура или своя картинка (docs/overlays.md, «Звёздочка»): после проверок владельца и подписки.
+            "image": await resolve_star_image(star_images, channel_id, image),
             "position": pos,
             "size": size,
             "color": color,

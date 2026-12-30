@@ -632,6 +632,182 @@ function initRewardPicker(card) {
     if (select.options.length <= 1) loadRewards(card, false);
 }
 
+// ── Оверлей «Звёздочка»: свои картинки ─────────────────────────────────────
+// Свои картинки — платная функция бустеров (docs/overlays.md). Плитки галереи — те же
+// radio `data-param="image"`, что и встроенные фигуры: выбор попадает в ссылку и в
+// localStorage общим сборщиком карточки. Здесь — только свёрнутая галерея (видна
+// одна выбранная картинка), загрузка и удаление через /api/user/overlay/star-images.
+
+const STAR_IMAGES_API = "/api/user/overlay/star-images";
+const STAR_FIGURE_RADIO = 'input[type="radio"][data-param="image"]';
+
+function bindOverlayParam(card, el) {
+    // q0ui-slider и q0ui-point-picker кричат input, q0ui-switch — change; нативным хватит input+change.
+    el.addEventListener("input", () => {
+        updateOverlayLink(card);
+        saveOverlayCfg(card);
+    });
+    el.addEventListener("change", () => {
+        updateOverlayLink(card);
+        saveOverlayCfg(card);
+    });
+}
+
+function selectStarFigure(card, value) {
+    const radio = [...card.querySelectorAll(STAR_FIGURE_RADIO)].find((el) => el.value === value);
+    if (!radio) return;
+    radio.checked = true;
+    radio.dispatchEvent(new Event("change", {bubbles: true}));
+}
+
+function starImageUrl(imageId) {
+    return `/files/star-images/${encodeURIComponent(imageId)}`;
+}
+
+/** Плитка своей картинки: невидимый radio поверх превью + кнопка удаления. */
+function createStarGalleryItem(card, imageId) {
+    const item = document.createElement("div");
+    item.className = "star-gallery-item";
+    item.dataset.imageId = imageId;
+
+    const radio = document.createElement("input");
+    radio.className = "star-gallery-radio";
+    radio.type = "radio";
+    radio.name = "star-figure";
+    radio.dataset.param = "image";
+    radio.value = imageId;
+    radio.setAttribute("aria-label", "Своя картинка");
+    bindOverlayParam(card, radio);
+
+    const tile = document.createElement("label");
+    tile.className = "star-gallery-tile";
+    const preview = document.createElement("img");
+    preview.alt = "";
+    preview.src = starImageUrl(imageId);
+    tile.append(preview);
+
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "star-gallery-delete";
+    remove.title = "Удалить картинку";
+    remove.setAttribute("aria-label", "Удалить картинку");
+    remove.textContent = "✕";
+
+    item.append(radio, tile, remove);
+    return item;
+}
+
+/** Свёрнутая строка показывает выбранную картинку, счётчик и доступность загрузки. */
+function syncStarGallery(gallery) {
+    const card = gallery.closest(".overlay-card");
+    const selected = gallery.querySelector(`${STAR_FIGURE_RADIO}:checked`);
+    const current = gallery.querySelector(".star-gallery-current");
+    if (current) {
+        if (selected) {
+            const preview = document.createElement("img");
+            preview.alt = "";
+            preview.src = starImageUrl(selected.value);
+            current.replaceChildren(preview);
+        } else {
+            const placeholder = document.createElement("span");
+            placeholder.className = "star-gallery-placeholder";
+            placeholder.textContent = "не выбрана";
+            current.replaceChildren(placeholder);
+        }
+        current.classList.toggle("star-gallery-current--empty", !selected);
+    }
+    const count = gallery.querySelectorAll(".star-gallery-item").length;
+    const counter = gallery.querySelector(".star-gallery-count");
+    if (counter) counter.textContent = `${count} / ${gallery.dataset.limit}`;
+    const upload = gallery.querySelector(".star-gallery-upload");
+    if (upload) upload.hidden = count >= Number(gallery.dataset.limit);
+}
+
+async function uploadStarImage(gallery, file) {
+    const card = gallery.closest(".overlay-card");
+    const upload = gallery.querySelector(".star-gallery-upload");
+    const input = gallery.querySelector(".star-gallery-file");
+    const maxBytes = Number(gallery.dataset.uploadLimitBytes);
+    input.value = ""; // тот же файл можно выбрать снова после ошибки
+    if (file.size > maxBytes) {
+        showNotification("Картинка", `Файл слишком большой — максимум ${maxBytes / (1024 * 1024)} МБ.`, true);
+        return;
+    }
+    upload.classList.add("loading");
+    const body = new FormData();
+    body.append("file", file);
+    try {
+        const res = await fetch(STAR_IMAGES_API, {method: "POST", body, credentials: "same-origin"});
+        const data = await res.json().catch(() => null);
+        if (!res.ok) {
+            showNotification("Картинка", data?.detail || `Не удалось загрузить картинку (HTTP ${res.status}).`, true);
+            return;
+        }
+        const item = createStarGalleryItem(card, data.id);
+        item.querySelector(".star-gallery-delete").addEventListener("click", () => void deleteStarImage(gallery, item));
+        gallery.querySelector(".star-gallery-grid").insertBefore(item, upload);
+        selectStarFigure(card, data.id);
+        showNotification("Картинка", "Картинка загружена и выбрана.", false);
+    } catch (e) {
+        showNotification("Ошибка", e.message, true);
+    } finally {
+        upload.classList.remove("loading");
+        syncStarGallery(gallery);
+    }
+}
+
+async function deleteStarImage(gallery, item) {
+    const card = gallery.closest(".overlay-card");
+    if (!confirm("Удалить картинку? Оверлей с ней вернётся к звёздочке.")) return;
+    try {
+        const res = await fetch(`${STAR_IMAGES_API}/${item.dataset.imageId}`, {
+            method: "DELETE",
+            credentials: "same-origin",
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok) {
+            showNotification("Картинка", data?.detail || `Не удалось удалить картинку (HTTP ${res.status}).`, true);
+            return;
+        }
+    } catch (e) {
+        showNotification("Ошибка", e.message, true);
+        return;
+    }
+    const wasSelected = item.querySelector(STAR_FIGURE_RADIO)?.checked;
+    item.remove();
+    if (wasSelected) selectStarFigure(card, "star");
+    syncStarGallery(gallery);
+}
+
+function initStarGallery(card) {
+    const gallery = card.querySelector(".star-gallery");
+    if (!gallery) return;
+
+    const toggle = gallery.querySelector(".star-gallery-toggle");
+    const body = gallery.querySelector(".star-gallery-body");
+    toggle.addEventListener("click", () => {
+        body.hidden = !body.hidden;
+        toggle.setAttribute("aria-expanded", String(!body.hidden));
+    });
+
+    // Плитки фигур — сосед галереи в DOM, поэтому слушаем карточку: возврат к встроенной фигуре
+    // тоже меняет превью в свёрнутой строке (иначе она показывала бы прежнюю картинку).
+    card.addEventListener("change", (event) => {
+        if (event.target.matches(STAR_FIGURE_RADIO)) syncStarGallery(gallery);
+    });
+    gallery.querySelectorAll(".star-gallery-delete").forEach((button) => {
+        button.addEventListener("click", () => void deleteStarImage(gallery, button.closest(".star-gallery-item")));
+    });
+    gallery.querySelector(".star-gallery-file")?.addEventListener("change", (event) => {
+        const file = event.target.files?.[0];
+        if (file) void uploadStarImage(gallery, file);
+    });
+
+    // Сохранённый выбор мог исчезнуть (картинку удалили, подписка кончилась) — тогда звёздочка.
+    if (!card.querySelector(`${STAR_FIGURE_RADIO}:checked`)) selectStarFigure(card, "star");
+    syncStarGallery(gallery);
+}
+
 function initOverlays() {
     document.querySelectorAll(".overlay-card").forEach((card) => {
         // Восстанавливаем сохранённые значения до первой сборки ссылок.
@@ -640,19 +816,10 @@ function initOverlays() {
         const linkDiv = card.querySelector(".overlay-link");
         const linkDockDiv = card.querySelector(".dock-panel-link");
 
-        card.querySelectorAll(overlayParamSelector).forEach((el) => {
-            // q0ui-slider и q0ui-point-picker кричат input, q0ui-switch — change; нативным хватит input+change.
-            el.addEventListener("input", () => {
-                updateOverlayLink(card);
-                saveOverlayCfg(card);
-            });
-            el.addEventListener("change", () => {
-                updateOverlayLink(card);
-                saveOverlayCfg(card);
-            });
-        });
+        card.querySelectorAll(overlayParamSelector).forEach((el) => bindOverlayParam(card, el));
 
         initRewardPicker(card);
+        initStarGallery(card);
 
         // Показ/скрытие настроек по выбранному radio (data-visible-when-param / -value):
         // например, цвета «своей» темы видны только при теме «Своя».

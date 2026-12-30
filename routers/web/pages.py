@@ -27,11 +27,14 @@ from schemas.profile import ProfileLinksView, ProfileSettingsView, ProfileView
 from services import cache_reset
 from services.achievements import AchievementsService
 from services.bans import BanService
+from services.boosty import BoostyService
 from services.cache import Cache
+from services.overlay_images import MAX_IMAGES_PER_USER, StarImageService
 from services.pants import PantsService, is_twitch_login, resolve_collection_owner
 from services.riot_integration import RiotIntegrationService
 from services.twitch_rewards import read_cached_rewards
 from services.twitchtracker import TwitchTrackerRankService
+from services.users import load_user
 from twitch.chat.bot import ChatBot
 from twitch.chat.commands.riot import RIOT_COMMAND_NAMES
 from twitch.client.twitch import Twitch
@@ -317,6 +320,20 @@ async def _water_context(cache: Cache, user: User) -> dict[str, Any]:
     }
 
 
+async def _star_images_context(boosty: BoostyService, star_images: StarImageService, user: User) -> dict[str, Any]:
+    """Свои картинки оверлея «Звёздочка» в /panel/overlays (docs/overlays.md).
+
+    ``star_images`` — всегда список пользователя: убрать свои файлы можно и после
+    окончания подписки. ``star_images_enabled`` (флаг «Подписан», docs/boosty.md)
+    открывает выбор и загрузку; без него картинка в оверлее заменяется звёздочкой.
+    """
+    return {
+        "star_images_enabled": (await boosty.flags(user.id)).is_subscribed,
+        "star_images": await star_images.list_ids(user.id),
+        "star_images_limit": MAX_IMAGES_PER_USER,
+    }
+
+
 @router.get(
     "/panel/{section}",
     response_class=HTMLResponse,
@@ -333,6 +350,8 @@ async def control_panel_section(
     db: Annotated[AsyncSession, Depends(get_db)],
     user: Annotated[User | None, Security(user_auth_optional)],
     cache: Annotated[Cache, Depends(Provide[Container.cache])],
+    boosty: Annotated[BoostyService, Depends(Provide[Container.boosty])],
+    star_images: Annotated[StarImageService, Depends(Provide[Container.star_images])],
 ):
     if section not in PANEL_SECTIONS:
         raise HTTPException(status_code=404, detail="Unknown panel section")
@@ -340,6 +359,8 @@ async def control_panel_section(
         return RedirectResponse("/")
     context = await _panel_context(request, db, user)
     context.update(await _water_context(cache, user))
+    if section == "overlays":
+        context.update(await _star_images_context(boosty, star_images, user))
     return templates.TemplateResponse(f"panel/{section}.html", context)
 
 
@@ -1418,7 +1439,9 @@ async def roadmap_page(
                     "Переход на Memealerts API v2 завершён: старая интеграция по токену отключена. "
                     "Кнопки-ссылки под постом о начале стрима в Telegram с возможностью их редактировать. "
                     "Тестовые события в Telegram: вид сообщений о начале и окончании стрима и клипов "
-                    "можно проверить прямо из панели. ",
+                    "можно проверить прямо из панели. "
+                    "Звёздочка: фигуры на выбор (звёздочка, шарик, сердечко) и свои картинки "
+                    "с гифками для бустеров Boosty, фигуры качаются вместе с ниточкой. ",
                 },
             ],
             "todos": [
@@ -1462,13 +1485,14 @@ async def banned_page(
     """Страница-заглушка для забаненных (global-бан с фичей site).
 
     ВАЖНО: без user_auth/user_auth_optional — иначе редирект зациклится.
-    Сессия и данные бана читаются вручную.
+    Сессия и данные бана читаются вручную; пользователь — через ``load_user``: страница
+    рендерится на ``base.html``, а ему нужны связи пользователя (меню, Boosty-предложение).
     """
     user_id: str | None = request.session.get("user_id") if request.session else None
     user: User | None = None
     ban = None
     if user_id:
-        user = (await db.execute(sa.select(User).where(User.twitch_id == user_id))).scalar_one_or_none()
+        user = await load_user(db, user_id)
     if user is not None:
         try:
             ban = await bans_service.get_site_ban(user.twitch_id)

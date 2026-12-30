@@ -27,6 +27,9 @@ from sqlalchemy import (
     text,
     true,
 )
+from sqlalchemy import (
+    inspect as sa_inspect,
+)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -146,6 +149,11 @@ class User(Base):
         back_populates="user",
         cascade="all, delete",
     )
+    star_images: Mapped[list["StarImage"]] = relationship(
+        "StarImage",
+        back_populates="user",
+        cascade="all, delete",
+    )
     likes_given: Mapped[list["UserLike"]] = relationship(
         "UserLike",
         foreign_keys="UserLike.from_user_id",
@@ -189,6 +197,11 @@ class User(Base):
     @property
     def boosty_offer_eligible(self) -> bool:
         """Whether the user has had enough time and product usage to see the support prompt."""
+        # Подписчикам Boosty (флаг «Подписан» реестра, docs/boosty.md) предложение не показываем.
+        # Связь приходит eager из services.users.USER_RELATIONS; у объекта вне загрузчика она
+        # может быть не загружена — ленивую загрузку в async не тянем, считаем «не подписчик».
+        if "boosty" not in sa_inspect(self).unloaded and self.boosty is not None and self.boosty.is_subscribed:
+            return False
         if self.created_at > datetime.now() - timedelta(hours=3):
             return False
 
@@ -1167,6 +1180,32 @@ class BoostySupporter(Base):
     )
 
     user: Mapped["User"] = relationship("User", back_populates="boosty")
+
+
+class StarImage(Base):
+    """Своя картинка оверлея «Звёздочка» (docs/overlays.md) — платная функция бустеров.
+
+    Одна строка — одна картинка пользователя, не больше ``MAX_IMAGES_PER_USER``
+    (services/overlay_images.py): строка нужна для потолка и проверки владельца.
+    Файл — WebP не больше 256×256 (статичный или анимированный) в S3 по ключу
+    ``star-images/{id}.webp``; раздача — ``GET /files/star-images/{id}``.
+    ``created_at`` — naive-UTC. Строка не создаётся хуком ``after_insert``
+    пользователя — только загрузкой; удаляется вместе с ним.
+    """
+
+    __tablename__ = "star_images"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("twitch_bot_users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+
+    # naive-UTC: now() at time zone 'utc' не зависит от TimeZone сессии БД.
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=text("(now() at time zone 'utc')"), nullable=False
+    )
+
+    user: Mapped["User"] = relationship("User", back_populates="star_images")
 
 
 @event.listens_for(User, "after_insert")

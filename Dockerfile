@@ -13,13 +13,14 @@ RUN npm install -g javascript-obfuscator@5.12.3
 COPY static/js ./static/js
 COPY docker/js-obfuscation-smoke.js ./
 
-# water.js — симуляция жидкости на горячем цикле: control-flow-flattening и
-# dead-code-injection превращают её в слайд-шоу. Секретов в файле нет — отдаём как есть.
+# water.js и star.js — симуляции на горячем цикле (жидкость; физика ниточки и рендер фигуры
+# на 60 fps): control-flow-flattening и dead-code-injection превращают их в слайд-шоу.
+# Секретов в файлах нет — отдаём как есть.
 # sse-reconnect.js объявляет глобал connectEventSource для скриптов страниц оверлеев —
 # что он пережил обфускацию, проверяет smoke-проверка в конце стадии.
 RUN mkdir -p static_dist/js && \
     for f in static/js/*.js; do \
-        if [ "$(basename "$f")" = "water.js" ]; then continue; fi; \
+        case "$(basename "$f")" in water.js|star.js) continue; esac; \
         javascript-obfuscator "$f" \
           --output "static_dist/js/$(basename "$f")" \
           --compact true \
@@ -28,7 +29,7 @@ RUN mkdir -p static_dist/js && \
           --string-array true \
           --string-array-encoding base64 ; \
     done && \
-    cp static/js/water.js static_dist/js/water.js && \
+    cp static/js/water.js static/js/star.js static_dist/js/ && \
     node js-obfuscation-smoke.js static_dist/js
 
 ########################################

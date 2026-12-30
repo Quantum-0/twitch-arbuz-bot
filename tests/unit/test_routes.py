@@ -6,6 +6,7 @@ from base64 import b64encode
 import pytest
 
 from config import settings
+from tests.unit.test_star_images_panel import panel_deps
 
 _MONTH_YEAR = re.compile(r"^[А-ЯЁ][а-яё]+ \d{4}$")  # «Декабрь 2026»
 
@@ -159,7 +160,9 @@ async def test_debug_ok_for_staff(client, user_auth_mock, test_user):
     ["/panel", "/panel/chatbot", "/panel/memealerts", "/panel/telegram", "/panel/overlays", "/panel/other"],
 )
 async def test_panel_pages(client, user_auth_mock, path):
-    resp = await client.get(path)
+    # /panel/overlays читает boosty/star_images из контейнера: без подмены — настоящая БД.
+    with panel_deps():
+        resp = await client.get(path)
     assert resp.status_code == 200
 
 

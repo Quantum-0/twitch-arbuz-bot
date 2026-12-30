@@ -19,6 +19,7 @@ from routers.web import overlays as overlays_routes
 from routers.web import pages as pages_routes
 from services import twitch_rewards
 from services.twitch_token_service import TwitchTokenExpiredError
+from tests.unit.test_star_images_panel import panel_deps
 from tests.unit.test_user_api import provide_overrides
 from utils.overlay_secret import compute_legacy_overlay_secret, reset_overlay_secret
 from utils.water_overlay import is_water_enabled
@@ -399,8 +400,9 @@ async def test_water_context_user_without_tts(monkeypatch) -> None:
 
 
 def panel_cache(cache: RewardsCache):
-    """Provide[Container.cache] раздела панели: в тестах контейнер не собран."""
-    return provide_overrides(pages_routes.control_panel_section, {"cache": cache})
+    """Provide[Container.cache] раздела панели — мок; boosty/star_images — фейки (tests/unit/test_star_images_panel.py):
+    реальный контейнер ходил бы в настоящую БД и Redis."""
+    return panel_deps(cache)
 
 
 async def test_panel_overlays_hides_water_card_for_other_users(client, user_auth_mock, monkeypatch) -> None:

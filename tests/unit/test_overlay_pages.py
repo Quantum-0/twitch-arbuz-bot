@@ -3,9 +3,11 @@
 """Страницы оверлеев OBS (routers/web/overlays.py), не закрытые отдельными файлами тестов:
 открываются без сессии, отмечают использование оверлеев каналом, параметры уходят в шаблон."""
 
+import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
 
 import pytest
 
@@ -39,6 +41,15 @@ def overlay_usage(monkeypatch) -> AsyncMock:
     touch = AsyncMock()
     monkeypatch.setattr(overlays, "touch_overlay_usage", touch)
     return touch
+
+
+@pytest.fixture(autouse=True)
+def star_images():
+    """Свои картинки «Звёздочки»: сервис подменён (непереопределённая Provide-зависимость собрала бы
+    реальный контейнер). По умолчанию своя картинка не находится — страница рисует звёздочку."""
+    fake = SimpleNamespace(resolve=AsyncMock(return_value=None))
+    with provide_overrides(overlays.overlay_star, {"star_images": fake}):
+        yield fake
 
 
 @pytest.mark.parametrize(("path", "marker"), SIMPLE_PAGES)
@@ -179,6 +190,66 @@ class TestSlovotronRedirect:
             "webhook_url": "http://test/api/webhook/slovotron",
         }
         overlay_usage.assert_awaited_once_with(channel_name=channel)
+
+
+class TestStarFigure:
+    """Параметр ``image`` ссылки «Звёздочки»: встроенная фигура или uuid своей картинки владельца
+    (docs/overlays.md) — после проверок владельца и флага «Подписан»."""
+
+    @staticmethod
+    def rendered_image(html: str) -> str:
+        match = re.search(r'const IMAGE = "([^"]*)";', html)
+        assert match is not None
+        return match.group(1)
+
+    async def test_default_is_star(self, client):
+        resp = await client.get("/overlay/star", params=CHANNEL_PARAM)
+
+        assert resp.status_code == 200
+        assert self.rendered_image(resp.text) == "star"
+
+    @pytest.mark.parametrize("figure", ["star", "ball", "heart"])
+    async def test_builtin_figure(self, client, figure):
+        resp = await client.get("/overlay/star", params={**CHANNEL_PARAM, "image": figure})
+
+        assert resp.status_code == 200
+        assert self.rendered_image(resp.text) == figure
+
+    @pytest.mark.parametrize("value", ["ballon", "123", "star ", ""])
+    async def test_not_a_figure_nor_uuid_is_422(self, client, value):
+        resp = await client.get("/overlay/star", params={**CHANNEL_PARAM, "image": value})
+
+        assert resp.status_code == 422
+
+    async def test_own_image_of_subscribed_owner(self, client, star_images):
+        image_id = uuid4()
+        star_images.resolve.return_value = image_id
+
+        resp = await client.get("/overlay/star", params={**CHANNEL_PARAM, "image": str(image_id)})
+
+        assert self.rendered_image(resp.text) == str(image_id)
+        star_images.resolve.assert_awaited_once_with(CHANNEL_ID, image_id)
+
+    async def test_denied_image_falls_back_to_star(self, client, star_images):
+        """Чужая, удалённая картинка или владелец без «Подписан» — страница открывается со звёздочкой,
+        а не ошибкой: OBS показал бы заглушку. Фигуру из ссылки при этом не подставляем."""
+        resp = await client.get("/overlay/star", params={**CHANNEL_PARAM, "image": str(uuid4())})
+
+        assert resp.status_code == 200
+        assert self.rendered_image(resp.text) == "star"
+
+    async def test_uuid_without_dashes_is_normalised(self, client, star_images):
+        image_id = uuid4()
+        star_images.resolve.return_value = image_id
+
+        resp = await client.get("/overlay/star", params={**CHANNEL_PARAM, "image": image_id.hex})
+
+        assert self.rendered_image(resp.text) == str(image_id)
+
+    async def test_other_parameters_are_untouched(self, client):
+        resp = await client.get("/overlay/star", params={**CHANNEL_PARAM, "image": "ball", "size": 64})
+
+        assert "const SIZE = 64;" in resp.text
 
 
 class TestPairDeck:

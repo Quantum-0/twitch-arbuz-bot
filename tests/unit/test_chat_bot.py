@@ -1467,6 +1467,32 @@ class TestContainerWiring:
         assert container.chat_bot() is bot
         assert container.slovotron()._chat_bot is bot
 
+    def test_container_builds_star_images_and_lists_its_router(self):
+        """Реальный граф провайдеров: сервис своих картинок получает те же синглтоны, что и всё
+        приложение (S3, реестр бустеров, фабрика сессий), а его роутер — в списке проводки: без
+        строки в ``wiring_config`` ``@inject`` не применится, и FastAPI получит маркер ``Provide``
+        вместо зависимости — увидели бы только на проде.
+        """
+        from dependency_injector import containers
+
+        from container import Container
+        from main import app
+        from services.overlay_images import StarImageService
+
+        class UnwiredContainer(Container):
+            wiring_config = containers.WiringConfiguration(auto_wire=False)
+
+        container = UnwiredContainer()
+        service = container.star_images()
+
+        assert isinstance(service, StarImageService)
+        assert container.star_images() is service
+        assert service._s3 is container.s3()
+        assert service._boosty is container.boosty()
+        assert service._db is container.db_session_factory()
+        assert "routers.api.user.overlay_images" in Container.wiring_config.modules
+        assert any(getattr(route, "path", None) == "/api/user/overlay/star-images" for route in app.routes)
+
 
 def _reads_container(path: Path) -> bool:
     """Код модуля импортирует container_runtime или вызывает get_container (по AST, не по тексту)."""

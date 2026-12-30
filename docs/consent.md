@@ -22,7 +22,8 @@
   (грубая оценка факта подписки — API Boosty нет). Данные отдаются в шаблон через
   `window.__userBoostyDismissed`. Ссылка на Boosty — из конфига (`BOOSTY_SUBSCRIBE_URL`,
   глобал `boosty_subscribe_url`), не из шаблона. Кто реально платит — отдельный ручной
-  реестр, `docs/boosty.md`.
+  реестр, `docs/boosty.md`: подписчику (флаг «Подписан») модал не рендерится вовсе
+  (`User.boosty_offer_eligible`, связь `User.boosty` приходит eager из `services.users.USER_RELATIONS`).
 - **API consent/boosty:** `routers/api/user/consent.py`, подключён в
   `routers/api/user_api.py`, префикс `/api/user/consent` (`/cookie-consent`,
   `/boosty/dismiss`, `/boosty/click`), `user_auth`.
