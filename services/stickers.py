@@ -1,7 +1,8 @@
 import asyncio
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from decimal import Decimal
 from time import monotonic
 from typing import Any
@@ -208,6 +209,35 @@ class CharacterNotFoundError(RewardRedemptionProcessingError):
         super().__init__(f"Не найден референс персонажа для: {names_str}. Баллы возвращены!")
 
 
+@dataclass(frozen=True)
+class CharacterReference:
+    """Референс персонажа: картинка и @ник, под которым она упомянута в промпте.
+
+    Имя и байты держим вместе, а не параллельными списками: порядок референсов задаёт
+    и порядок файлов в запросе к провайдеру (services/ai.py), и порядок строк привязки
+    в промпте — они обязаны совпадать.
+    """
+
+    name: str
+    image: bytes
+
+
+def _reference_binding_sentences(reference_names: Sequence[str]) -> list[str]:
+    """Привязка референсов: какая картинка — какой персонаж.
+
+    Модель не видит имена файлов (services/ai.py шлёт их как image_0.png, image_1.png, …)
+    и различает картинки только порядком — привязка должна идти текстом промпта и в том же
+    порядке, что файлы запроса. Без неё модель угадывает, кто где, и путает роли (TWI-48).
+
+    Пустой список — пустая привязка: по ней же выбирается ветка промпта «с референсами».
+    """
+    if not reference_names:
+        return []
+    sentences = [f"Reference image {index} shows @{name}." for index, name in enumerate(reference_names, start=1)]
+    sentences.append("Use each reference image only for its own character; never swap characters between roles.")
+    return sentences
+
+
 class StickersService:
     def __init__(
         self,
@@ -318,42 +348,53 @@ class StickersService:
             await session.commit()
 
     @tracer.start_as_current_span("Stickers: Handle refs from prompt")
-    async def _handle_refs_from_prompt(self, prompt: str, channel: User) -> tuple[dict[str, str], list[bytes]]:
+    async def _handle_refs_from_prompt(
+        self, prompt: str, channel: User
+    ) -> tuple[dict[str, str], list[CharacterReference]]:
         """
         Ищем в промпте указания пользователей, заменяем их на файлы или подробные текстовые описания.
+        Референсы идут по первому упоминанию в тексте — их порядок задаёт и порядок файлов
+        в запросе к провайдеру, и порядок привязки в промпте ([Reference Images]; для mini —
+        те же фразы одной строкой).
         Применяются два ортогональных гейта:
           A) channel-side: channel.settings.ai_reference_usage_policy гейтит ЧУЖИХ персонажей на канале.
           B) character-side: ai_reference_allow_on_other_channels владельца персонажа (только если @name
              маппится на реального User; кастомные референсы без владельца разрешены).
         Собственный персонаж владельца канала на своём канале всегда разрешён.
         """
-        found_names = set(re.findall(r"@(\w+)", prompt))
-        if not found_names:
+        # lower-ник -> первое написание в тексте; порядок вставки = порядок упоминаний.
+        # set не годится: он теряет порядок, и референсы уходили провайдеру вперемешку.
+        mentions: dict[str, str] = {}
+        for name in re.findall(r"@(\w+)", prompt):
+            mentions.setdefault(name.lower(), name)
+        if not mentions:
             return {}, []
-
-        search_names = {n.lower() for n in found_names}
 
         async with self._db_session_factory() as session:
             q = (
                 sa.select(CharacterInfo, User.login_name, TwitchUserSettings.ai_reference_allow_on_other_channels)
                 .outerjoin(User, sa.func.lower(User.login_name) == CharacterInfo.name)
                 .outerjoin(TwitchUserSettings, TwitchUserSettings.user_id == User.id)
-                .where(CharacterInfo.name.in_(search_names))
+                .where(CharacterInfo.name.in_(list(mentions)))
                 .where(CharacterInfo.approved.is_(True))
             )
             rows = (await session.execute(q)).all()
 
+        # Порядок строк из БД произвольный (запрос без ORDER BY) — сортируем по первому упоминанию
+        mention_order = {lower: index for index, lower in enumerate(mentions)}
+        rows = sorted(rows, key=lambda row: mention_order.get(row[0].name.lower(), len(mention_order)))
+
         descriptions: dict[str, str] = {}
-        s3_tasks = []
+        reference_files: list[tuple[str, UUID]] = []
 
         channel_name = channel.login_name.lower()
-        channel_is_mentioned = channel_name in search_names
+        channel_is_mentioned = channel_name in mentions
         channel_policy = channel.settings.ai_reference_usage_policy
 
         for char, owner_login, allow_on_other_channels in rows:
             name_in_db = char.name.lower()
             is_channel_owner = name_in_db == channel_name
-            original_name = next((n for n in found_names if n.lower() == name_in_db), char.name)
+            original_name = mentions.get(name_in_db, char.name)
 
             if not is_channel_owner:
                 # Гейт A — channel-side политика владельца канала.
@@ -376,15 +417,16 @@ class StickersService:
                 descriptions[original_name] = char.description
 
             if char.file_id:
-                s3_tasks.append(self._s3.get_object(f"refs/{char.file_id}.png"))
+                reference_files.append((original_name, char.file_id))
 
-        self._check_missing_references(found_names, search_names, rows)
+        self._check_missing_references(set(mentions.values()), set(mentions), rows)
 
-        refs: list[bytes] = []
-        if s3_tasks:
-            refs = list(await asyncio.gather(*s3_tasks))
+        # Качаем после всех гейтов: выше они кидают исключения, и незапущенные корутины утекли бы
+        references = await asyncio.gather(*(self._load_reference(name, file_id) for name, file_id in reference_files))
+        return descriptions, references
 
-        return descriptions, refs
+    async def _load_reference(self, name: str, file_id: UUID) -> CharacterReference:
+        return CharacterReference(name=name, image=await self._s3.get_object(f"{FileStorageDir.REFS}/{file_id}.png"))
 
     @staticmethod
     def _check_missing_references(found_names: set[str], search_names: set[str], rows: Any) -> None:
@@ -395,19 +437,31 @@ class StickersService:
             raise CharacterNotFoundError(missing)
 
     async def _prepare_final_prompt(
-        self, prompt: str, characters: dict[str, str], with_files: bool, transparent_background: bool = False
+        self,
+        prompt: str,
+        characters: dict[str, str],
+        reference_names: list[str],
+        transparent_background: bool = False,
     ) -> str:
+        """reference_names — персонажи приложенных референсов в порядке файлов запроса (см. CharacterReference)."""
+        reference_binding = _reference_binding_sentences(reference_names)
+
         # Пропмт для дешёвой модели (gpt-image-1-mini)
         if transparent_background:
             if characters:
-                descriptions_str = "\n\nCharacter descriptions:" + "\n".join(
+                descriptions_str = "\n\nCharacter descriptions:\n" + "\n".join(
                     [f"- *@{name}*: {description}" for name, description in characters.items()]
                 )
             else:
                 descriptions_str = ""
 
-            if with_files:
-                return f"Generate an image of drawn in cartoon style `{prompt}` with transparent background and the white outline like a sticker.{descriptions_str}\n\nThe appearance of the characters in the attached files"
+            if reference_binding:
+                return (
+                    f"Generate an image of drawn in cartoon style `{prompt}` with transparent background "
+                    f"and the white outline like a sticker.\n\n"
+                    f"{' '.join(reference_binding)}"
+                    f"{descriptions_str}\n\nThe appearance of the characters in the attached files"
+                )
             return f"Image of drawn in cartoon style `{prompt}` with transparent background and the white outline like a sticker.{descriptions_str}"
 
         # Инструкция для моделей gpt-image-2.5-* (нативная прозрачность через
@@ -424,45 +478,51 @@ class StickersService:
         else:
             descriptions_str = ""
 
+        reference_images_str = ""
+        if reference_binding:
+            reference_images_str = "\n\n[Reference Images]\n" + "\n".join(reference_binding)
+
         bg_instruction = (
             "The entire background must be fully transparent (alpha = 0). "
             "Do not render any background color, texture, pattern or scenery — "
-            "only the character (and explicitly requested objects) on a fully transparent background, "
+            "only the characters (and explicitly requested objects) on a fully transparent background, "
             "suitable for use as a die-cut sticker. "
-            "Do not add any outline, border, glow, or frame around the character — "
+            "Do not add any outline, border, glow, or frame around the characters — "
             "it will be added in post-processing."
         )
 
         character_rules = (
             "[Character Rule]\n"
-            "The attached reference images define ONLY the character's identity and appearance, "
-            "not the final illustration. Preserve the character's design exactly, including species, "
+            "Each attached reference image defines ONLY the identity and appearance of its own character, "
+            "not the final illustration. Preserve each character's design exactly, including species, "
             "body proportions, facial features, hairstyle, colors, markings, clothing, accessories, "
             "tail, ears, and any other distinctive traits.\n\n"
             "Never copy or imitate the pose, body position, composition, camera angle, framing, "
             "lighting, facial expression, or scene layout from the reference images. "
             "If the prompt does not explicitly specify a pose, invent a new natural pose that fits "
             "the requested situation. The final image should look like a completely new illustration "
-            "of the same character, not a traced, edited, or slightly modified version of the reference."
+            "of the same characters, not a traced, edited, or slightly modified version of the reference images."
         )
 
         composition_rules = (
             "[Composition Rule]\n"
             "The final image is intended to be used as a die-cut sticker.\n\n"
-            "By default, generate only the character with no surrounding scenery or decorative objects.\n\n"
+            "By default, generate only the characters mentioned in the prompt, "
+            "with no surrounding scenery or decorative objects.\n\n"
             "If—and only if—the user's prompt explicitly requests environmental elements "
             "(for example: 'in a forest', 'on a beach', 'inside a bed', 'surrounded by flowers', "
             "'in front of a giant spaceship'), include only those requested elements.\n\n"
             "Do NOT generate a full rectangular background or a complete scene. "
             "Instead, make the environment part of the sticker itself, surrounding or supporting "
-            "the character while leaving transparent space around the outside. "
-            "The character and any requested objects should together form a single cut-out composition "
+            "the characters while leaving transparent space around the outside. "
+            "The characters and any requested objects should together form a single cut-out composition "
             "suitable for a sticker."
         )
 
-        if with_files:
+        if reference_binding:
             return (
                 f"A high-quality cartoon illustration depicting: `{prompt}`. "
+                f"{reference_images_str}"
                 f"{descriptions_str}\n\n"
                 f"{character_rules}\n\n"
                 f"{composition_rules}\n\n"
@@ -473,9 +533,10 @@ class StickersService:
         return (
             f"A high-quality cartoon illustration depicting: `{prompt}`. "
             f"The final image is intended to be used as a die-cut sticker. "
-            f"By default, generate only the character with no surrounding scenery or decorative objects. "
+            f"By default, generate only the characters mentioned in the prompt, "
+            f"with no surrounding scenery or decorative objects. "
             f"If the user's prompt explicitly requests environmental elements, include only those requested elements "
-            f"as part of the sticker composition rather than generating a full rectangular background.\n\n"
+            f"as part of the sticker composition rather than generating a full rectangular background."
             f"{descriptions_str}\n\n"
             f"[Background Rule]\n"
             f"{bg_instruction}"
@@ -514,11 +575,19 @@ class StickersService:
         # 2.5-модели поддерживают нативную прозрачность (background=transparent);
         # mini рисует прозрачный фон по промпту, параметр ей не нужен.
         background: ImageBackground | None = None if use_mini_model else "transparent"
-        characters, files = await self._handle_refs_from_prompt(prompt, channel)
+        characters, references = await self._handle_refs_from_prompt(prompt, channel)
         prompt_for_call = await self._prepare_final_prompt(
-            prompt, characters, with_files=bool(files), transparent_background=use_mini_model
+            prompt,
+            characters,
+            reference_names=[reference.name for reference in references],
+            transparent_background=use_mini_model,
         )
-        image, cost = await self._generate_sticker(prompt_for_call, files, model=model, background=background)
+        image, cost = await self._generate_sticker(
+            prompt_for_call,
+            files=[reference.image for reference in references],
+            model=model,
+            background=background,
+        )
         file_id = uuid4()
         resized_image = await self._resizer.resize(image)
         # Пост-обработка (обводка/тень по альфа-каналу) выполняется для 2.5-моделей;

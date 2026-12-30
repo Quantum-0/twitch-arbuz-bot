@@ -25,6 +25,7 @@ from services.s3 import FileNotExistError
 from services.stickers import (
     AIProviderBudgetExceededError,
     CharacterNotFoundError,
+    CharacterReference,
     ForeignReferenceNotAllowedError,
     NegativeBalanceError,
     OpenAIAPIStatusErrorException,
@@ -218,7 +219,10 @@ async def test_prepare_final_prompt_mini_with_files_and_chars():
     service = make_service()
 
     result = await service._prepare_final_prompt(
-        "котик танцует", characters={"Alise": "рыжая кошка"}, with_files=True, transparent_background=True
+        "котик танцует",
+        characters={"Alise": "рыжая кошка"},
+        reference_names=["Alise"],
+        transparent_background=True,
     )
 
     assert "`котик танцует`" in result
@@ -231,17 +235,33 @@ async def test_prepare_final_prompt_mini_with_files_and_chars():
 async def test_prepare_final_prompt_mini_without_files():
     service = make_service()
 
-    result = await service._prepare_final_prompt("котик", characters={}, with_files=False, transparent_background=True)
+    result = await service._prepare_final_prompt(
+        "котик", characters={}, reference_names=[], transparent_background=True
+    )
 
     assert "transparent background and the white outline like a sticker" in result
     assert "attached files" not in result
+
+
+async def test_prepare_final_prompt_mini_binds_references_compactly():
+    service = make_service()
+
+    result = await service._prepare_final_prompt(
+        "@Vasya кусает @Petya", characters={}, reference_names=["Vasya", "Petya"], transparent_background=True
+    )
+
+    assert (
+        "Reference image 1 shows @Vasya. Reference image 2 shows @Petya. "
+        "Use each reference image only for its own character; never swap characters between roles."
+    ) in result
+    assert "[Reference Images]" not in result  # mini-промпт короткий, без блока
 
 
 async def test_prepare_final_prompt_full_model_with_files():
     service = make_service()
 
     result = await service._prepare_final_prompt(
-        "котик", characters={"Alise": "рыжая кошка"}, with_files=True, transparent_background=False
+        "котик", characters={"Alise": "рыжая кошка"}, reference_names=["Alise"], transparent_background=False
     )
 
     assert "[Character Definitions]" in result
@@ -252,14 +272,62 @@ async def test_prepare_final_prompt_full_model_with_files():
     assert "alpha = 0" in result
 
 
+async def test_prepare_final_prompt_full_model_binds_references_in_file_order():
+    """Привязка «картинка N = @ник» идёт в порядке файлов запроса и в порядке описаний (TWI-48)."""
+    service = make_service()
+    characters = {"Vasya": "рыжий кот", "Petya": "серый волк"}
+
+    result = await service._prepare_final_prompt(
+        "@Vasya кусает за хвост @Petya", characters, reference_names=["Vasya", "Petya"]
+    )
+
+    assert (
+        "[Reference Images]\n"
+        "Reference image 1 shows @Vasya.\n"
+        "Reference image 2 shows @Petya.\n"
+        "Use each reference image only for its own character; never swap characters between roles."
+    ) in result
+    assert result.index("@Vasya:") < result.index("@Petya:")
+    # Привязка — перед правилами, которые на неё ссылаются
+    assert result.index("[Reference Images]") < result.index("[Character Rule]")
+
+
+async def test_prepare_final_prompt_binding_does_not_need_descriptions():
+    """Референс без текстового описания всё равно привязан к своей картинке."""
+    service = make_service()
+
+    result = await service._prepare_final_prompt("обнимаются", characters={}, reference_names=["Vasya", "Petya"])
+
+    assert "[Character Definitions]" not in result
+    assert "Reference image 1 shows @Vasya.\nReference image 2 shows @Petya." in result
+
+
 async def test_prepare_final_prompt_full_model_without_files_no_chars():
     service = make_service()
 
-    result = await service._prepare_final_prompt("котик", characters={}, with_files=False, transparent_background=False)
+    result = await service._prepare_final_prompt(
+        "котик", characters={}, reference_names=[], transparent_background=False
+    )
 
     assert "[Character Definitions]" not in result
     assert "[Character Rule]" not in result
+    assert "[Reference Images]" not in result
     assert "[Background Rule]" in result
+
+
+@pytest.mark.parametrize("transparent_background", [False, True])
+async def test_prepare_final_prompt_blocks_are_separated_by_single_blank_line(transparent_background):
+    """Между блоками ровно одна пустая строка; заголовок списка описаний в mini — отдельной строкой."""
+    service = make_service()
+    characters = {"Alise": "рыжая кошка"}
+
+    result = await service._prepare_final_prompt(
+        "танцует @Alise", characters=characters, reference_names=[], transparent_background=transparent_background
+    )
+
+    assert "\n\n\n" not in result
+    if transparent_background:
+        assert "Character descriptions:\n- *@Alise*: рыжая кошка" in result
 
 
 def test_check_missing_references_all_found():
@@ -400,6 +468,26 @@ async def test_build_sticker_full_model_outlines_and_records_timing(monkeypatch)
     assert saved_args[4] == 0.5
 
 
+async def test_build_sticker_binding_order_matches_files_order(monkeypatch):
+    """Порядок строк привязки в промпте = порядок референсов в запросе к провайдеру (TWI-48)."""
+    ai = fake_ai()
+    service = make_service(ai=ai)
+    references = [
+        CharacterReference(name="Petya", image=b"petya-png"),
+        CharacterReference(name="Vasya", image=b"vasya-png"),
+    ]
+    monkeypatch.setattr(service, "_handle_refs_from_prompt", AsyncMock(return_value=({"Petya": "волк"}, references)))
+    monkeypatch.setattr(service, "_save_to_s3", AsyncMock())
+    monkeypatch.setattr(service, "_save_to_db", AsyncMock())
+
+    await service.build_sticker(make_channel(), "@Petya кусает @Vasya", "chatter")
+
+    call = ai.generate_sticker_by_refs.await_args
+    assert call.kwargs["refs"] == [b"petya-png", b"vasya-png"]
+    assert "Reference image 1 shows @Petya.\nReference image 2 shows @Vasya." in call.kwargs["prompt"]
+    ai.generate_sticker.assert_not_awaited()
+
+
 # ── _handle_refs_from_prompt: гейты на реальной БД ────────────────────────
 
 
@@ -503,11 +591,82 @@ async def test_refs_owner_allowed_permits_foreign_character(db_session, test_use
     service = make_service(s3=s3, db=lambda: SessionCtx(db_session))
     channel = make_channel(policy=AIReferenceUsagePolicy.ALLOW)
 
-    descriptions, refs = await service._handle_refs_from_prompt("вечеринка с @other_streamer", channel)
+    descriptions, references = await service._handle_refs_from_prompt("вечеринка с @other_streamer", channel)
 
     assert descriptions == {"other_streamer": "друг"}
-    assert refs == [b"ref-png"]
+    assert [(reference.name, reference.image) for reference in references] == [("other_streamer", b"ref-png")]
     s3.get_object.assert_awaited_once_with(f"refs/{file_id}.png")
+
+
+def fake_s3_with_keyed_objects():
+    """S3, отдающий разные байты на разные ключи — чтобы видеть, какая картинка в какой позиции."""
+    s3 = fake_s3()
+    s3.get_object = AsyncMock(side_effect=lambda key: f"ref:{key}".encode())
+    return s3
+
+
+class SessionWithFixedRowOrder:
+    """Прокси сессии: строки запроса возвращаются отсортированными по имени персонажа.
+
+    Запрос референсов идёт без ORDER BY, и реальный порядок строк зависит от плана БД
+    (во вставочном порядке они приходят не всегда). Принудительный порядок делает тесты
+    порядка детерминированными: направление выбирается заведомо «неправильным» против текста.
+    """
+
+    def __init__(self, session, *, reverse: bool):
+        self._session = session
+        self._reverse = reverse
+
+    async def execute(self, query):
+        rows = list((await self._session.execute(query)).all())
+        rows.sort(key=lambda row: row[0].name, reverse=self._reverse)
+        return SimpleNamespace(all=lambda: rows)
+
+
+def fixed_order_db(session, *, reverse: bool):
+    """Фабрика сессий с принудительным порядком строк (см. SessionWithFixedRowOrder)."""
+    return lambda: SessionCtx(SessionWithFixedRowOrder(session, reverse=reverse))
+
+
+async def test_refs_follow_mention_order_not_db_order(db_session, test_user):
+    """Порядок референсов — по первому упоминанию в тексте, а не по порядку строк БД (TWI-48)."""
+    petya_id, vasya_id = uuid4(), uuid4()
+    await add_character(db_session, "petya", file_id=petya_id)
+    await add_character(db_session, "vasya", description="рыжий", file_id=vasya_id)
+    s3 = fake_s3_with_keyed_objects()
+    # БД отдаёт по алфавиту: petya, vasya — в тексте наоборот
+    service = make_service(s3=s3, db=fixed_order_db(db_session, reverse=False))
+    channel = make_channel()
+
+    descriptions, references = await service._handle_refs_from_prompt("@vasya кусает за хвост @petya", channel)
+
+    assert [(reference.name, reference.image.decode()) for reference in references] == [
+        ("vasya", f"ref:refs/{vasya_id}.png"),
+        ("petya", f"ref:refs/{petya_id}.png"),
+    ]
+    # petya без описания — его референс всё равно уходит
+    assert list(descriptions) == ["vasya"]
+
+
+async def test_refs_first_mention_wins_over_duplicates_and_case(db_session, test_user):
+    """Считается первое упоминание: повтор и другой регистр не дублируют референс."""
+    vasya_id, petya_id = uuid4(), uuid4()
+    await add_character(db_session, "vasya", file_id=vasya_id)
+    await add_character(db_session, "petya", file_id=petya_id)
+    s3 = fake_s3_with_keyed_objects()
+    # БД отдаёт против алфавита: vasya, petya — в тексте первым petya
+    service = make_service(s3=s3, db=fixed_order_db(db_session, reverse=True))
+    channel = make_channel()
+
+    _, references = await service._handle_refs_from_prompt(
+        "сначала @petya убегает, потом @Vasya догоняет, а @VASYA ликует", channel
+    )
+
+    assert [(reference.name, reference.image.decode()) for reference in references] == [
+        ("petya", f"ref:refs/{petya_id}.png"),
+        ("Vasya", f"ref:refs/{vasya_id}.png"),  # первое написание из текста
+    ]
+    assert s3.get_object.await_count == 2
 
 
 async def test_refs_custom_reference_without_owner_allowed(db_session, test_user):
