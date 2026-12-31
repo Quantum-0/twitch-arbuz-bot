@@ -1,0 +1,28 @@
+{#
+    Сезонное видео-поздравление: общий блок главной (/) и хаба (/panel).
+    Показывается только внутри окна дат data-from … data-to (включительно) — дату
+    проверяет браузер посетителя; вне окна блок удаляется из разметки. Скрыт по
+    умолчанию, чтобы не мигнуть до проверки; адрес плеера — в data-src.
+    Оформление — глобальная карточка section (styles.css), плеер 16:9 на всю ширину.
+#}
+<section id="seasonal-video" data-from="2026-12-31" data-to="2027-01-07" hidden>
+    <h3>Поздравление с Новым годом</h3>
+    <iframe data-src="https://player.twitch.tv/?video=2974138240&parent=bot.quantum0.ru&parent=localhost"
+            title="Поздравление с Новым годом" allowfullscreen
+            style="width: 100%; aspect-ratio: 16 / 9; border: 0; border-radius: 12px;"></iframe>
+</section>
+<script>
+    (function () {
+        // Окно показа: data-from … data-to включительно, по местной дате браузера посетителя.
+        var block = document.getElementById("seasonal-video");
+        var now = new Date();
+        var today = now.getFullYear() + "-" + String(now.getMonth() + 1).padStart(2, "0") + "-" + String(now.getDate()).padStart(2, "0");
+        if (block.dataset.from <= today && today <= block.dataset.to) {
+            var frame = block.querySelector("iframe");
+            frame.src = frame.dataset.src;  // вне окна плеер и не загружается
+            block.hidden = false;
+        } else {
+            block.remove();
+        }
+    })();
+</script>
