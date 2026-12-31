@@ -204,9 +204,16 @@
         <hr class="tg-divider">
 
         <!-- ── Раздел: Клипы и яркие моменты ── -->
-        {% if tg_clips_beta %}
+        <!-- Платная функция по подписке Boosty (docs/clips.md): без флага «Подписан» раздел виден всем,
+             но серый — управление выключено, остаются отключение чата и история загрузки. -->
         <h4>Клипы и яркие моменты</h4>
-        <div class="tg-section-block">
+        {% if not tg_clips_enabled %}
+        <div class="tg-section-lock">
+            {% include "boosty_subscription_badge.html" %}
+            <p class="tg-section-lock-note">потому что требует дополнительные расходы на сервер. будьте котиками, поддержите разработку ^-^</p>
+        </div>
+        {% endif %}
+        <div class="tg-section-block" id="tg-clips-block"{% if not tg_clips_enabled %} data-locked{% endif %}>
             <!-- TODO: чекбоксы «клипы» и «яркие моменты» — что именно отправлять
                  (можно выбрать только что-то одно; сейчас отправляется всё). -->
             <div class="toggle-label">
@@ -220,7 +227,7 @@
             </div>
             <div class="toggle-label">
                 <span>Включить автозагрузку клипов и ярких моментов</span>
-                <q0ui-switch id="tg-clips-toggle"></q0ui-switch>
+                <q0ui-switch id="tg-clips-toggle"{% if not tg_clips_enabled %} disabled{% endif %}></q0ui-switch>
             </div>
             <!-- Способ отправки и формат — в один ряд, каждый на половине ширины (на узких — столбцом);
                  подсказки к ним — одной строкой под рядом, чтобы панели были одной высоты. -->
@@ -230,11 +237,11 @@
                     <div class="overlay-radio-panel">
                         <fieldset class="overlay-radio-options">
                             <label class="overlay-radio-option">
-                                <input type="radio" name="tg-clips-delivery" value="video">
+                                <input type="radio" name="tg-clips-delivery" value="video"{% if not tg_clips_enabled %} disabled{% endif %}>
                                 Загружать видео клипа
                             </label>
                             <label class="overlay-radio-option">
-                                <input type="radio" name="tg-clips-delivery" value="link">
+                                <input type="radio" name="tg-clips-delivery" value="link"{% if not tg_clips_enabled %} disabled{% endif %}>
                                 Отправлять ссылку на клип
                             </label>
                         </fieldset>
@@ -245,11 +252,11 @@
                     <div class="overlay-radio-panel">
                         <fieldset class="overlay-radio-options">
                             <label class="overlay-radio-option">
-                                <input type="radio" name="tg-clips-orientation" value="portrait">
+                                <input type="radio" name="tg-clips-orientation" value="portrait"{% if not tg_clips_enabled %} disabled{% endif %}>
                                 Вертикальный
                             </label>
                             <label class="overlay-radio-option">
-                                <input type="radio" name="tg-clips-orientation" value="landscape">
+                                <input type="radio" name="tg-clips-orientation" value="landscape"{% if not tg_clips_enabled %} disabled{% endif %}>
                                 Горизонтальный
                             </label>
                         </fieldset>
@@ -278,7 +285,6 @@
             </div>
         </div>
         <hr class="tg-divider">
-        {% endif %}
 
         <!-- ── Раздел: Стикеры ── -->
         <h4>Стикеры</h4>

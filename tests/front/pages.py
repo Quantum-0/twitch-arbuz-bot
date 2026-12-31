@@ -193,7 +193,9 @@ def _panel(base_url: str) -> dict[str, Any]:
             "currency_overridden": False,
         },
         "slovotron_secret": "mock-secret",
-        "tg_clips_beta": True,
+        # Автозагрузка клипов — платная функция (pages._tg_clips_context): мок-пользователь — подписчик,
+        # раздел клипов в /panel/telegram рабочий; закрытый раздел — страница /panel/telegram-locked.
+        "tg_clips_enabled": True,
         "telegram_login_enabled": True,
         # Riot Games: закрытая бета, аккаунт привязан (категория команд разблокирована)
         "riot_beta": True,
@@ -219,6 +221,16 @@ def _panel_star_images(*, subscribed: bool, image_ids: list[str]) -> Callable[[s
             "star_images_enabled": subscribed,
             "star_images": image_ids,
         }
+
+    return context
+
+
+def _panel_telegram(*, clips_enabled: bool) -> Callable[[str], dict[str, Any]]:
+    """/panel/telegram с рабочим разделом клипов (подписчик Boosty) и закрытым — серым, с предложением
+    подписки (docs/clips.md): флаг «Подписан» приходит из pages._tg_clips_context."""
+
+    def context(base_url: str) -> dict[str, Any]:
+        return {**_panel(base_url), "tg_clips_enabled": clips_enabled}
 
     return context
 
@@ -304,6 +316,16 @@ def _ai_stickers(base_url: str) -> dict[str, Any]:
 
 def _user_only(base_url: str) -> dict[str, Any]:
     return {"request": MockRequest(base_url), "user": make_user()}
+
+
+def _clips_history(*, clips_enabled: bool) -> Callable[[str], dict[str, Any]]:
+    """/clips-history открыт всем авторизованным; без флага «Подписан» над таблицей — пометка
+    о подписке (routers/web/pages.py:clips_history_page)."""
+
+    def context(base_url: str) -> dict[str, Any]:
+        return {**_user_only(base_url), "tg_clips_enabled": clips_enabled}
+
+    return context
 
 
 def _overlay_water(base_url: str) -> dict[str, Any]:
@@ -533,6 +555,9 @@ PAGES: tuple[PageSpec, ...] = (
     PageSpec("/panel/chatbot", "panel/chatbot.html", _panel),
     PageSpec("/panel/memealerts", "panel/memealerts.html", _panel),
     PageSpec("/panel/telegram", "panel/telegram.html", _panel),
+    # Раздел клипов — платная функция по подписке Boosty (docs/clips.md): без флага «Подписан»
+    # раздел серый, управление выключено, сверху предложение подписки.
+    PageSpec("/panel/telegram-locked", "panel/telegram.html", _panel_telegram(clips_enabled=False)),
     PageSpec("/panel/overlays", "panel/overlays.html", _panel),
     # Свои картинки «Звёздочки» (docs/overlays.md): бустер с тремя картинками (последняя — «гифка»)
     # и бустер после окончания подписки — картинки только удалить.
@@ -571,7 +596,9 @@ PAGES: tuple[PageSpec, ...] = (
     PageSpec("/stats", "stats.html", _user_only),
     PageSpec("/flowviz", "flowviz.html", _user_only),
     PageSpec("/balance-history", "balance_history.html", _user_only),
-    PageSpec("/clips-history", "clips_history.html", _user_only),
+    # История загрузки клипов: подписчику — без пометки, остальным — с предложением подписки.
+    PageSpec("/clips-history", "clips_history.html", _clips_history(clips_enabled=True)),
+    PageSpec("/clips-history-locked", "clips_history.html", _clips_history(clips_enabled=False)),
     PageSpec("/bans", "bans.html", _user_only),
     PageSpec("/admin", "admin.html", _admin),
     # Реестр бустеров Boosty (docs/boosty.md): каркас, данные — из /api/admin/boosters.
@@ -618,6 +645,15 @@ PAGE_MARKERS: dict[str, tuple[str, ...]] = {
         "tg-clips-history-link",
         "tg-stream-test-row",
         "tg-clips-test-row",
+    ),
+    "/panel/telegram-locked": (
+        'id="tg-clips-block" data-locked>',
+        "функционал доступен при подписке на бусти",
+        "потому что требует дополнительные расходы на сервер. будьте котиками, поддержите разработку ^-^",
+        "tg-clips-toggle",
+        "tg-clips-history-link",
+        "tg-clips-connect-btns",
+        "tg-stickers-toggle",
     ),
     "/panel/overlays": (
         "overlay-card",
@@ -673,6 +709,12 @@ PAGE_MARKERS: dict[str, tuple[str, ...]] = {
     "/flowviz": ("flowviz-stage", "flowviz.js", "карта потоков"),
     "/balance-history": ("balance-current-banner", "balance_history.js"),
     "/clips-history": ("clipsTable", "clips_history.js"),
+    "/clips-history-locked": (
+        "clipsTable",
+        "clips_history.js",
+        "boosty-lock-badge",
+        "функционал доступен при подписке на бусти",
+    ),
     "/bans": ("user-suggest.js",),
     "/admin": (
         # карточка ключа Riot

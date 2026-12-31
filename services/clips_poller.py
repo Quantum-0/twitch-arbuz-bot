@@ -1,7 +1,10 @@
 """Сервис пуллинга клипов и ярких моментов Twitch и доставки их в Telegram.
 
 APScheduler-джоба: раз в 5 минут обходит пользователей, у которых включена
-автозагрузка (``clips_enabled`` и ``clips_chat_id``). Спека — docs/clips.md.
+автозагрузка (``clips_enabled`` и ``clips_chat_id``) и действует подписка Boosty
+(флаг «Подписан» реестра бустеров, docs/boosty.md — автозагрузка платная).
+Спека — docs/clips.md. Настройки при снятии флага не трогаются: пуллер просто
+перестаёт выбирать пользователя, недоставленные строки закрывает ``_expire_overdue``.
 
 Алгоритм за опрос:
 1. Строки журнала, не доставленные за 7 суток, закрываются как ``failed`` —
@@ -46,6 +49,7 @@ from config import settings
 from database.models import ClipDelivery, TelegramSettings, User
 from schemas.enums import ClipDeliveryKind
 from schemas.telegram import InlineButton, SendMessageRequest, SendVideoRequest
+from services.boosty import subscriber_exists
 from services.clips_enrich import ClipsMetaResolver
 from services.clips_ledger import ClipsLedgerService, request_id_for, utcnow
 from services.clips_messages import ClipPost, post_for_row
@@ -137,6 +141,8 @@ class ClipsPollerService:
                     TelegramSettings.clips_enabled.is_(True),
                     TelegramSettings.clips_chat_id.is_not(None),
                     User._access_token.is_not(None),
+                    # Платная функция: без действующей подписки настройки не трогаем, но не опрашиваем.
+                    subscriber_exists(),
                 )
             )
             users: list[User] = (await db.execute(q)).scalars().all()

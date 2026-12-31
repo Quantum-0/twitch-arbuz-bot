@@ -1,15 +1,30 @@
 # ruff: noqa: S101
 
-"""Тесты истории загрузки клипов: страница /clips-history + API /api/user/telegram/clips."""
+"""Тесты истории загрузки клипов: страница /clips-history + API /api/user/telegram/clips.
+
+История открыта любому авторизованному (подписка Boosty не проверяется): она остаётся и после
+окончания подписки. Автозагрузка клипов — платная функция, поэтому без флага «Подписан»
+(docs/boosty.md) страница показывает пометку о подписке, а записи не пополняются."""
 
 from datetime import UTC, datetime, timedelta
 
-from database.models import ClipDelivery, User
-from utils.telegram import TG_CLIPS_BETA_USERS
+import pytest
+
+from config import settings
+from database.models import BoostySupporter, ClipDelivery, User
+from routers.web import pages as pages_routes
+from tests.unit.fixtures.client_fixtures import become_subscriber, boosty_over_test_db
 
 # Шаблон превью Twitch — размеры (%{width}x%{height}) подставляет API:
 # clip → 260x147, highlight → 320x180 (routers/api/user/telegram.py::_THUMBNAIL_SIZES).
 THUMB_TEMPLATE = "https://static-cdn.jtvnw.net/previews-ttv/live_test-440x248-preview-%{width}x%{height}.jpg"
+
+
+@pytest.fixture(autouse=True)
+def boosty(db_session):  # noqa: ARG001
+    """Страница решает по флагу «Подписан», показывать ли пометку: настоящий сервис поверх тестовой базы."""
+    with boosty_over_test_db(db_session, pages_routes.clips_history_page):
+        yield
 
 
 async def _add_clip(
@@ -47,22 +62,24 @@ async def test_clips_history_page_requires_auth(client, session_override):  # no
     assert resp.status_code in (302, 307)
 
 
-async def test_clips_history_page_renders_for_beta_user(client, user_auth_mock, test_user, db_session):  # noqa: ARG001
-    test_user.login_name = "quantum075"
-    await db_session.commit()
-    # UPDATE строки users экспайрит computed-колонку balance — base.html читает
-    # её синхронно (готча из AGENTS.md), перепрогреваем как в test_user.
-    await db_session.refresh(test_user, attribute_names=["balance"])
+async def test_clips_history_page_open_without_subscription(client, user_auth_mock, test_user):  # noqa: ARG001
+    """Раньше не-бета получал 404; теперь страница есть у всех — с пометкой, почему записи не появляются."""
     resp = await client.get("/clips-history")
     assert resp.status_code == 200
     assert "История загрузки клипов" in resp.text
     assert "/static/js/clips_history.js" in resp.text
+    assert "функционал доступен при подписке на бусти" in resp.text
+    assert f'class="boosty-lock-badge" href="{settings.boosty.subscribe_url}"' in resp.text
+    assert 'target="_blank" rel="noopener"' in resp.text
 
 
-async def test_clips_history_page_404_for_non_beta(client, user_auth_mock, test_user):  # noqa: ARG001
-    assert test_user.login_name not in TG_CLIPS_BETA_USERS
-    resp = await client.get("/clips-history", follow_redirects=False)
-    assert resp.status_code == 404
+async def test_clips_history_page_for_subscriber_has_no_note(client, user_auth_mock, db_session, test_user):  # noqa: ARG001
+    await become_subscriber(db_session, test_user)
+    resp = await client.get("/clips-history")
+    assert resp.status_code == 200
+    assert "История загрузки клипов" in resp.text
+    assert "функционал доступен при подписке на бусти" not in resp.text
+    assert "boosty-lock-badge" not in resp.text
 
 
 # ----------------------------------------------------------------------
@@ -70,17 +87,27 @@ async def test_clips_history_page_404_for_non_beta(client, user_auth_mock, test_
 # ----------------------------------------------------------------------
 
 
-async def test_clips_api_403_for_non_beta(client, user_auth_mock, test_user, db_session):  # noqa: ARG001
-    test_user.login_name = "not_in_beta"
-    await db_session.commit()
+async def test_clips_api_open_without_subscription(client, user_auth_mock, test_user, db_session):  # noqa: ARG001
+    """Раньше не-бета получал 403; теперь — пустая история."""
     resp = await client.get("/api/user/telegram/clips")
-    assert resp.status_code == 403
+    assert resp.status_code == 200
+    assert resp.json() == {"items": [], "next_cursor": None}
+
+
+async def test_clips_api_shows_rows_of_lapsed_subscriber(client, user_auth_mock, db_session, test_user):  # noqa: ARG001
+    """Подписка была и закончилась: прежние записи видны, новые не появляются (пуллер не опрашивает)."""
+    db_session.add(BoostySupporter(user_id=test_user.id, is_subscribed=False))
+    clip = await _add_clip(db_session, test_user.id, "clipOld")
+
+    resp = await client.get("/api/user/telegram/clips")
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert [item["id"] for item in body["items"]] == [clip.id]
+    assert body["next_cursor"] is None
 
 
 async def test_clips_api_pagination_and_isolation(client, user_auth_mock, test_user, db_session):  # noqa: ARG001
-    test_user.login_name = "quantum075"
-    await db_session.commit()
-
     other = User(
         twitch_id="999999",
         login_name="other_streamer",
@@ -109,18 +136,7 @@ async def test_clips_api_pagination_and_isolation(client, user_auth_mock, test_u
     assert page2["next_cursor"] is None
 
 
-async def test_clips_api_empty_list(client, user_auth_mock, test_user, db_session):  # noqa: ARG001
-    test_user.login_name = "quantum075"
-    await db_session.commit()
-    resp = await client.get("/api/user/telegram/clips")
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data == {"items": [], "next_cursor": None}
-
-
 async def test_clips_api_substitutes_thumbnail_sizes(client, user_auth_mock, test_user, db_session):  # noqa: ARG001
-    test_user.login_name = "quantum075"
-    await db_session.commit()
     await _add_clip(db_session, test_user.id, "clipThumb", thumbnail_url=THUMB_TEMPLATE)
     await _add_clip(
         db_session,
@@ -158,8 +174,6 @@ async def test_clips_api_substitutes_thumbnail_sizes(client, user_auth_mock, tes
 
 
 async def test_clips_api_returns_delivery_details(client, user_auth_mock, test_user, db_session):  # noqa: ARG001
-    test_user.login_name = "quantum075"
-    await db_session.commit()
     await _add_clip(
         db_session,
         test_user.id,

@@ -43,7 +43,6 @@ from utils.misc import get_users_count
 from utils.overlay_secret import ensure_overlay_secret
 from utils.reference_moderation import MIN_REFERENCE_FOLLOWERS, ensure_reference_moderator, is_reference_admin
 from utils.streamers import is_overlay_used_recently
-from utils.telegram import TG_CLIPS_BETA_USERS
 from utils.template_globals import register_template_globals
 from utils.tts import get_tts_settings
 from utils.water_overlay import is_water_enabled
@@ -173,8 +172,6 @@ async def _panel_context(request: Request, db: AsyncSession, user: User) -> dict
             ),
         },
         "slovotron_secret": overlay_secret,
-        # Поэтапный rollout Telegram-интеграции: клипы пока только бета-тестерам.
-        "tg_clips_beta": user.login_name in TG_CLIPS_BETA_USERS,
         # Riot Games (docs/riot.md): раздел скрыт вне закрытой беты; команды
         # заблокированы, пока не привязан аккаунт.
         "riot_beta": RiotIntegrationService.in_beta(user.login_name),
@@ -334,6 +331,12 @@ async def _star_images_context(boosty: BoostyService, star_images: StarImageServ
     }
 
 
+async def _tg_clips_context(boosty: BoostyService, user: User) -> dict[str, Any]:
+    """Автозагрузка клипов в /panel/telegram (docs/clips.md) — платная функция по флагу
+    «Подписан» (docs/boosty.md): без него раздел рендерится серым с предложением подписки."""
+    return {"tg_clips_enabled": await boosty.is_subscribed(user.id)}
+
+
 @router.get(
     "/panel/{section}",
     response_class=HTMLResponse,
@@ -361,6 +364,8 @@ async def control_panel_section(
     context.update(await _water_context(cache, user))
     if section == "overlays":
         context.update(await _star_images_context(boosty, star_images, user))
+    if section == "telegram":
+        context.update(await _tg_clips_context(boosty, user))
     return templates.TemplateResponse(f"panel/{section}.html", context)
 
 
@@ -1076,24 +1081,27 @@ async def balance_history_page(
 
 
 @router.get("/clips-history", response_class=HTMLResponse)
+@inject
 async def clips_history_page(
     request: Request,
+    boosty: Annotated[BoostyService, Depends(Provide[Container.boosty])],
     user: Annotated[User | None, Security(user_auth_optional)],
 ):
     """История загрузки клипов в Telegram (переход с раздела Telegram в панели).
 
-    Автозагрузка клипов — закрытая бета: не-бета-пользователю страница не существует (404),
-    аноним — на главную (вход через Twitch), как у остальных страниц «только для авторизованных».
+    Открыта любому авторизованному — без проверки подписки: кто перестал быть подписчиком,
+    видит прежние записи. Без действующей подписки над таблицей — пометка, что новые
+    появляются только у подписчиков Boosty. Аноним — на главную (вход через Twitch),
+    как у остальных страниц «только для авторизованных».
     """
     if not user:
         return RedirectResponse("/")
-    if user.login_name not in TG_CLIPS_BETA_USERS:
-        raise HTTPException(status_code=404)
     return templates.TemplateResponse(
         "clips_history.html",
         {
             "request": request,
             "user": user,
+            "tg_clips_enabled": await boosty.is_subscribed(user.id),
         },
     )
 
@@ -1441,7 +1449,9 @@ async def roadmap_page(
                     "Тестовые события в Telegram: вид сообщений о начале и окончании стрима и клипов "
                     "можно проверить прямо из панели. "
                     "Звёздочка: фигуры на выбор (звёздочка, шарик, сердечко) и свои картинки "
-                    "с гифками для бустеров Boosty, фигуры качаются вместе с ниточкой. ",
+                    "с гифками для бустеров Boosty, фигуры качаются вместе с ниточкой. "
+                    "Автозагрузка клипов и ярких моментов в Telegram стала платной функцией по подписке "
+                    "Boosty, история загрузки остаётся у всех.",
                 },
             ],
             "todos": [

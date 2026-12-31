@@ -1,4 +1,9 @@
-"""API-роутер для Telegram-интеграции: настройки, deep-link, история клипов, тестовые события."""
+"""API-роутер для Telegram-интеграции: настройки, deep-link, история клипов, тестовые события.
+
+Автозагрузка клипов — платная функция по флагу «Подписан» реестра бустеров (docs/boosty.md,
+docs/clips.md): включение, подключение clips-чата и тестовый клип без подписки — 403.
+История загрузки и отключение чата открыты всем авторизованным.
+"""
 
 import logging
 from typing import Annotated
@@ -26,6 +31,7 @@ from schemas.telegram import (
     TestEventStateSchema,
     TestEventStatesSchema,
 )
+from services.boosty import BoostyService
 from services.cache import Cache
 from services.clips_messages import thumbnail_url
 from services.clips_poller import ClipsPollerService
@@ -42,7 +48,7 @@ from services.telegram_test_events import (
     read_state,
 )
 from twitch.client.twitch import Twitch
-from utils.telegram import TG_CLIPS_BETA_USERS, ensure_telegram_settings, get_telegram_settings
+from utils.telegram import ensure_telegram_settings, get_telegram_settings
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +56,14 @@ router = APIRouter(prefix="/telegram", tags=["Telegram"])
 
 # Размеры превью для истории (шаблон Twitch требует подстановки): 16:9 под ячейку 120×68.
 _THUMBNAIL_SIZES = {ClipDeliveryKind.CLIP: (260, 147), ClipDeliveryKind.HIGHLIGHT: (320, 180)}
+
+
+def _clips_subscription_required() -> JSONResponse:
+    """Отказ платной функции без действующей подписки Boosty (флаг «Подписан»)."""
+    return JSONResponse(
+        {"title": "Недоступно", "message": "Автозагрузка клипов доступна по подписке на Boosty"},
+        403,
+    )
 
 
 # Поля-списки кнопок и то, как они названы в тексте ошибки 400: списки приходят в одном
@@ -122,12 +136,15 @@ async def get_telegram_settings_endpoint(
 async def update_telegram_settings(
     db: Annotated[AsyncSession, Depends(get_db)],
     twitch: Annotated[Twitch, Depends(Provide[Container.twitch])],
+    boosty: Annotated[BoostyService, Depends(Provide[Container.boosty])],
     data: TelegramSettingsUpdateSchema,
     user: Annotated[User, Security(user_auth)],
 ) -> JSONResponse:
     """Обновить настройки Telegram-интеграции (частично).
 
     Автоматически создаёт строку TelegramSettings, если её ещё нет (lazy creation).
+    Включение ``clips_enabled`` — платная функция: без флага «Подписан» — 403, и ничего
+    из запроса не сохраняется.
     При включении ``stream_notification_enabled``:
     - Если stream-чат уже подключён — сразу создаёт EventSub-подписки. При ошибке
       создания откатывает тогл и возвращает ошибку (чтобы юзер видел реальное состояние).
@@ -140,14 +157,11 @@ async def update_telegram_settings(
     """
     if (error := _prepare_button_lists(data)) is not None:
         return JSONResponse({"title": "Ошибка", "message": error}, 400)
+    # Автозагрузка клипов — по подписке Boosty (docs/clips.md); проверка до любых записей.
+    if data.clips_enabled is True and not await boosty.is_subscribed(user.id):
+        return _clips_subscription_required()
 
     tg = await ensure_telegram_settings(db, user)
-    # Автозагрузка клипов — поэтапный rollout, пока только бета-тестерам.
-    if data.clips_enabled is True and user.login_name not in TG_CLIPS_BETA_USERS:
-        return JSONResponse(
-            {"title": "Недоступно", "message": "Автозагрузка клипов пока доступна не всем. Следите за новостями!"},
-            403,
-        )
     old_stream_enabled = tg.stream_notification_enabled
     for field in data.model_fields_set:
         value = getattr(data, field)
@@ -202,13 +216,9 @@ async def list_clip_deliveries(
     """История загрузки клипов и ярких моментов в Telegram (новее → старше).
 
     Курсорная пагинация по ``id``: ``next_cursor`` — id последней строки страницы,
-    передаётся в ``before_id``. Автозагрузка клипов — бета, история тоже.
+    передаётся в ``before_id``. Открыта любому авторизованному — подписка не проверяется:
+    история остаётся и после её окончания.
     """
-    if user.login_name not in TG_CLIPS_BETA_USERS:
-        return JSONResponse(
-            {"title": "Недоступно", "message": "Автозагрузка клипов пока доступна не всем. Следите за новостями!"},
-            403,
-        )
     stmt = sa.select(ClipDelivery).where(ClipDelivery.user_id == user.id)
     if before_id is not None:
         stmt = stmt.where(ClipDelivery.id < before_id)
@@ -270,13 +280,14 @@ def _test_event_sent_message(kind: TestEventKind, tg: TelegramSettings) -> str:
 @inject
 async def get_test_event_states(
     cache: Annotated[Cache, Depends(Provide[Container.cache])],
+    boosty: Annotated[BoostyService, Depends(Provide[Container.boosty])],
     user: Annotated[User, Security(user_auth)],
 ) -> TestEventStatesSchema | JSONResponse:
     """Состояния тестовых событий — строка статуса под кнопками «Проверить в Telegram»."""
-    clips_allowed = user.login_name in TG_CLIPS_BETA_USERS
+    clips_allowed = await boosty.is_subscribed(user.id)
 
     async def state(kind: TestEventKind) -> TestEventStateSchema:
-        # Состояние клипа — только бета: остальным и кнопки нет.
+        # Состояние клипа — только подписчикам (платная функция): остальным и кнопки нет.
         if kind is TestEventKind.CLIP and not clips_allowed:
             return TestEventStateSchema(status="none")
         stored = await read_state(cache, user.id, kind)
@@ -296,20 +307,19 @@ async def send_test_event(
     cache: Annotated[Cache, Depends(Provide[Container.cache])],
     stream_notifications: Annotated[StreamNotificationsService, Depends(Provide[Container.stream_notifications])],
     clips_poller: Annotated[ClipsPollerService, Depends(Provide[Container.clips_poller])],
+    boosty: Annotated[BoostyService, Depends(Provide[Container.boosty])],
     user: Annotated[User, Security(user_auth)],
 ) -> JSONResponse:
     """Отправить тестовое событие в чат стримера (кнопки «Проверить в Telegram»).
 
     Событие проходит настоящий пайплайн уведомлений, но ничего не меняет в БД и не
     трогает планировщик: результат доставки панель читает из ``GET /test_event``.
-    Достаточно привязанного чата — мастер-тумблер включать не нужно; клип — только бета.
+    Достаточно привязанного чата — мастер-тумблер включать не нужно; тестовый клип —
+    только подписчикам Boosty (платная функция, как автозагрузка).
     Лимит — ``TEST_RATE_LIMIT`` в минуту на вид события.
     """
-    if kind is TestEventKind.CLIP and user.login_name not in TG_CLIPS_BETA_USERS:
-        return JSONResponse(
-            {"title": "Недоступно", "message": "Автозагрузка клипов пока доступна не всем. Следите за новостями!"},
-            403,
-        )
+    if kind is TestEventKind.CLIP and not await boosty.is_subscribed(user.id):
+        return _clips_subscription_required()
 
     tg = get_telegram_settings(user)
     chat_field, chat_label = _TEST_EVENT_CHATS[kind]
@@ -338,8 +348,10 @@ async def send_test_event(
 
 
 @router.post("/connect")
+@inject
 async def generate_connect_link(
     data: TelegramConnectSchema,
+    boosty: Annotated[BoostyService, Depends(Provide[Container.boosty])],
     user: Annotated[User, Security(user_auth)],  # noqa: B008
 ) -> JSONResponse:
     """Сгенерировать deep-link для подключения Telegram-чата.
@@ -347,13 +359,10 @@ async def generate_connect_link(
     Вызывает TG-микросервис ``POST /api/connect`` для создания pending-подключения
     и получения ``short_id``. Возвращает URL ``https://t.me/<bot>?start=<short_id>``.
     ``short_id`` (8 hex chars) укладывается в лимит Telegram 64 байта для ``?start=``.
+    Подключение clips-чата — платная функция (подписка Boosty): без неё — 403.
     """
-    # Автозагрузка клипов — поэтапный rollout, пока только бета-тестерам.
-    if data.scope == "clips" and user.login_name not in TG_CLIPS_BETA_USERS:
-        return JSONResponse(
-            {"title": "Недоступно", "message": "Автозагрузка клипов пока доступна не всем. Следите за новостями!"},
-            403,
-        )
+    if data.scope == "clips" and not await boosty.is_subscribed(user.id):
+        return _clips_subscription_required()
     try:
         async with httpx.AsyncClient() as client:
             response = await client.post(

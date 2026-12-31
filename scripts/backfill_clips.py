@@ -30,6 +30,7 @@ from sqlalchemy.orm import joinedload
 from database.database import AsyncSessionLocal
 from database.models import TelegramSettings, User
 from schemas.enums import ClipDeliveryKind
+from services.boosty import subscriber_exists
 from services.clips_enrich import ClipsMetaResolver
 from services.clips_ledger import ClipsLedgerService
 from services.clips_poller import ClipsPollerService
@@ -65,7 +66,8 @@ def window_items(
 
 
 async def select_users(logins: list[str] | None) -> list[User]:
-    """Пользователи с включённой рассылкой клипов (как у поллера); при указании — только данные логины."""
+    """Пользователи, кого опрашивал бы поллер (включённые клипы, чат, токен, подписка Boosty);
+    при указании — только данные логины. Без подписки строки журнала поллер не доставит."""
     q = (
         sa.select(User)
         .options(joinedload(User.telegram))
@@ -74,6 +76,7 @@ async def select_users(logins: list[str] | None) -> list[User]:
             TelegramSettings.clips_enabled.is_(True),
             TelegramSettings.clips_chat_id.is_not(None),
             User._access_token.is_not(None),
+            subscriber_exists(),
         )
     )
     if logins:
@@ -176,7 +179,7 @@ async def run(args: argparse.Namespace) -> int:
         found = {user.login_name for user in users}
         missing = [login for login in args.logins if login not in found]
         if missing:
-            print(f"Не найдены (нет включённой рассылки клипов или токена): {', '.join(missing)}")
+            print(f"Не найдены (нет подписки Boosty, включённой рассылки клипов или токена): {', '.join(missing)}")
     if not users:
         print("Подходящих пользователей нет — нечего записывать.")
         return 0
@@ -227,7 +230,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--to", dest="to_dt", type=parse_dt, default=None, help="конец окна (по умолчанию — сейчас)")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--login", nargs="+", metavar="LOGIN", help="логины Twitch через пробел")
-    group.add_argument("--all", dest="all_users", action="store_true", help="все юзеры с включённой рассылкой клипов")
+    group.add_argument(
+        "--all",
+        dest="all_users",
+        action="store_true",
+        help="все юзеры с подпиской Boosty и включённой рассылкой клипов",
+    )
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--include-highlights", action="store_true", help="клипы и яркие моменты за окно")
     scope.add_argument("--only-highlights", action="store_true", help="только яркие моменты за окно")

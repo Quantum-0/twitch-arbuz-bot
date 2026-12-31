@@ -8,6 +8,7 @@
 
 from playwright.async_api import Page, Route
 
+from config import settings
 from tests.front.api_mocks import CLIPS_HISTORY
 from tests.front.helpers import APICall, expect_console_error, mock_api
 
@@ -178,3 +179,32 @@ async def test_next_page_failure_keeps_rows_and_offers_retry(front_page: Page, f
         "document.querySelectorAll('#clipsTableBody tr').length === 8 && document.getElementById('clipsError').hidden",
         timeout=10_000,
     )
+
+
+async def test_subscribe_note_only_without_subscription(front_page: Page, front_server_url: str) -> None:
+    """История открыта всем авторизованным; без флага «Подписан» над таблицей — то же предложение
+    подписки, что в панели (иначе непонятно, почему записи не появляются). Подписчику пометки нет."""
+    page = front_page
+    calls = await _open(
+        page,
+        front_server_url,
+        "/clips-history-locked",
+        {("GET", CLIPS_API): (200, {"items": [], "next_cursor": None})},
+    )
+
+    badge = page.locator("a.boosty-lock-badge")
+    assert await badge.is_visible()
+    assert (await badge.text_content() or "").strip() == "функционал доступен при подписке на бусти"
+    assert await badge.get_attribute("href") == settings.boosty.subscribe_url
+    assert await badge.get_attribute("target") == "_blank"
+    # Над таблицей: бейдж кончается раньше, чем начинается легенда статусов.
+    assert await badge.evaluate(
+        "el => el.getBoundingClientRect().bottom <= document.querySelector('.clips-legend').getBoundingClientRect().top"
+    )
+    # Пометка истории не мешает: пустая — с пустым состоянием, API вызван один раз.
+    assert [c.path for c in calls] == [CLIPS_API]
+    assert await page.locator("#clipsEmpty").is_visible()
+
+    await _open(page, front_server_url, "/clips-history")
+    assert await page.locator("a.boosty-lock-badge").count() == 0
+    assert await page.locator("#clipsTableBody tr").count() == len(CLIPS_HISTORY["items"])

@@ -9,8 +9,11 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from database.models import BoostySupporter, TelegramSettings, User
 from schemas.enums import ClipDeliveryStatus
 from schemas.telegram import SendMessageRequest, SendVideoRequest
 from services.clips_poller import _CURSOR_LAG, _FIRST_RUN_LOOKBACK, ClipsPollerService, TwitchClipsError
@@ -22,6 +25,7 @@ from services.telegram_test_events import (
     TestEventError,
 )
 from services.twitch_token_service import TwitchTokenExpiredError
+from tests.unit.test_pants_service import add_site_user
 
 NOW = datetime(2026, 12, 17, 12, 0, 0)
 CLIP_URL = "https://clips.twitch.tv/CleverClip"
@@ -604,6 +608,60 @@ async def test_periodic_poll_survives_expiry_error() -> None:
     service = build_service(ledger=BrokenLedger(), session=NoUsersSession())
 
     await service.run_periodic_poll()  # ошибка закрытия сроков не роняет джобу
+
+
+# ── Кого опрашивает джоба ────────────────────────────────────────────────────
+
+# Логин → флаг «Подписан» в реестре бустеров (None — строки реестра нет). У всех включены
+# клипы и подключён чат, кроме ``clips_idle`` (подписчик, выключивший автозагрузку).
+_SELECTION_CASES: dict[str, bool | None] = {
+    "clips_subscriber": True,
+    "clips_lapsed": False,
+    "clips_no_row": None,
+    "clips_idle": True,
+}
+
+
+class TestPeriodicPollSelection:
+    """Выборка джобы — на настоящем SQL: ``clips_enabled`` + чат + Twitch-токен + действующая подписка
+    Boosty (флаг «Подписан», docs/clips.md). Без условия подписки автозагрузка продолжалась бы у того,
+    кто включил клипы, пока функция была бесплатной."""
+
+    async def test_only_subscribers_with_enabled_clips_are_polled(self, test_engine, monkeypatch: pytest.MonkeyPatch):
+        def factory() -> AsyncSession:
+            return AsyncSession(bind=test_engine, expire_on_commit=False)
+
+        service = object.__new__(ClipsPollerService)
+        service._db_session_factory = factory
+        service._ledger = FakeLedger()
+        polled: list[str] = []
+
+        async def poll_user(user: User) -> None:
+            polled.append(user.login_name)
+
+        monkeypatch.setattr(service, "_poll_user", poll_user)
+
+        # Пользователи — в подтверждённой транзакции: джоба открывает собственные соединения.
+        async with factory() as setup:
+            for index, (login, subscribed) in enumerate(_SELECTION_CASES.items(), start=1):
+                await add_site_user(setup, 99009900 + index, login)
+                user_id = await setup.scalar(sa.select(User.id).where(User.login_name == login))
+                setup.add(
+                    TelegramSettings(user_id=user_id, clips_enabled=login != "clips_idle", clips_chat_id="-100500")
+                )
+                if subscribed is not None:
+                    setup.add(BoostySupporter(user_id=user_id, is_subscribed=subscribed))
+            await setup.commit()
+
+        try:
+            await service.run_periodic_poll()
+        finally:
+            async with factory() as cleanup:
+                await cleanup.execute(sa.delete(User).where(User.login_name.in_(_SELECTION_CASES)))
+                await cleanup.commit()
+
+        assert polled == ["clips_subscriber"]
+        assert len(service._ledger.expire_calls) == 1  # срок закрывается всем, независимо от подписки
 
 
 # ── Тестовый клип из панели (services/telegram_test_events.py) ────────────

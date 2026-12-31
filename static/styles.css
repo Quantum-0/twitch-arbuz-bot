@@ -502,6 +502,39 @@ section h3 {
     box-shadow: 0 0 0 2px rgba(255,255,255,0.10), 0 0 12px rgba(255,255,255,0.05);
 }
 
+/* Раздел без подписки Boosty (автозагрузка клипов, docs/clips.md; признак — data-locked на блоке):
+   серый и некликабельный, как
+   .toggle-label.disabled. Что остаётся доступным без подписки — отключение чата и ссылка на
+   историю — получает pointer-events обратно. Пометка о подписке стоит над блоком, вне затемнения. */
+.tg-section-block[data-locked] {
+    opacity: 0.5;
+    pointer-events: none;
+}
+/* Компонент затемняет выключенный тумблер сам — внутри серого блока иначе было бы дважды (≈25%). */
+.tg-section-block[data-locked] q0ui-switch {
+    opacity: 1;
+}
+.tg-section-block[data-locked]:hover {
+    box-shadow: none;
+}
+.tg-section-block[data-locked] .btn-danger,
+.tg-section-block[data-locked] .balance-history-link {
+    pointer-events: auto;
+}
+.tg-section-lock {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    margin-top: 12px;
+}
+.tg-section-lock-note {
+    margin: 0;
+    color: var(--color-text-muted);
+    font-size: 0.85em;
+    text-align: center;
+}
+
 .tg-divider {
     border: none;
     border-top: 1px solid var(--color-border);
@@ -2693,6 +2726,23 @@ section h3 {
    и `a:visited`, правило объявлено ниже них — побеждает. */
 a.boosty-link, a.boosty-link:visited { color: var(--color-boosty-text); }
 a.boosty-link:hover { text-decoration: underline; }
+/* a.boosty-lock-badge — бейдж-ссылка над платной функцией, закрытой без подписки
+   («функционал доступен при подписке на бусти», templates/boosty_subscription_badge.html):
+   раздел клипов в /panel/telegram и страница /clips-history. */
+a.boosty-lock-badge, a.boosty-lock-badge:visited {
+    display: inline-block;
+    padding: 3px 14px;
+    border-radius: 999px;
+    background: rgba(var(--color-boosty-rgb), 0.14);
+    color: var(--color-boosty-text);
+    font-size: 0.85em;
+    font-weight: 600;
+    text-align: center;
+}
+a.boosty-lock-badge:hover {
+    background: rgba(var(--color-boosty-rgb), 0.26);
+    text-decoration: none;
+}
 
 /* ── Boosty-модал ─────────────────────────────────────────────────────── */
 .boosty-modal {

@@ -11,6 +11,7 @@ from collections import Counter
 import pytest
 from playwright.async_api import Page
 
+from config import settings as app_settings
 from tests.front import api_mocks
 from tests.front.helpers import APICall, expect_console_error, mock_api
 
@@ -745,7 +746,7 @@ async def test_telegram_clips_orientation_saved(front_page: Page, front_server_u
     assert len(tg_posts) == 1, "клик по радио формата должен давать ровно один POST"
     assert '"clips_orientation":"portrait"' in (tg_posts[0].body or "")
     assert [c for c in calls if c.path == "/api/user/update_settings"] == []
-    # Вход в историю загрузки — из раздела клипов (бета-блок).
+    # Вход в историю загрузки — из раздела клипов.
     assert await page.locator("#tg-clips-history-link").get_attribute("href") == "/clips-history"
 
 
@@ -798,6 +799,102 @@ async def test_telegram_clips_choice_row_layout(front_page: Page, front_server_u
     narrow = await measure()
     assert abs(narrow["delivery"]["x"] - narrow["format"]["x"]) < 1, "на узком экране — столбцом"
     assert narrow["format"]["y"] >= narrow["delivery"]["bottom"]
+
+
+# ── /panel/telegram: раздел клипов — платная функция по подписке Boosty ─────
+
+LOCK_TEXT = "функционал доступен при подписке на бусти"
+LOCK_NOTE = "потому что требует дополнительные расходы на сервер. будьте котиками, поддержите разработку ^-^"
+# Бывший тестировщик без подписки: автозагрузка включена, чат привязан — настройки сохранены.
+LAPSED_SETTINGS: dict = {**api_mocks.TELEGRAM_SETTINGS, "clips_enabled": True, "clips_chat_id": 300}
+TG_SETTINGS = "/api/user/telegram/settings"
+
+
+def _no_clips_keys(body: dict) -> bool:
+    return not [key for key in body if key.startswith("clips_")]
+
+
+async def test_telegram_clips_section_working_for_subscriber(front_page: Page, front_server_url: str) -> None:
+    """Подписчик (флаг «Подписан»): раздел клипов рабочий, предложения подписки нет."""
+    page = front_page
+    await _open(page, front_server_url, "/panel/telegram")
+
+    assert await page.locator(".tg-section-lock").count() == 0
+    assert await page.locator("#tg-clips-block").get_attribute("data-locked") is None
+    assert await page.locator("#tg-clips-toggle").get_attribute("disabled") is None
+    # Чат не подключён — кнопки подключения на месте.
+    assert await page.locator("#tg-clips-connect-btns").is_visible()
+
+
+async def test_telegram_clips_section_locked_without_subscription(front_page: Page, front_server_url: str) -> None:
+    """Без флага «Подписан» раздел серый: оба текста предложения и ссылка на Boosty, управление
+    выключено, подключение чата и тест клипа недоступны; отключение чата и история остаются."""
+    page = front_page
+    await _open(page, front_server_url, "/panel/telegram-locked", {("GET", TG_SETTINGS): (200, LAPSED_SETTINGS)})
+
+    lock = page.locator(".tg-section-lock")
+    badge = lock.locator("a.boosty-lock-badge")
+    assert (await badge.text_content() or "").strip() == LOCK_TEXT
+    assert await badge.get_attribute("href") == app_settings.boosty.subscribe_url
+    assert await badge.get_attribute("target") == "_blank"
+    assert (await page.locator(".tg-section-lock-note").text_content() or "").strip() == LOCK_NOTE
+    # Пометка — над серым блоком и вне его затемнения.
+    assert await lock.evaluate("el => getComputedStyle(el).opacity") == "1"
+    assert await page.locator("#tg-clips-block").get_attribute("data-locked") is not None
+    assert await page.locator("#tg-clips-block").evaluate("el => getComputedStyle(el).opacity") == "0.5"
+
+    # Управление выключено: тумблер и все четыре радио; сохранённое состояние показано как есть.
+    toggle = page.locator("#tg-clips-toggle")
+    assert await toggle.get_attribute("disabled") is not None
+    assert await toggle.get_attribute("checked") is not None
+    # Тумблер затемнён один раз — блоком (компонент гасит выключенный тумблер сам, внутри блока — не дважды).
+    assert await toggle.evaluate("el => getComputedStyle(el).opacity") == "1"
+    for radio in await page.locator("#tg-clips-block input[type='radio']").all():
+        assert await radio.is_disabled()
+    assert await page.locator("#tg-clips-connect-btns").is_hidden()
+    assert await page.locator("#tg-clips-test-row").is_hidden()
+    assert await page.locator("#tg-clips-disconnect-btn").is_visible()
+    history = page.locator("#tg-clips-history-link")
+    assert await history.is_visible()
+    assert await history.get_attribute("href") == "/clips-history"
+
+    # Соседние разделы — рабочие.
+    assert await page.locator("#tg-stream-notif-toggle").get_attribute("disabled") is None
+    assert await page.locator("#tg-stickers-toggle").get_attribute("disabled") is None
+
+
+async def test_telegram_locked_clips_are_not_saved(front_page: Page, front_server_url: str) -> None:
+    """Регрессия: тумблер закрытого раздела читается включённым (бывший тестировщик) — раньше каждый
+    запрос настроек уходил с clips_* и получал 403, то есть не сохранялось вообще ничего."""
+    page = front_page
+    calls = await _open(
+        page, front_server_url, "/panel/telegram-locked", {("GET", TG_SETTINGS): (200, LAPSED_SETTINGS)}
+    )
+
+    # Тумблер выключен на уровне компонента: событие по нему ничего не отправляет.
+    await page.locator("#tg-clips-toggle").evaluate("el => el.click()")
+    await page.wait_for_timeout(300)
+    assert _tg_posts(calls) == []
+
+    # Даже событие радио закрытого раздела (мимо disabled) сохраняет прочие настройки без clips_*.
+    await page.locator('input[name="tg-clips-orientation"][value="portrait"]').evaluate(
+        "el => el.dispatchEvent(new Event('change', {bubbles: true}))"
+    )
+    await page.wait_for_timeout(300)
+    posts = _tg_posts(calls)
+    assert len(posts) == 1
+    body = json.loads(posts[0].body or "{}")
+    assert _no_clips_keys(body), body
+    assert "stream_notification_enabled" in body  # прочие настройки уходят как раньше
+
+    # Обычное сохранение соседнего раздела — тоже без полей clips_*.
+    await page.locator("#tg-link-preview-toggle").click()
+    await page.wait_for_timeout(300)
+    posts = _tg_posts(calls)
+    assert len(posts) == 2
+    body = json.loads(posts[1].body or "{}")
+    assert body["stream_link_preview_enabled"] is False
+    assert _no_clips_keys(body), body
 
 
 async def test_telegram_status_card_polls_once(front_page: Page, front_server_url: str) -> None:

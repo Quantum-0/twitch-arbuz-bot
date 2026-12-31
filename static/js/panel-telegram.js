@@ -3,10 +3,14 @@
  * templates/panel/telegram.html).
  *
  * Загрузка/сохранение настроек, подключение/отключение чатов. Каждый блок
- * (стрим/клипы/стикеры) опционален: у не-бета пользователей блока клипов нет —
- * отсутствующие элементы просто пропускаются, а не роняют всю инициализацию
- * (так вёл себя старый инлайн-скрипт: TypeError внутри try глотался, и
- * остальные контролы оставались мёртвыми).
+ * (стрим/клипы/стикеры) опционален: отсутствующие элементы просто пропускаются,
+ * а не роняют всю инициализацию (так вёл себя старый инлайн-скрипт: TypeError
+ * внутри try глотался, и остальные контролы оставались мёртвыми).
+ *
+ * Раздел клипов — платная функция (подписка Boosty): без неё сервер рендерит блок
+ * с атрибутом `data-locked` (sectionLocked) — управление выключено, настройки раздела
+ * в запрос не попадают, подключение чата и тест клипа недоступны; остаются
+ * отключение чата и ссылка на историю загрузки.
  *
  * Тумблеры — q0ui-switch, радио и шаблоны — нативные элементы.
  *
@@ -79,6 +83,11 @@ const buttonsShown = new Map();
 
 const byId = (id) => document.getElementById(id);
 
+/** Раздел закрыт без подписки Boosty (сервер ставит атрибут `data-locked` на блок `tg-<scope>-block`). */
+function sectionLocked(prefix) {
+    return byId(`tg-${prefix}-block`)?.hasAttribute("data-locked") ?? false;
+}
+
 /** Название подключённого чата или статус «не подключён». */
 function chatTitle(data, prefix) {
     return data[`${prefix}_chat_title`] || (data[`${prefix}_chat_id`] ? "подключён" : "не подключён");
@@ -89,15 +98,18 @@ function applyChatSection(prefix, data) {
     const chatLabel = byId(`tg-${prefix}-chat`);
     if (chatLabel) chatLabel.textContent = chatTitle(data, prefix);
 
+    // В закрытом разделе чат не подключают и тесты не отправляют — даже если чат остался привязан.
+    const locked = sectionLocked(prefix);
     const connectBtns = byId(`tg-${prefix}-connect-btns`);
-    if (connectBtns) connectBtns.hidden = Boolean(data[`${prefix}_chat_id`]);
+    if (connectBtns) connectBtns.hidden = locked || Boolean(data[`${prefix}_chat_id`]);
 
+    // Отключить чат можно и без подписки.
     const disconnectBtn = byId(`tg-${prefix}-disconnect-btn`);
     if (disconnectBtn) disconnectBtn.hidden = !data[`${prefix}_chat_id`];
 
     // Кнопки тестовых событий нужны только с подключённым чатом.
     const testRow = byId(TG_TEST_ROW_BY_SCOPE[prefix]);
-    if (testRow) testRow.hidden = !data[`${prefix}_chat_id`];
+    if (testRow) testRow.hidden = locked || !data[`${prefix}_chat_id`];
 }
 
 function applySwitch(id, checked) {
@@ -319,23 +331,28 @@ async function saveSettings(withButtons = false, { silent = false } = {}) {
     const body = {};
     const streamEnabled = checkedOf("tg-stream-notif-toggle");
     const linkPreviewEnabled = checkedOf("tg-link-preview-toggle");
-    const clipsEnabled = checkedOf("tg-clips-toggle");
     const stickersEnabled = checkedOf("tg-stickers-toggle");
     if (streamEnabled !== undefined) body.stream_notification_enabled = streamEnabled;
     if (linkPreviewEnabled !== undefined) body.stream_link_preview_enabled = linkPreviewEnabled;
-    if (clipsEnabled !== undefined) body.clips_enabled = clipsEnabled;
     if (stickersEnabled !== undefined) body.stickers_enabled = stickersEnabled;
 
     const offlineBehavior = radioValue("tg-offline-behavior");
     const restartBehavior = radioValue("tg-restart-behavior");
-    const clipsDelivery = radioValue("tg-clips-delivery");
-    const clipsOrientation = radioValue("tg-clips-orientation");
     const stickersMode = radioValue("tg-stickers-mode");
     if (offlineBehavior) body.stream_offline_behavior = offlineBehavior;
     if (restartBehavior) body.stream_restart_behavior = restartBehavior;
-    if (clipsDelivery) body.clips_delivery = clipsDelivery;
-    if (clipsOrientation) body.clips_orientation = clipsOrientation;
     if (stickersMode) body.stickers_mode = stickersMode;
+
+    // Закрытый раздел клипов не отправляем: его тумблер читался бы включённым (например, у бывшего
+    // тестировщика), API отвечал бы 403 на каждый запрос настроек — и прочие изменения не сохранялись бы.
+    if (!sectionLocked("clips")) {
+        const clipsEnabled = checkedOf("tg-clips-toggle");
+        const clipsDelivery = radioValue("tg-clips-delivery");
+        const clipsOrientation = radioValue("tg-clips-orientation");
+        if (clipsEnabled !== undefined) body.clips_enabled = clipsEnabled;
+        if (clipsDelivery) body.clips_delivery = clipsDelivery;
+        if (clipsOrientation) body.clips_orientation = clipsOrientation;
+    }
 
     const streamTemplate = templatePayload("tg-stream-template", TG_DEFAULT_TEMPLATE);
     const offlineTemplate = templatePayload("tg-offline-template", TG_DEFAULT_OFFLINE_TEMPLATE);

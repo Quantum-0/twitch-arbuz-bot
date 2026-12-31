@@ -16,7 +16,8 @@ from redis.exceptions import RedisError
 from sqlalchemy import select
 
 import routers.api.user.telegram as tg_routes
-from database.models import TelegramSettings
+from config import settings
+from database.models import BoostySupporter, TelegramSettings
 from main import app
 from services.cache import Cache
 from services.telegram_test_events import (
@@ -30,7 +31,11 @@ from services.telegram_test_events import (
     read_state,
     write_state,
 )
+from tests.unit.fixtures.client_fixtures import become_subscriber, boosty_over_test_db
 from tests.unit.fixtures.fake_redis import FakeRedis
+from tests.unit.test_star_images_panel import panel_deps
+
+CLIPS_SUBSCRIPTION_MESSAGE = "Автозагрузка клипов доступна по подписке на Boosty"
 
 
 def _make_override(fake):
@@ -118,6 +123,20 @@ def mqtt_fake():
     return SimpleNamespace(publish=AsyncMock())
 
 
+@pytest.fixture(autouse=True)
+def boosty(db_session):
+    """Автозагрузка клипов — платная функция: четыре ручки модуля читают флаг «Подписан» через
+    ``BoostyService``. Здесь он настоящий, поверх тестовой базы (без подмены — реальный контейнер)."""
+    with boosty_over_test_db(
+        db_session,
+        tg_routes.update_telegram_settings,
+        tg_routes.generate_connect_link,
+        tg_routes.get_test_event_states,
+        tg_routes.send_test_event,
+    ) as service:
+        yield service
+
+
 async def make_tg_settings(db_session, test_user, **kwargs) -> TelegramSettings:
     tg = TelegramSettings(user_id=test_user.id, **kwargs)
     db_session.add(tg)
@@ -130,6 +149,11 @@ async def get_tg(db_session, test_user) -> TelegramSettings | None:
     return (
         await db_session.execute(select(TelegramSettings).where(TelegramSettings.user_id == test_user.id))
     ).scalar_one_or_none()
+
+
+def sent_scope(tg_http: FakeTgHttpClient, index: int = 0) -> str:
+    """Scope, с которым ручка обратилась к TG-сервису (по порядку запросов)."""
+    return tg_http.posts[index]["json"]["scope"]
 
 
 class TestGetSettings:
@@ -175,19 +199,61 @@ class TestGetSettings:
 
 
 class TestUpdateSettings:
-    async def test_clips_beta_gate_403(self, client, user_auth_mock):
+    """Автозагрузка клипов (docs/clips.md): включение — только с флагом «Подписан» реестра бустеров."""
+
+    async def test_clips_enable_without_subscription_403(self, client, user_auth_mock, db_session, test_user):
         resp = await client.post("/api/user/telegram/settings", json={"clips_enabled": True})
         assert resp.status_code == 403
-        assert "доступна не всем" in resp.json()["message"].lower()
+        assert resp.json() == {"title": "Недоступно", "message": CLIPS_SUBSCRIPTION_MESSAGE}
+        # Отказ до любых записей: строки настроек не появилось.
+        assert await get_tg(db_session, test_user) is None
 
-    async def test_clips_enabled_for_beta_user(self, client, user_auth_mock, db_session, test_user):
-        test_user.login_name = "quantum075"
+    async def test_clips_enable_403_saves_nothing_else(self, client, user_auth_mock, db_session, test_user):
+        """В одном запросе с включением клипов пришло другое поле — не сохраняется ничего."""
+        resp = await client.post(
+            "/api/user/telegram/settings", json={"clips_enabled": True, "stickers_mode": "document"}
+        )
+        assert resp.status_code == 403
+        assert await get_tg(db_session, test_user) is None
+
+    async def test_clips_enable_403_for_lapsed_subscriber(self, client, user_auth_mock, db_session, test_user):
+        """Строка реестра есть, но «Подписан» снят — как у закончившего подписываться."""
+        db_session.add(BoostySupporter(user_id=test_user.id, is_subscribed=False))
         await db_session.commit()
+        resp = await client.post("/api/user/telegram/settings", json={"clips_enabled": True})
+        assert resp.status_code == 403
+        assert await get_tg(db_session, test_user) is None
+
+    async def test_clips_enable_for_subscriber(self, client, user_auth_mock, db_session, test_user):
+        await become_subscriber(db_session, test_user)
         resp = await client.post("/api/user/telegram/settings", json={"clips_enabled": True})
         assert resp.status_code == 200
         tg = await get_tg(db_session, test_user)
         assert tg is not None
         assert tg.clips_enabled is True
+
+    async def test_clips_disable_and_options_stay_open_without_subscription(
+        self, client, user_auth_mock, db_session, test_user
+    ):
+        """Настройки клипов, кроме включения, не платные: выключить и поменять формат можно и без подписки."""
+        await make_tg_settings(db_session, test_user, clips_enabled=True)
+        resp = await client.post(
+            "/api/user/telegram/settings", json={"clips_enabled": False, "clips_orientation": "portrait"}
+        )
+        assert resp.status_code == 200
+        tg = await get_tg(db_session, test_user)
+        assert tg.clips_enabled is False
+        assert tg.clips_orientation == "portrait"
+
+    async def test_other_settings_save_with_clips_stored_enabled(self, client, user_auth_mock, db_session, test_user):
+        """Бывший тестировщик с сохранённым clips_enabled=True меняет прочие настройки: в запросе
+        нет поля клипов (панель закрытого раздела его не шлёт) — сохраняется, без 403."""
+        await make_tg_settings(db_session, test_user, clips_enabled=True)
+        resp = await client.post("/api/user/telegram/settings", json={"stream_link_preview_enabled": False})
+        assert resp.status_code == 200
+        tg = await get_tg(db_session, test_user)
+        assert tg.clips_enabled is True  # настройка не тронута
+        assert tg.stream_link_preview_enabled is False
 
     async def test_clips_orientation_saved(self, client, user_auth_mock, db_session, test_user, twitch_fake):
         """Дефолт — альбомный формат; портретный сохраняется отдельной настройкой."""
@@ -422,10 +488,27 @@ class TestUpdateSettings:
 
 
 class TestConnectLink:
-    async def test_clips_scope_beta_gate(self, client, user_auth_mock, tg_http):
+    """Подключение clips-чата — платная функция; остальные scope и отключение чата — всем."""
+
+    async def test_clips_scope_without_subscription_403(self, client, user_auth_mock, tg_http):
         resp = await client.post("/api/user/telegram/connect", json={"scope": "clips", "chat_type": "channel"})
         assert resp.status_code == 403
-        assert tg_http.posts == []
+        assert resp.json() == {"title": "Недоступно", "message": CLIPS_SUBSCRIPTION_MESSAGE}
+        assert tg_http.posts == []  # до TG-сервиса дело не дошло
+
+    async def test_clips_scope_for_subscriber(self, client, user_auth_mock, db_session, test_user, tg_http):
+        await become_subscriber(db_session, test_user)
+        tg_http.response = FakeHttpResponse(body={"short_id": "abcd1234"})
+        resp = await client.post("/api/user/telegram/connect", json={"scope": "clips", "chat_type": "channel"})
+        assert resp.status_code == 200
+        assert sent_scope(tg_http) == "clips"
+
+    async def test_other_scopes_open_without_subscription(self, client, user_auth_mock, tg_http):
+        """Уведомления о стриме и стикеры — не платные: логин без флага «Подписан» подключает их чаты."""
+        for scope in ("stream", "stickers"):
+            resp = await client.post("/api/user/telegram/connect", json={"scope": scope, "chat_type": "private"})
+            assert resp.status_code == 200, scope
+        assert [sent_scope(tg_http, index) for index in range(2)] == ["stream", "stickers"]
 
     async def test_service_unreachable_503(self, client, user_auth_mock, tg_http):
         tg_http.response = httpx.ConnectError("refused")
@@ -541,6 +624,20 @@ class TestDisconnectScope:
         tg = await get_tg(db_session, test_user)
         assert tg.clips_chat_id is None
 
+    async def test_disconnect_clips_open_without_subscription(
+        self, client, user_auth_mock, db_session, test_user, twitch_fake, mqtt_fake
+    ):
+        """Автозагрузка клипов платная, но отвязать чат может и тот, у кого подписка закончилась."""
+        await make_tg_settings(db_session, test_user, clips_chat_id="-100555", clips_enabled=True)
+        route = tg_routes.disconnect_telegram_scope
+        with provide_overrides(route, {"twitch": twitch_fake, "mqtt": mqtt_fake}):
+            resp = await client.post("/api/user/telegram/disconnect/clips")
+        assert resp.status_code == 200
+        tg = await get_tg(db_session, test_user)
+        assert tg.clips_chat_id is None
+        assert tg.clips_enabled is False  # как при обычном отключении чата
+        mqtt_fake.publish.assert_awaited_once_with("telegram/leave_chat", {"chat_id": "-100555"})
+
     async def test_unsubscribe_failure_still_success(
         self, client, user_auth_mock, db_session, test_user, twitch_fake, mqtt_fake
     ):
@@ -597,11 +694,6 @@ class TestTestEvent:
                 "clips_poller": services.clips_poller,
             },
         )
-
-    @staticmethod
-    async def become_beta(db_session, test_user):
-        test_user.login_name = "quantum075"
-        await db_session.commit()
 
     async def test_unknown_kind_is_422(self, client, user_auth_mock):
         resp = await client.post("/api/user/telegram/test_event/bogus")
@@ -788,17 +880,21 @@ class TestTestEvent:
         assert resp.status_code == 503
         services.stream_notifications.send_test_event.assert_not_awaited()
 
-    async def test_clip_beta_gate_403(self, client, user_auth_mock, db_session, test_user, services, cache):
+    async def test_clip_requires_subscription_403(self, client, user_auth_mock, db_session, test_user, services, cache):
+        """Тестовый клип — та же платная функция, что автозагрузка: без «Подписан» — тот же отказ."""
         await make_tg_settings(db_session, test_user, clips_chat_id="-100123")
 
         with self.overrides(tg_routes.send_test_event, services, cache):
             resp = await client.post("/api/user/telegram/test_event/clip")
 
         assert resp.status_code == 403
+        assert resp.json() == {"title": "Недоступно", "message": CLIPS_SUBSCRIPTION_MESSAGE}
         services.clips_poller.send_test_clip.assert_not_awaited()
 
-    async def test_clip_without_chat_400_for_beta(self, client, user_auth_mock, db_session, test_user, services, cache):
-        await self.become_beta(db_session, test_user)
+    async def test_clip_without_chat_400_for_subscriber(
+        self, client, user_auth_mock, db_session, test_user, services, cache
+    ):
+        await become_subscriber(db_session, test_user)
 
         with self.overrides(tg_routes.send_test_event, services, cache):
             resp = await client.post("/api/user/telegram/test_event/clip")
@@ -810,10 +906,10 @@ class TestTestEvent:
         ("delivery", "expected_fragment"),
         [("link", "Пост с клипом отправлен в чат."), ("video", "до минуты")],
     )
-    async def test_clip_ok_for_beta(
+    async def test_clip_ok_for_subscriber(
         self, client, user_auth_mock, db_session, test_user, services, cache, delivery, expected_fragment
     ):
-        await self.become_beta(db_session, test_user)
+        await become_subscriber(db_session, test_user)
         await make_tg_settings(
             db_session, test_user, clips_chat_id="-100123", clips_delivery=delivery, clips_enabled=False
         )
@@ -845,7 +941,7 @@ class TestTestEvent:
         }
 
     async def test_states_restore_stored_result(self, client, user_auth_mock, db_session, test_user, services, cache):
-        await self.become_beta(db_session, test_user)
+        await become_subscriber(db_session, test_user)
         await write_state(
             cache,
             test_user.id,
@@ -875,10 +971,71 @@ class TestTestEvent:
         assert body["stream_offline"]["error"] == "chat not found"
         assert body["stream_online"]["status"] == "none"
 
-    async def test_states_hide_clip_for_non_beta(self, client, user_auth_mock, db_session, test_user, services, cache):
+    async def test_states_hide_clip_for_non_subscriber(
+        self, client, user_auth_mock, db_session, test_user, services, cache
+    ):
+        """Состояние теста клипа осталось в Redis с вечера, подписка кончилась — панели его не показываем."""
         await write_state(cache, test_user.id, TestEventKind.CLIP, status=STATUS_SUCCESS, message_id="9")
 
         with provide_overrides(tg_routes.get_test_event_states, {"cache": cache}):
             body = (await client.get("/api/user/telegram/test_event")).json()
 
         assert body["clip"]["status"] == "none"
+        assert body["stream_online"]["status"] == "none"
+
+
+class TestPanelSection:
+    """Раздел «Клипы и яркие моменты» в /panel/telegram (routers/web/pages.py::_tg_clips_context):
+    рендерится всем, без подписки — серый с точными текстами предложения (docs/clips.md)."""
+
+    @staticmethod
+    async def get_page(client, *, subscribed: bool) -> str:
+        with panel_deps(subscribed=subscribed):
+            resp = await client.get("/panel/telegram")
+        assert resp.status_code == 200
+        return resp.text
+
+    async def test_section_is_rendered_for_everyone(self, client, user_auth_mock):
+        """Раньше блок был только у тестировщиков из списка; теперь раздел виден всем."""
+        html = await self.get_page(client, subscribed=False)
+
+        assert 'id="tg-clips-toggle"' in html
+        assert 'id="tg-clips-history-link"' in html
+        assert 'id="tg-stickers-toggle"' in html  # раздел ниже на месте
+
+    async def test_locked_without_subscription(self, client, user_auth_mock):
+        html = await self.get_page(client, subscribed=False)
+
+        assert 'class="tg-section-block" id="tg-clips-block" data-locked>' in html
+        assert "функционал доступен при подписке на бусти" in html
+        assert "потому что требует дополнительные расходы на сервер. будьте котиками, поддержите разработку ^-^" in html
+        # Весь бейдж — ссылка на страницу подписки из конфига.
+        assert f'class="boosty-lock-badge" href="{settings.boosty.subscribe_url}"' in html
+        assert 'target="_blank" rel="noopener">функционал доступен при подписке на бусти</a>' in html
+        # Управление выключено: тумблер и все четыре радио способов отправки и формата.
+        assert '<q0ui-switch id="tg-clips-toggle" disabled></q0ui-switch>' in html
+        for field in (
+            'name="tg-clips-delivery" value="video"',
+            'name="tg-clips-delivery" value="link"',
+            'name="tg-clips-orientation" value="portrait"',
+            'name="tg-clips-orientation" value="landscape"',
+        ):
+            assert html.count(f"{field} disabled>") == 1, field
+        # Кнопки подключения чата скрыты в разметке; отключение чата и история остаются.
+        assert '<span id="tg-clips-connect-btns" hidden>' in html
+        assert 'data-tg-disconnect="clips"' in html
+        assert 'href="/clips-history" class="balance-history-link" id="tg-clips-history-link"' in html
+        # Соседние разделы — рабочие.
+        assert '<q0ui-switch id="tg-stream-notif-toggle"></q0ui-switch>' in html
+        assert '<q0ui-switch id="tg-stickers-toggle"></q0ui-switch>' in html
+
+    async def test_working_for_subscriber(self, client, user_auth_mock):
+        html = await self.get_page(client, subscribed=True)
+
+        assert 'class="tg-section-block" id="tg-clips-block">' in html
+        assert "функционал доступен при подписке на бусти" not in html
+        assert "boosty-lock-badge" not in html
+        assert '<q0ui-switch id="tg-clips-toggle"></q0ui-switch>' in html
+        assert 'name="tg-clips-delivery" value="video">' in html
+        assert 'name="tg-clips-orientation" value="landscape">' in html
+        assert 'data-tg-test="clip"' in html

@@ -20,12 +20,16 @@ IMAGE_IDS = [UUID(f"aaaaaaaa-0000-4000-8000-{index:012d}") for index in (1, 2)]
 
 def panel_deps(cache=None, *, subscribed: bool = False, image_ids=()):
     """Provide-зависимости раздела панели: без подмены реальный контейнер ходил бы в настоящую БД и Redis.
-    ``boosty``/``star_images`` — то, что карточка «Звёздочки» читает при рендере."""
+    ``boosty``/``star_images`` — то, что карточка «Звёздочки» читает при рендере в /panel/overlays;
+    ``is_subscribed`` — та же проверка подписки для раздела клипов в /panel/telegram (docs/clips.md)."""
     return provide_overrides(
         pages_routes.control_panel_section,
         {
             "cache": cache,
-            "boosty": SimpleNamespace(flags=AsyncMock(return_value=SimpleNamespace(is_subscribed=subscribed))),
+            "boosty": SimpleNamespace(
+                flags=AsyncMock(return_value=SimpleNamespace(is_subscribed=subscribed)),
+                is_subscribed=AsyncMock(return_value=subscribed),
+            ),
             "star_images": SimpleNamespace(list_ids=AsyncMock(return_value=list(image_ids))),
         },
     )

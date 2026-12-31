@@ -7,7 +7,9 @@ API у Boosty нет: кто платит, владелец вносит вру�
 
 Флаги независимы: ``is_subscribed`` («Подписан») — полное расширение LurkMate и
 автозагрузка клипов; ``water_bundle`` («Бандл „Вода“») — оверлей «Вода».
-Потребители читают их через ``BoostyService.flags(user_id)``.
+Потребители читают их через ``BoostyService.flags(user_id)``; проверка «платная
+функция по подписке» — ``BoostyService.is_subscribed(user_id)``, а для SQL-выборок
+пользователей (пуллер клипов) — то же условие выражением ``subscriber_exists()``.
 """
 
 import logging
@@ -94,6 +96,12 @@ def _clean(value: str | None) -> str | None:
     if value is None:
         return None
     return value.strip() or None
+
+
+def subscriber_exists() -> sa.Exists:
+    """Условие SQL «пользователь — подписчик» для выборок из ``User``: строка реестра
+    с флагом «Подписан». То же определение, что у ``BoostyService.is_subscribed``."""
+    return sa.exists().where(BoostySupporter.user_id == User.id, BoostySupporter.is_subscribed.is_(True))
 
 
 class BoostyService:
@@ -205,6 +213,10 @@ class BoostyService:
                 )
             ).one_or_none()
         return SupporterFlags(*row) if row is not None else SupporterFlags()
+
+    async def is_subscribed(self, user_id: int) -> bool:
+        """Пользователь — действующий подписчик (флаг «Подписан»): открывает платные функции."""
+        return (await self.flags(user_id)).is_subscribed
 
     @staticmethod
     async def _fetch(session: AsyncSession, user_id: int) -> BoosterView:

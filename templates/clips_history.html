@@ -33,6 +33,7 @@
 }
 .clips-status-details { color: var(--color-text-muted); font-size: 0.85em; margin-top: 2px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .clips-legend { color: var(--color-text-muted); font-size: 0.88em; margin-top: -10px; margin-bottom: 18px; line-height: 1.6; }
+.clips-subscribe-note { margin: -6px 0 18px; text-align: center; }
 {% endblock %}
 
 {% block content %}
@@ -41,6 +42,10 @@
     <p class="clips-history-intro">
         Клипы и яркие моменты, которые бот отправлял в ваш Telegram-чат.
     </p>
+    {% if not tg_clips_enabled %}
+    {# История открыта всем, но без подписки Boosty она не пополняется — говорим почему. #}
+    <p class="clips-subscribe-note">{% include "boosty_subscription_badge.html" %}</p>
+    {% endif %}
     <p class="clips-legend">
         Статусы: <span class="clips-type-badge success">Загружено</span> — доставлено,
         <span class="clips-type-badge failed">Не доставлено</span> — не получилось,
